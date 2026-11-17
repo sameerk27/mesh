@@ -55,6 +55,7 @@ macro_rules! ed25519_key {
 
 ed25519_key!(IdentityKey, "Long-term Ed25519 identity key. *Is* the user; never leaves the device.");
 ed25519_key!(DeviceKey, "Ed25519 transport key; its public half becomes the libp2p PeerId. Rotatable.");
+ed25519_key!(MailboxKey, "Mailbox owner key (MOK): one per mailbox, so the operator never sees IK (§7.2).");
 
 /// Verify an Ed25519 signature over `context || message` (strict: rejects
 /// small-order keys and malleable signatures).

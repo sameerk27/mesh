@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/mesh-proto", "crates/mesh-crypto", "crates/mesh-store", "crates/mesh-core"]
+members = [
+    "crates/mesh-proto",
+    "crates/mesh-crypto",
+    "crates/mesh-store",
+    "crates/mesh-net",
+    "crates/mesh-core",
+    "crates/mesh-node",
+    "crates/mesh-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +20,8 @@ rust-version = "1.89"
 mesh-proto = { path = "crates/mesh-proto" }
 mesh-crypto = { path = "crates/mesh-crypto" }
 mesh-store = { path = "crates/mesh-store" }
+mesh-net = { path = "crates/mesh-net" }
+mesh-core = { path = "crates/mesh-core" }
 
 prost = "0.14.6"
 prost-build = "0.14.6"
@@ -39,6 +49,13 @@ rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl
 tokio = { version = "1.54.1", default-features = false }
 tempfile = "3.27.0"
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures = "0.3"
+clap = { version = "4.6", features = ["derive", "env"] }
+libp2p = { version = "0.57.1", features = [
+    "tokio", "quic", "tcp", "dns", "noise", "yamux", "identify", "ping", "mdns", "kad",
+    "autonat", "relay", "dcutr", "request-response", "macros", "ed25519",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

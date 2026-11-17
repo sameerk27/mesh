@@ -18,6 +18,19 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum length-prefixed frame on any `/mesh/*` protocol (§6.2).
 pub const MAX_FRAME: usize = 1024 * 1024;
 
+/// Largest envelope a mailbox accepts in one deposit (§7.3).
+pub const MAX_ENVELOPE: usize = 256 * 1024;
+
+/// libp2p protocol IDs (§6.1, §6.2).
+pub mod protocols {
+    pub const KAD: &str = "/mesh/kad/1.0.0";
+    pub const IDENTIFY: &str = "/mesh/id/1.0.0";
+    pub const MSG: &str = "/mesh/msg/1.0.0";
+    pub const CHUNK: &str = "/mesh/chunk/1.0.0";
+    pub const MAILBOX: &str = "/mesh/mailbox/1.0.0";
+    pub const KEYS: &str = "/mesh/keys/1.0.0";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

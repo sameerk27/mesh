@@ -1,0 +1,26 @@
+[package]
+name = "mesh-node"
+description = "Mesh community node: DHT server, circuit relay and mailbox (PROTOCOL.md §7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-proto.workspace = true
+mesh-net.workspace = true
+libp2p.workspace = true
+rusqlite.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+
+[dev-dependencies]
+mesh-crypto.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

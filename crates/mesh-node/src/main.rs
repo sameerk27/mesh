@@ -1,0 +1,83 @@
+//! `mesh-node` binary: run a community node (PROTOCOL.md §7).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+use mesh_net::{Multiaddr, NetConfig, RelayLimits};
+use mesh_node::{NodeConfig, Quotas};
+
+#[derive(Parser, Debug)]
+#[command(name = "mesh-node", version, about = "Mesh community node: DHT, relay and mailbox")]
+struct Args {
+    /// Directory for node.key and mailbox.db.
+    #[arg(long, env = "MESH_NODE_DATA", default_value = "./mesh-node-data")]
+    data_dir: PathBuf,
+    /// UDP (QUIC) and TCP port to listen on.
+    #[arg(long, env = "MESH_NODE_PORT", default_value_t = 4001)]
+    port: u16,
+    /// Public address to announce, e.g. /ip4/203.0.113.7/udp/4001/quic-v1 (repeatable).
+    #[arg(long = "external", env = "MESH_NODE_EXTERNAL", value_delimiter = ',')]
+    external: Vec<Multiaddr>,
+    /// Other community nodes to join the DHT through (…/p2p/<PeerId>, repeatable).
+    #[arg(long = "peer", value_delimiter = ',')]
+    peers: Vec<Multiaddr>,
+    /// Turn off the mailbox role.
+    #[arg(long)]
+    no_mailbox: bool,
+    /// Turn off the circuit relay role.
+    #[arg(long)]
+    no_relay: bool,
+    /// Longest relayed circuit, in seconds (§6.5).
+    #[arg(long, default_value_t = 600)]
+    relay_max_secs: u64,
+    /// Most bytes per relayed circuit (§6.5).
+    #[arg(long, default_value_t = 8 * 1024 * 1024)]
+    relay_max_bytes: u64,
+    /// Mailbox storage per account, in MiB (§7.3).
+    #[arg(long, default_value_t = 64)]
+    quota_mib: u64,
+    /// Days an undelivered envelope is kept (§7.3).
+    #[arg(long, default_value_t = 30)]
+    ttl_days: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,libp2p=warn".into()),
+        )
+        .init();
+    let args = Args::parse();
+
+    let mut net = NetConfig::node(args.port);
+    net.external = args.external;
+    net.bootstrap = args.peers;
+    net.relay_server = !args.no_relay;
+    net.relay_limits = RelayLimits {
+        max_circuit_duration: Duration::from_secs(args.relay_max_secs),
+        max_circuit_bytes: args.relay_max_bytes,
+        ..RelayLimits::default()
+    };
+    let quotas = Quotas {
+        max_account_bytes: args.quota_mib * 1024 * 1024,
+        envelope_ttl: Duration::from_secs(args.ttl_days * 86_400),
+        ..Quotas::default()
+    };
+    let node = mesh_node::start(NodeConfig { data_dir: args.data_dir, net, mailbox: !args.no_mailbox, quotas })?;
+
+    println!("mesh-node {} running as {}", env!("CARGO_PKG_VERSION"), node.peer_id);
+    let addrs = node.addrs().await;
+    println!("Add this node in clients with one of:");
+    for a in &addrs {
+        println!("  {a}");
+    }
+    // Node QR payload (§7.1).
+    let joined: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+    println!("MESHNODE1:{}", joined.join(","));
+
+    tokio::signal::ctrl_c().await?;
+    println!("shutting down");
+    Ok(())
+}

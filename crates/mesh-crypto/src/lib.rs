@@ -8,6 +8,8 @@
 mod card;
 mod error;
 mod identity;
+mod locator;
+mod mailbox;
 mod media;
 mod olm;
 mod padding;
@@ -21,8 +23,16 @@ pub use card::{
 };
 pub use error::{CryptoError, Result};
 pub use identity::{
-    DEVICE_CERT_CONTEXT, DeviceKey, FALLBACK_KEY_CONTEXT, IdentityKey, certify_device,
+    DEVICE_CERT_CONTEXT, DeviceKey, FALLBACK_KEY_CONTEXT, IdentityKey, MailboxKey, certify_device,
     sign_key_update, verify, verify_device_certificate, verify_key_update,
+};
+pub use locator::{
+    LOCATOR_CONTEXT, LOCATOR_EPOCH_SECS, LOCATOR_TTL_SECS, MAX_LOCATOR_RECORD, locator_epoch,
+    locator_record_key, open_locator, seal_locator, sign_locator, verify_locator,
+};
+pub use mailbox::{
+    MAILBOX_CONTEXT, MAILBOX_SKEW_SECS, ONE_TIME_KEY_CONTEXT, sign_mailbox_request, sign_one_time_key,
+    verify_mailbox_request, verify_one_time_key,
 };
 pub use media::{
     CHUNK_SIZE, EncryptedMedia, chunk_count, chunk_id, decrypt_chunk, decrypt_media,

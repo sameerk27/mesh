@@ -175,6 +175,44 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
 }
 
+/// Our account on one mailbox node (§7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxAccountRow {
+    pub node_id: i64,
+    pub addr: String,
+    pub mok_secret: [u8; 32],
+    pub registered: bool,
+}
+
+/// Where an inbox stands with its node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxSync {
+    /// Handed out in a card; the node has not been told yet.
+    CreatePending,
+    Created,
+    /// The contact was blocked; delete it on the node, then locally.
+    DeletePending,
+}
+
+impl InboxSync {
+    pub fn code(self) -> i64 {
+        match self {
+            Self::CreatePending => 0,
+            Self::Created => 1,
+            Self::DeletePending => 2,
+        }
+    }
+
+    pub fn from_code(c: i64) -> Option<Self> {
+        Some(match c {
+            0 => Self::CreatePending,
+            1 => Self::Created,
+            2 => Self::DeletePending,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
     pub id: i64,

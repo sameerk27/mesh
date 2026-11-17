@@ -140,3 +140,131 @@ message MailboxChunkRef {
   repeated string node_addrs = 1;
   bytes  inbox_id = 2;
 }
+
+// ───────────── §6.2 /mesh/msg ─────────────
+// Request: an Envelope. Response:
+
+message MsgAck {
+  bool   ok = 1;                      // stored (or already had it)
+  string error = 2;
+}
+
+// ───────────── §6.2 /mesh/chunk ─────────────
+
+message ChunkRequest {
+  bytes chunk_id = 1;                 // BLAKE3 of the ciphertext chunk
+}
+
+message ChunkResponse {
+  bool  found = 1;
+  bytes data = 2;                     // ciphertext; the reader checks its BLAKE3
+}
+
+// ───────────── §7.3 /mesh/mailbox ─────────────
+
+// Proof of MOK ownership for one request.
+message MailboxAuth {
+  bytes  mok = 1;                     // MOK public, 32 bytes
+  uint64 timestamp = 2;               // unix seconds, ±5 min
+  bytes  signature = 3;               // Ed25519(MOK, "mesh/mbx/v1" || u32_be(len(node_peer_id)) || node_peer_id
+                                      //   || u32_be(len(op)) || op || u64_be(timestamp) || BLAKE3(body))
+}
+
+message MailboxRequest {
+  MailboxAuth auth = 1;               // every op except Deposit
+  oneof op {
+    MbxRegister register = 10;
+    MbxCreateInbox create_inbox = 11;
+    MbxDeleteInbox delete_inbox = 12;
+    MbxDeposit deposit = 13;
+    MbxList list = 14;
+    MbxFetch fetch = 15;
+    MbxDelete delete = 16;
+  }
+}
+
+message MbxRegister {
+  string push_endpoint = 1;           // optional UnifiedPush URL (§7.5)
+}
+message MbxCreateInbox {
+  bytes inbox_id = 1;
+}
+message MbxDeleteInbox {
+  bytes inbox_id = 1;
+}
+message MbxDeposit {
+  bytes inbox_id = 1;
+  bytes envelope = 2;                 // serialized Envelope, ≤ 256 KiB
+}
+message MbxList {
+  uint64 since = 1;                   // return items with id > since
+  uint32 limit = 2;
+}
+message MbxFetch {
+  repeated uint64 ids = 1;
+}
+message MbxDelete {
+  repeated uint64 ids = 1;
+}
+
+enum MbxStatus {
+  MBX_STATUS_UNSPECIFIED = 0;
+  MBX_OK = 1;
+  MBX_BAD_REQUEST = 2;
+  MBX_UNAUTHORIZED = 3;               // bad or stale signature
+  MBX_NOT_REGISTERED = 4;
+  MBX_NO_SUCH_INBOX = 5;
+  MBX_QUOTA = 6;
+  MBX_RATE_LIMITED = 7;
+  MBX_DISABLED = 8;                   // role switched off on this node
+  MBX_INTERNAL = 9;
+}
+
+message MailboxItem {
+  uint64 id = 1;
+  bytes  inbox_id = 2;
+  uint32 size = 3;
+  uint64 deposited_at = 4;            // unix seconds
+  bytes  envelope = 5;                // only in Fetch responses
+}
+
+message MailboxResponse {
+  MbxStatus status = 1;
+  string error = 2;
+  repeated MailboxItem items = 3;     // List and Fetch
+  bool more = 4;                      // List was cut at the limit
+}
+
+// ───────────── §7.4 /mesh/keys ─────────────
+
+message SignedOneTimeKey {
+  bytes key = 1;                      // Curve25519, 32 bytes
+  bytes signature = 2;                // Ed25519(IK, "mesh/otk/v1" || key)
+}
+
+message KeysRequest {
+  MailboxAuth auth = 1;               // Upload only
+  oneof op {
+    KeysUpload upload = 10;
+    KeysClaim claim = 11;
+  }
+}
+
+// Adds keys to the account's bundle (≤ 50 kept) and replaces the fallback key.
+message KeysUpload {
+  repeated SignedOneTimeKey one_time_keys = 1;
+  KeyUpdate fallback = 2;
+}
+
+// Anyone holding an inbox ID may claim one key; it is deleted on claim.
+message KeysClaim {
+  bytes inbox_id = 1;
+}
+
+message KeysResponse {
+  MbxStatus status = 1;
+  string error = 2;
+  SignedOneTimeKey one_time_key = 3;  // Claim, when one is left
+  KeyUpdate fallback = 4;             // Claim, when uploaded
+  uint32 remaining = 5;               // Upload: keys now held
+}

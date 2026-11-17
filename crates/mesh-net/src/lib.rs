@@ -1,0 +1,38 @@
+//! Mesh networking: the libp2p stack of PROTOCOL.md §6.1 (QUIC, TCP+Noise+
+//! Yamux, identify, ping, mDNS, Kademlia on `/mesh/kad/1.0.0`, AutoNAT v2,
+//! circuit relay v2, DCUtR) and the `/mesh/*` request-response protocols of
+//! §6.2. It moves bytes and nothing more: sealing, sessions and mailbox
+//! policy live in mesh-core (clients) and mesh-node (servers).
+
+mod behaviour;
+pub mod codec;
+mod config;
+pub mod mailbox;
+mod net;
+
+pub use config::{NetConfig, RelayLimits, Role};
+pub use libp2p::{Multiaddr, PeerId};
+pub use net::{
+    Addresses, ConnInfo, NetEvent, NetHandle, Responder, is_relayed, peer_id_from_device_key, peer_of, spawn,
+};
+
+/// Errors from the network layer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NetError {
+    #[error("network task has stopped")]
+    Closed,
+    #[error("invalid key")]
+    InvalidKey,
+    #[error("transport setup failed: {0}")]
+    Transport(String),
+    #[error("dial failed: {0}")]
+    Dial(String),
+    #[error("request failed: {0}")]
+    Request(String),
+    #[error("DHT: {0}")]
+    Dht(String),
+    #[error("protocol violation: {0}")]
+    Protocol(&'static str),
+}
+
+pub type Result<T, E = NetError> = std::result::Result<T, E>;

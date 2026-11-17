@@ -1,0 +1,22 @@
+[package]
+name = "mesh-net"
+description = "Mesh libp2p stack: swarm, Kademlia, relay, DCUtR, locator records and /mesh/* protocols (PROTOCOL.md §6, §7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-proto.workspace = true
+mesh-crypto.workspace = true
+libp2p.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

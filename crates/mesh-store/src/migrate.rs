@@ -116,6 +116,20 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         created_at      INTEGER NOT NULL
     ) WITHOUT ROWID;
     "#,
+    // v2: mailbox accounts and inbox sync state (P3, §7.2–7.3).
+    r#"
+    -- Our account on each mailbox node: the MOK, unique per node.
+    CREATE TABLE mailbox_accounts (
+        node_id         INTEGER PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+        mok_secret      BLOB    NOT NULL,          -- Ed25519 seed, 32 bytes
+        registered      INTEGER NOT NULL DEFAULT 0,
+        created_at      INTEGER NOT NULL
+    );
+
+    -- Whether the node knows about an inbox: 0 = create pending, 1 = created,
+    -- 2 = delete pending (the contact was blocked, §7.2).
+    ALTER TABLE inboxes ADD COLUMN sync_state INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// The schema version this build writes.

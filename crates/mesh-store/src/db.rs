@@ -527,6 +527,63 @@ impl<'c> Db<'c> {
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    // ───────────── mailbox accounts (§7.2–7.3) ─────────────
+
+    /// Create the account row for a node with this MOK unless one exists.
+    pub fn ensure_mailbox_account(&self, node_id: i64, mok_secret: &[u8; 32], now: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mailbox_accounts (node_id, mok_secret, created_at) VALUES (?1, ?2, ?3)",
+            params![node_id, mok_secret, now],
+        )?;
+        Ok(())
+    }
+
+    /// Accounts on enabled nodes.
+    pub fn mailbox_accounts(&self) -> Result<Vec<MailboxAccountRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.node_id, n.addr, a.mok_secret, a.registered FROM mailbox_accounts a
+             JOIN nodes n ON n.id = a.node_id WHERE n.enabled = 1 ORDER BY a.node_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MailboxAccountRow { node_id: r.get(0)?, addr: r.get(1)?, mok_secret: r.get(2)?, registered: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_mailbox_registered(&self, node_id: i64, registered: bool) -> Result<()> {
+        self.conn
+            .execute("UPDATE mailbox_accounts SET registered = ?2 WHERE node_id = ?1", params![node_id, registered])?;
+        Ok(())
+    }
+
+    /// Inboxes on `node_id` in sync state `state`.
+    pub fn inboxes_in_state(&self, node_id: i64, state: InboxSync) -> Result<Vec<[u8; 32]>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT inbox_id FROM inboxes WHERE node_id = ?1 AND sync_state = ?2 ORDER BY created_at")?;
+        let rows = stmt.query_map(params![node_id, state.code()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_inbox_sync(&self, inbox_id: &[u8; 32], state: InboxSync) -> Result<()> {
+        self.conn
+            .execute("UPDATE inboxes SET sync_state = ?2 WHERE inbox_id = ?1", params![inbox_id, state.code()])?;
+        Ok(())
+    }
+
+    pub fn remove_inbox(&self, inbox_id: &[u8; 32]) -> Result<()> {
+        self.conn.execute("DELETE FROM inboxes WHERE inbox_id = ?1", [inbox_id])?;
+        Ok(())
+    }
+
+    /// Mark every inbox bound to `contact` for deletion on its node (blocking, §7.2).
+    pub fn retire_contact_inboxes(&self, contact: ContactId) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE inboxes SET sync_state = ?2 WHERE contact_id = ?1",
+            params![contact, InboxSync::DeletePending.code()],
+        )?)
+    }
 }
 
 #[cfg(test)]
@@ -765,5 +822,40 @@ mod tests {
         db.remove_node(n).unwrap();
         assert!(db.nodes().unwrap().is_empty());
         assert!(db.inboxes().unwrap().is_empty(), "inboxes go with their node");
+    }
+
+    #[test]
+    fn mailbox_accounts_and_inbox_sync() {
+        let s = store();
+        let db = s.db();
+        let n = db.add_node("/dns4/node1/udp/4001/quic-v1/p2p/x", 1).unwrap();
+        let off = db.add_node("/dns4/node2", 1).unwrap();
+        db.ensure_mailbox_account(n, &[9; 32], 1).unwrap();
+        db.ensure_mailbox_account(n, &[8; 32], 2).unwrap(); // keeps the first MOK
+        db.ensure_mailbox_account(off, &[7; 32], 2).unwrap();
+        db.set_node_enabled(off, false).unwrap();
+        let accts = db.mailbox_accounts().unwrap();
+        assert_eq!(accts.len(), 1, "disabled nodes are skipped");
+        assert_eq!((accts[0].mok_secret, accts[0].registered), ([9; 32], false));
+        db.set_mailbox_registered(n, true).unwrap();
+        assert!(db.mailbox_accounts().unwrap()[0].registered);
+
+        let c = contact(&db, 1);
+        db.add_inbox(&[1; 32], n, 1).unwrap();
+        db.add_inbox(&[2; 32], n, 2).unwrap();
+        db.bind_inbox(&[2; 32], c).unwrap();
+        assert_eq!(db.inboxes_in_state(n, InboxSync::CreatePending).unwrap(), vec![[1; 32], [2; 32]]);
+        db.set_inbox_sync(&[1; 32], InboxSync::Created).unwrap();
+        db.set_inbox_sync(&[2; 32], InboxSync::Created).unwrap();
+        assert!(db.inboxes_in_state(n, InboxSync::CreatePending).unwrap().is_empty());
+
+        assert_eq!(db.retire_contact_inboxes(c).unwrap(), 1);
+        assert_eq!(db.inboxes_in_state(n, InboxSync::DeletePending).unwrap(), vec![[2; 32]]);
+        db.remove_inbox(&[2; 32]).unwrap();
+        assert_eq!(db.inboxes().unwrap().len(), 1);
+        assert_eq!(InboxSync::from_code(9), None);
+        for st in [InboxSync::CreatePending, InboxSync::Created, InboxSync::DeletePending] {
+            assert_eq!(InboxSync::from_code(st.code()), Some(st));
+        }
     }
 }
