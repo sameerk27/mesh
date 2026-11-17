@@ -1,0 +1,26 @@
+[package]
+name = "mesh-core"
+description = "Mesh send/receive pipeline, outbox and event bus (PROTOCOL.md §5.3, §6.4, §10.1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-proto.workspace = true
+mesh-crypto.workspace = true
+mesh-store.workspace = true
+prost.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

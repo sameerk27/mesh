@@ -1,0 +1,213 @@
+//! In-memory network for tests: peers keyed by identity key, a mailbox per
+//! peer while it is offline, and seeded fault injection.
+//!
+//! Faults model what a real network does to the outbox: a send that never
+//! arrives (retry), and a send that arrives but whose ACK is lost (retry, so
+//! the receiver sees a duplicate envelope).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc;
+
+use crate::transport::{BoxFuture, Delivery, Route, Transport, TransportError};
+
+/// Fault probabilities, each in `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Faults {
+    /// Send fails before reaching the peer.
+    pub drop: f64,
+    /// Envelope reaches the peer but the sender gets an error.
+    pub lost_ack: f64,
+}
+
+/// Counters, for asserting that faults really happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub attempts: u64,
+    pub direct: u64,
+    pub mailbox: u64,
+    pub dropped: u64,
+    pub lost_acks: u64,
+}
+
+struct Peer {
+    inbox: mpsc::UnboundedSender<Vec<u8>>,
+    online: bool,
+    has_mailbox: bool,
+    mailbox: Vec<Vec<u8>>,
+}
+
+struct Net {
+    peers: HashMap<[u8; 32], Peer>,
+    faults: Faults,
+    rng: u64,
+    stats: Stats,
+}
+
+impl Net {
+    /// xorshift64*: deterministic for a seed, good enough for fault rolls.
+    fn roll(&mut self, p: f64) -> bool {
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        let x = self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+        (x as f64 / (1u64 << 53) as f64) < p
+    }
+}
+
+/// A shared fake network. Cloning shares it.
+#[derive(Clone)]
+pub struct FakeNet {
+    net: Arc<Mutex<Net>>,
+}
+
+impl FakeNet {
+    pub fn new(seed: u64, faults: Faults) -> Self {
+        let net = Net { peers: HashMap::new(), faults, rng: seed | 1, stats: Stats::default() };
+        Self { net: Arc::new(Mutex::new(net)) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Net> {
+        self.net.lock().expect("fake net lock poisoned")
+    }
+
+    /// A transport that sends into this network.
+    pub fn transport(&self) -> Arc<dyn Transport> {
+        Arc::new(FakeTransport { net: self.clone() })
+    }
+
+    /// Register a peer; envelopes for it arrive on the returned receiver.
+    /// With `has_mailbox`, sends while it is offline are held and handed over
+    /// when it comes back online.
+    pub fn register(&self, identity_key: [u8; 32], has_mailbox: bool) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let peer = Peer { inbox: tx, online: true, has_mailbox, mailbox: Vec::new() };
+        self.lock().peers.insert(identity_key, peer);
+        rx
+    }
+
+    /// Take a peer off the network, or bring it back (draining its mailbox).
+    pub fn set_online(&self, identity_key: &[u8; 32], online: bool) {
+        let mut net = self.lock();
+        if let Some(peer) = net.peers.get_mut(identity_key) {
+            peer.online = online;
+            if online {
+                for env in peer.mailbox.drain(..) {
+                    let _ = peer.inbox.send(env);
+                }
+            }
+        }
+    }
+
+    pub fn set_faults(&self, faults: Faults) {
+        self.lock().faults = faults;
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.lock().stats
+    }
+}
+
+struct FakeTransport {
+    net: FakeNet,
+}
+
+impl Transport for FakeTransport {
+    fn send(&self, route: Route, envelope: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>> {
+        let net = self.net.clone();
+        Box::pin(async move {
+            // Let other tasks run between attempts, like a real network would.
+            tokio::task::yield_now().await;
+            let mut guard = net.lock();
+            let n = &mut *guard;
+            n.stats.attempts += 1;
+            let faults = n.faults;
+            if n.roll(faults.drop) {
+                n.stats.dropped += 1;
+                return Err(TransportError::Unreachable("injected drop".into()));
+            }
+            let lost_ack = n.roll(faults.lost_ack);
+            let Some(peer) = n.peers.get_mut(&route.identity_key) else {
+                return Err(TransportError::Unreachable("unknown peer".into()));
+            };
+            let delivery = if peer.online {
+                if peer.inbox.send(envelope).is_err() {
+                    return Err(TransportError::Unreachable("peer stopped".into()));
+                }
+                Delivery::Direct
+            } else if peer.has_mailbox {
+                peer.mailbox.push(envelope);
+                Delivery::Mailbox
+            } else {
+                return Err(TransportError::Unreachable("peer offline".into()));
+            };
+            match delivery {
+                Delivery::Direct => n.stats.direct += 1,
+                Delivery::Mailbox => n.stats.mailbox += 1,
+            }
+            if lost_ack {
+                n.stats.lost_acks += 1;
+                return Err(TransportError::Unreachable("injected lost ACK".into()));
+            }
+            Ok(delivery)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(ik: u8) -> Route {
+        Route { identity_key: [ik; 32], device_key: [0; 32], mailboxes: vec![] }
+    }
+
+    #[tokio::test]
+    async fn delivers_direct_then_via_mailbox() {
+        let net = FakeNet::new(1, Faults::default());
+        let t = net.transport();
+        let mut rx = net.register([1; 32], true);
+        assert_eq!(t.send(route(1), b"a".to_vec()).await, Ok(Delivery::Direct));
+        assert_eq!(rx.recv().await.unwrap(), b"a");
+
+        net.set_online(&[1; 32], false);
+        assert_eq!(t.send(route(1), b"b".to_vec()).await, Ok(Delivery::Mailbox));
+        assert!(rx.try_recv().is_err());
+        net.set_online(&[1; 32], true);
+        assert_eq!(rx.recv().await.unwrap(), b"b");
+
+        assert!(t.send(route(9), b"x".to_vec()).await.is_err());
+        let _rx2 = net.register([2; 32], false);
+        net.set_online(&[2; 32], false);
+        assert!(t.send(route(2), b"x".to_vec()).await.is_err());
+        let s = net.stats();
+        assert_eq!((s.attempts, s.direct, s.mailbox), (4, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn faults_are_injected_at_roughly_the_given_rate() {
+        let net = FakeNet::new(7, Faults { drop: 0.25, lost_ack: 0.5 });
+        let t = net.transport();
+        let mut rx = net.register([1; 32], false);
+        let mut ok = 0;
+        for _ in 0..2000 {
+            if t.send(route(1), vec![0]).await.is_ok() {
+                ok += 1;
+            }
+        }
+        let s = net.stats();
+        assert!((400..600).contains(&s.dropped), "{s:?}");
+        assert!((650..850).contains(&s.lost_acks), "{s:?}");
+        assert_eq!(s.direct, 2000 - s.dropped);
+        assert_eq!(ok, s.direct - s.lost_acks);
+        let mut got = 0;
+        while rx.try_recv().is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, s.direct);
+        drop(rx);
+        net.set_faults(Faults::default());
+        assert!(t.send(route(1), vec![0]).await.is_err(), "receiver gone");
+    }
+}

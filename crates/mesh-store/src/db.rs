@@ -1,0 +1,769 @@
+//! All queries, grouped by table.
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::types::*;
+use crate::{Result, StoreError};
+
+/// Query surface over a connection or an open transaction.
+pub struct Db<'c> {
+    conn: &'c Connection,
+}
+
+fn status(code: i64) -> Result<DeliveryStatus> {
+    DeliveryStatus::from_code(code).ok_or(StoreError::Corrupt("message status"))
+}
+
+fn contact_row(r: &Row<'_>) -> rusqlite::Result<(ContactRow, i64)> {
+    Ok((
+        ContactRow {
+            id: r.get(0)?,
+            identity_key: r.get(1)?,
+            display_name: r.get(2)?,
+            card: r.get(3)?,
+            card_issued_at: r.get(4)?,
+            state: ContactState::Request, // fixed up by `finish_contact`
+            verified: r.get(6)?,
+            added_at: r.get(7)?,
+        },
+        r.get(5)?,
+    ))
+}
+
+fn finish_contact((mut c, state): (ContactRow, i64)) -> Result<ContactRow> {
+    c.state = ContactState::from_code(state).ok_or(StoreError::Corrupt("contact state"))?;
+    Ok(c)
+}
+
+const CONTACT_COLS: &str =
+    "id, identity_key, display_name, card, card_issued_at, state, verified, added_at";
+
+fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
+    Ok((
+        MessageRow {
+            id: r.get(0)?,
+            contact_id: r.get(1)?,
+            outgoing: r.get(2)?,
+            kind: MessageKind::Text, // fixed up by `finish_message`
+            body: r.get(4)?,
+            reply_to: r.get(5)?,
+            sent_at_ms: r.get(6)?,
+            received_at_ms: r.get(7)?,
+            status: DeliveryStatus::Queued, // fixed up by `finish_message`
+        },
+        r.get(3)?,
+        r.get(8)?,
+    ))
+}
+
+fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRow> {
+    m.kind = MessageKind::from_code(kind).ok_or(StoreError::Corrupt("message kind"))?;
+    m.status = status(st)?;
+    Ok(m)
+}
+
+const MESSAGE_COLS: &str =
+    "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status";
+
+fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
+    Ok(OutboxRow {
+        seq: r.get(0)?,
+        contact_id: r.get(1)?,
+        message_id: r.get(2)?,
+        envelope: r.get(3)?,
+        attempts: r.get(4)?,
+        next_attempt_ms: r.get(5)?,
+        created_ms: r.get(6)?,
+        last_error: r.get(7)?,
+    })
+}
+
+const OUTBOX_COLS: &str =
+    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error";
+
+impl<'c> Db<'c> {
+    pub(crate) fn new(conn: &'c Connection) -> Self {
+        Self { conn }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        self.conn
+    }
+
+    /// Flush the WAL into the main file.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    // ───────────── identity ─────────────
+
+    pub fn identity(&self) -> Result<Option<IdentityRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT ik_secret, dk_secret, olm_account, fallback_key, pickle_key,
+                        locator_secret, display_name, created_at FROM identity WHERE id = 1",
+                [],
+                |r| {
+                    Ok(IdentityRow {
+                        ik_secret: r.get(0)?,
+                        dk_secret: r.get(1)?,
+                        olm_account: r.get(2)?,
+                        fallback_key: r.get(3)?,
+                        pickle_key: r.get(4)?,
+                        locator_secret: r.get(5)?,
+                        display_name: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Store the identity. Fails with [`StoreError::IdentityExists`] if one is there.
+    pub fn insert_identity(&self, id: &IdentityRow) -> Result<()> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO identity
+               (id, ik_secret, dk_secret, olm_account, fallback_key, pickle_key,
+                locator_secret, display_name, created_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id.ik_secret,
+                id.dk_secret,
+                id.olm_account,
+                id.fallback_key,
+                id.pickle_key,
+                id.locator_secret,
+                id.display_name,
+                id.created_at
+            ],
+        )?;
+        if n == 0 { Err(StoreError::IdentityExists) } else { Ok(()) }
+    }
+
+    /// Save a new Olm account pickle (after a one-time key is used, etc.).
+    pub fn update_olm_account(&self, pickle: &str) -> Result<()> {
+        self.conn.execute("UPDATE identity SET olm_account = ?1 WHERE id = 1", [pickle])?;
+        Ok(())
+    }
+
+    // ───────────── contacts ─────────────
+
+    pub fn insert_contact(&self, c: &NewContact) -> Result<ContactId> {
+        self.conn.execute(
+            "INSERT INTO contacts (identity_key, display_name, card, card_issued_at, state, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![c.identity_key, c.display_name, c.card, c.card_issued_at, c.state.code(), c.added_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn contact(&self, id: ContactId) -> Result<Option<ContactRow>> {
+        self.conn
+            .query_row(&format!("SELECT {CONTACT_COLS} FROM contacts WHERE id = ?1"), [id], contact_row)
+            .optional()?
+            .map(finish_contact)
+            .transpose()
+    }
+
+    pub fn contact_by_identity(&self, identity_key: &[u8; 32]) -> Result<Option<ContactRow>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {CONTACT_COLS} FROM contacts WHERE identity_key = ?1"),
+                [identity_key],
+                contact_row,
+            )
+            .optional()?
+            .map(finish_contact)
+            .transpose()
+    }
+
+    pub fn contacts(&self) -> Result<Vec<ContactRow>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {CONTACT_COLS} FROM contacts ORDER BY id"))?;
+        let rows = stmt.query_map([], contact_row)?;
+        rows.map(|r| finish_contact(r?)).collect()
+    }
+
+    pub fn set_contact_state(&self, id: ContactId, state: ContactState) -> Result<()> {
+        self.conn.execute("UPDATE contacts SET state = ?2 WHERE id = ?1", params![id, state.code()])?;
+        Ok(())
+    }
+
+    pub fn set_contact_verified(&self, id: ContactId, verified: bool) -> Result<()> {
+        self.conn.execute("UPDATE contacts SET verified = ?2 WHERE id = ?1", params![id, verified])?;
+        Ok(())
+    }
+
+    /// Replace the stored card (a newer one arrived).
+    pub fn update_contact_card(&self, id: ContactId, card: &[u8], issued_at: u64, display_name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contacts SET card = ?2, card_issued_at = ?3, display_name = ?4 WHERE id = ?1",
+            params![id, card, issued_at, display_name],
+        )?;
+        Ok(())
+    }
+
+    // ───────────── sessions ─────────────
+
+    /// A contact's sessions, most recently used first.
+    pub fn sessions(&self, contact: ContactId) -> Result<Vec<SessionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, contact_id, pickle, last_used_ms FROM sessions
+             WHERE contact_id = ?1 ORDER BY last_used_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([contact], |r| {
+            Ok(SessionRow { session_id: r.get(0)?, contact_id: r.get(1)?, pickle: r.get(2)?, last_used_ms: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_session(&self, s: &SessionRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sessions (session_id, contact_id, pickle, last_used_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (session_id) DO UPDATE SET pickle = excluded.pickle, last_used_ms = excluded.last_used_ms",
+            params![s.session_id, s.contact_id, s.pickle, s.last_used_ms],
+        )?;
+        Ok(())
+    }
+
+    // ───────────── messages ─────────────
+
+    /// Insert a message; returns `false` (and changes nothing) if its ID exists.
+    pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
+        let n = self.conn.execute(
+            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+            params![
+                m.id,
+                m.contact_id,
+                m.outgoing,
+                m.kind.code(),
+                m.body,
+                m.reply_to,
+                m.sent_at_ms,
+                m.received_at_ms,
+                m.status.code()
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn message(&self, id: &MessageId) -> Result<Option<MessageRow>> {
+        self.conn
+            .query_row(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"), [id], message_row)
+            .optional()?
+            .map(finish_message)
+            .transpose()
+    }
+
+    /// A conversation in display order `(sent_at_ms, id)` (§5.3).
+    pub fn messages(&self, contact: ContactId) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 ORDER BY sent_at_ms, id"
+        ))?;
+        let rows = stmt.query_map([contact], message_row)?;
+        rows.map(|r| finish_message(r?)).collect()
+    }
+
+    /// Advance a message's status if the state machine allows it. Returns the
+    /// new status when it changed. `contact` must match, so one contact's
+    /// receipt can't touch another conversation.
+    pub fn advance_status(&self, id: &MessageId, contact: ContactId, to: DeliveryStatus) -> Result<Option<DeliveryStatus>> {
+        let current: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT status FROM messages WHERE id = ?1 AND contact_id = ?2",
+                params![id, contact],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else { return Ok(None) };
+        if !status(current)?.can_advance_to(to) {
+            return Ok(None);
+        }
+        self.conn.execute("UPDATE messages SET status = ?2 WHERE id = ?1", params![id, to.code()])?;
+        Ok(Some(to))
+    }
+
+    /// Incoming messages in `contact` up to and including `up_to` (display
+    /// order) that are not yet read.
+    pub fn unread_incoming_up_to(&self, contact: ContactId, up_to: &MessageId) -> Result<Vec<MessageId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id FROM messages m, messages u
+             WHERE u.id = ?2 AND u.contact_id = ?1 AND m.contact_id = ?1 AND m.outgoing = 0
+               AND m.status != ?3 AND (m.sent_at_ms, m.id) <= (u.sent_at_ms, u.id)
+             ORDER BY m.sent_at_ms, m.id",
+        )?;
+        let rows = stmt.query_map(params![contact, up_to, DeliveryStatus::Read.code()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// IDs of all incoming messages from a contact.
+    pub fn incoming_ids(&self, contact: ContactId) -> Result<Vec<MessageId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM messages WHERE contact_id = ?1 AND outgoing = 0 ORDER BY sent_at_ms, id")?;
+        let rows = stmt.query_map([contact], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ───────────── outbox ─────────────
+
+    pub fn push_outbox(&self, contact: ContactId, message_id: Option<&MessageId>, envelope: &[u8], now_ms: u64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO outbox (contact_id, message_id, envelope, next_attempt_ms, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![contact, message_id, envelope, now_ms],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The oldest entry of every contact's queue. Only heads are ever sent, so
+    /// envelopes leave in ratchet order.
+    pub fn outbox_heads(&self) -> Result<Vec<OutboxRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox WHERE seq IN (SELECT MIN(seq) FROM outbox GROUP BY contact_id)
+             ORDER BY next_attempt_ms, seq"
+        ))?;
+        let rows = stmt.query_map([], outbox_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn outbox_entry(&self, seq: i64) -> Result<Option<OutboxRow>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {OUTBOX_COLS} FROM outbox WHERE seq = ?1"), [seq], outbox_row)
+            .optional()?)
+    }
+
+    pub fn outbox_len(&self) -> Result<u64> {
+        Ok(self.conn.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))?)
+    }
+
+    /// Remove an entry (ACKed, expired or abandoned). Returns whether it existed.
+    pub fn outbox_remove(&self, seq: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM outbox WHERE seq = ?1", [seq])? == 1)
+    }
+
+    /// Remove the entries carrying `message_id`, e.g. once a receipt proves it arrived.
+    pub fn outbox_remove_message(&self, contact: ContactId, message_id: &MessageId) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM outbox WHERE contact_id = ?1 AND message_id = ?2", params![contact, message_id])?)
+    }
+
+    pub fn outbox_clear_contact(&self, contact: ContactId) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM outbox WHERE contact_id = ?1", [contact])?)
+    }
+
+    /// Record a failed attempt and when to try again.
+    pub fn outbox_retry_later(&self, seq: i64, next_attempt_ms: u64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = attempts + 1, next_attempt_ms = ?2, last_error = ?3 WHERE seq = ?1",
+            params![seq, next_attempt_ms, error],
+        )?;
+        Ok(())
+    }
+
+    /// Make every entry due now (the network changed, §6.4 step 4).
+    pub fn outbox_retry_all_now(&self, now_ms: u64) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE outbox SET next_attempt_ms = ?1 WHERE next_attempt_ms > ?1", [now_ms])?)
+    }
+
+    // ───────────── receipts ─────────────
+
+    pub fn add_pending_receipt(&self, contact: ContactId, message_id: &MessageId, kind: ReceiptKind) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_receipts (contact_id, message_id, kind) VALUES (?1, ?2, ?3)",
+            params![contact, message_id, kind.code()],
+        )?;
+        Ok(())
+    }
+
+    /// `(contact, kind)` pairs with receipts waiting.
+    pub fn pending_receipt_groups(&self) -> Result<Vec<(ContactId, ReceiptKind)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT contact_id, kind FROM pending_receipts ORDER BY contact_id, kind")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        rows.map(|r| {
+            let (c, k) = r?;
+            Ok((c, ReceiptKind::from_code(k).ok_or(StoreError::Corrupt("receipt kind"))?))
+        })
+        .collect()
+    }
+
+    /// Remove and return up to `limit` pending receipts of one kind for a contact.
+    pub fn take_pending_receipts(&self, contact: ContactId, kind: ReceiptKind, limit: usize) -> Result<Vec<MessageId>> {
+        let ids: Vec<MessageId> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT message_id FROM pending_receipts WHERE contact_id = ?1 AND kind = ?2
+                 ORDER BY message_id LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![contact, kind.code(), limit as i64], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut del =
+            self.conn.prepare("DELETE FROM pending_receipts WHERE contact_id = ?1 AND kind = ?2 AND message_id = ?3")?;
+        for id in &ids {
+            del.execute(params![contact, kind.code(), id])?;
+        }
+        Ok(ids)
+    }
+
+    // ───────────── seen envelopes ─────────────
+
+    /// Record an envelope hash. Returns `false` if it was already seen.
+    pub fn mark_seen(&self, hash: &[u8; 32], now_ms: u64) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("INSERT OR IGNORE INTO seen_envelopes (hash, seen_ms) VALUES (?1, ?2)", params![hash, now_ms])?
+            == 1)
+    }
+
+    pub fn is_seen(&self, hash: &[u8; 32]) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM seen_envelopes WHERE hash = ?1", [hash], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Forget hashes older than `before_ms` (past the mailbox TTL a replay is
+    /// no longer possible from an honest node).
+    pub fn prune_seen(&self, before_ms: u64) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM seen_envelopes WHERE seen_ms < ?1", [before_ms])?)
+    }
+
+    // ───────────── media chunks ─────────────
+
+    /// Record the chunk list of a media message (from its manifest).
+    pub fn put_chunk_ids(&self, message_id: &MessageId, chunk_ids: &[[u8; 32]]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("INSERT OR IGNORE INTO chunks (message_id, idx, chunk_id) VALUES (?1, ?2, ?3)")?;
+        for (i, id) in chunk_ids.iter().enumerate() {
+            stmt.execute(params![message_id, i as i64, id])?;
+        }
+        Ok(())
+    }
+
+    /// Store a chunk's (still encrypted) bytes.
+    pub fn store_chunk(&self, message_id: &MessageId, idx: u32, data: &[u8]) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE chunks SET data = ?3 WHERE message_id = ?1 AND idx = ?2",
+            params![message_id, idx, data],
+        )? == 1)
+    }
+
+    /// Chunks still to fetch, in order: `(idx, chunk_id)`. Drives resume (§8.3).
+    pub fn missing_chunks(&self, message_id: &MessageId) -> Result<Vec<(u32, [u8; 32])>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT idx, chunk_id FROM chunks WHERE message_id = ?1 AND data IS NULL ORDER BY idx")?;
+        let rows = stmt.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Bytes of a chunk we hold, by chunk ID (to serve `/mesh/chunk`).
+    pub fn chunk_data(&self, chunk_id: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT data FROM chunks WHERE chunk_id = ?1 AND data IS NOT NULL LIMIT 1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    // ───────────── nodes and inboxes ─────────────
+
+    /// Add a node (or return the existing one with that address).
+    pub fn add_node(&self, addr: &str, now: u64) -> Result<i64> {
+        self.conn
+            .execute("INSERT OR IGNORE INTO nodes (addr, added_at) VALUES (?1, ?2)", params![addr, now])?;
+        Ok(self.conn.query_row("SELECT id FROM nodes WHERE addr = ?1", [addr], |r| r.get(0))?)
+    }
+
+    pub fn nodes(&self) -> Result<Vec<NodeRow>> {
+        let mut stmt = self.conn.prepare("SELECT id, addr, enabled, added_at FROM nodes ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(NodeRow { id: r.get(0)?, addr: r.get(1)?, enabled: r.get(2)?, added_at: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_node_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        self.conn.execute("UPDATE nodes SET enabled = ?2 WHERE id = ?1", params![id, enabled])?;
+        Ok(())
+    }
+
+    pub fn remove_node(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn add_inbox(&self, inbox_id: &[u8; 32], node_id: i64, now: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO inboxes (inbox_id, node_id, created_at) VALUES (?1, ?2, ?3)",
+            params![inbox_id, node_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Bind an inbox handed out in a card to the contact who used it.
+    pub fn bind_inbox(&self, inbox_id: &[u8; 32], contact: ContactId) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE inboxes SET contact_id = ?2 WHERE inbox_id = ?1 AND contact_id IS NULL",
+            params![inbox_id, contact],
+        )? == 1)
+    }
+
+    /// `(inbox_id, node_id, contact)` of every inbox; `contact` once bound.
+    pub fn inboxes(&self) -> Result<Vec<InboxRow>> {
+        let mut stmt = self.conn.prepare("SELECT inbox_id, node_id, contact_id FROM inboxes ORDER BY created_at")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    fn store() -> Store {
+        Store::open_in_memory(&[7; 32]).unwrap()
+    }
+
+    fn identity() -> IdentityRow {
+        IdentityRow {
+            ik_secret: [1; 32],
+            dk_secret: [2; 32],
+            olm_account: "acct".into(),
+            fallback_key: [3; 32],
+            pickle_key: [4; 32],
+            locator_secret: [5; 32],
+            display_name: "Me".into(),
+            created_at: 100,
+        }
+    }
+
+    fn contact(db: &Db<'_>, ik: u8) -> ContactId {
+        db.insert_contact(&NewContact {
+            identity_key: [ik; 32],
+            display_name: format!("c{ik}"),
+            card: vec![ik; 10],
+            card_issued_at: 1,
+            state: ContactState::Accepted,
+            added_at: 2,
+        })
+        .unwrap()
+    }
+
+    fn msg(id: u8, contact: ContactId, outgoing: bool, sent_at_ms: u64) -> MessageRow {
+        MessageRow {
+            id: [id; 16],
+            contact_id: contact,
+            outgoing,
+            kind: MessageKind::Text,
+            body: format!("m{id}").into_bytes(),
+            reply_to: None,
+            sent_at_ms,
+            received_at_ms: (!outgoing).then_some(sent_at_ms + 1),
+            status: if outgoing { DeliveryStatus::Queued } else { DeliveryStatus::Delivered },
+        }
+    }
+
+    #[test]
+    fn identity_is_single_row() {
+        let s = store();
+        let db = s.db();
+        assert!(db.identity().unwrap().is_none());
+        db.insert_identity(&identity()).unwrap();
+        assert!(matches!(db.insert_identity(&identity()), Err(StoreError::IdentityExists)));
+        db.update_olm_account("acct2").unwrap();
+        let got = db.identity().unwrap().unwrap();
+        assert_eq!(got.olm_account, "acct2");
+        assert_eq!(got.ik_secret, [1; 32]);
+    }
+
+    #[test]
+    fn contacts_crud_and_unique_identity() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        assert!(db
+            .insert_contact(&NewContact {
+                identity_key: [1; 32],
+                display_name: "dup".into(),
+                card: vec![],
+                card_issued_at: 0,
+                state: ContactState::Request,
+                added_at: 0
+            })
+            .is_err());
+        assert_eq!(db.contact_by_identity(&[2; 32]).unwrap().unwrap().id, b);
+        assert!(db.contact_by_identity(&[9; 32]).unwrap().is_none());
+        db.set_contact_state(a, ContactState::Blocked).unwrap();
+        db.set_contact_verified(a, true).unwrap();
+        db.update_contact_card(a, &[8; 4], 50, "Alice").unwrap();
+        let c = db.contact(a).unwrap().unwrap();
+        assert_eq!((c.state, c.verified, c.card_issued_at, c.display_name.as_str()), (ContactState::Blocked, true, 50, "Alice"));
+        assert_eq!(c.card, vec![8; 4]);
+        assert_eq!(db.contacts().unwrap().len(), 2);
+        assert!(db.contact(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn sessions_ordered_by_last_use_and_upserted() {
+        let s = store();
+        let db = s.db();
+        let c = contact(&db, 1);
+        for (id, t) in [("s1", 10), ("s2", 30), ("s3", 20)] {
+            db.upsert_session(&SessionRow { session_id: id.into(), contact_id: c, pickle: id.into(), last_used_ms: t })
+                .unwrap();
+        }
+        let order: Vec<_> = db.sessions(c).unwrap().into_iter().map(|s| s.session_id).collect();
+        assert_eq!(order, ["s2", "s3", "s1"]);
+        db.upsert_session(&SessionRow { session_id: "s1".into(), contact_id: c, pickle: "new".into(), last_used_ms: 40 })
+            .unwrap();
+        let first = &db.sessions(c).unwrap()[0];
+        assert_eq!((first.session_id.as_str(), first.pickle.as_str()), ("s1", "new"));
+    }
+
+    #[test]
+    fn messages_dedupe_order_and_status_machine() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        assert!(db.insert_message(&msg(3, a, false, 300)).unwrap());
+        assert!(db.insert_message(&msg(1, a, true, 100)).unwrap());
+        assert!(db.insert_message(&msg(2, a, false, 100)).unwrap());
+        assert!(!db.insert_message(&msg(1, a, true, 999)).unwrap(), "duplicate id accepted");
+        let ids: Vec<_> = db.messages(a).unwrap().iter().map(|m| m.id[0]).collect();
+        assert_eq!(ids, [1, 2, 3]); // (sent_at_ms, id)
+
+        let id = [1; 16];
+        assert_eq!(db.advance_status(&id, a, DeliveryStatus::Mailbox).unwrap(), Some(DeliveryStatus::Mailbox));
+        assert_eq!(db.advance_status(&id, b, DeliveryStatus::Read).unwrap(), None, "other contact");
+        assert_eq!(db.advance_status(&id, a, DeliveryStatus::Read).unwrap(), Some(DeliveryStatus::Read));
+        assert_eq!(db.advance_status(&id, a, DeliveryStatus::Delivered).unwrap(), None);
+        assert_eq!(db.advance_status(&[9; 16], a, DeliveryStatus::Sent).unwrap(), None);
+        assert_eq!(db.message(&id).unwrap().unwrap().status, DeliveryStatus::Read);
+        assert!(db.message(&[9; 16]).unwrap().is_none());
+
+        assert_eq!(db.unread_incoming_up_to(a, &[2; 16]).unwrap(), vec![[2; 16]]);
+        assert_eq!(db.unread_incoming_up_to(a, &[3; 16]).unwrap(), vec![[2; 16], [3; 16]]);
+        assert!(db.unread_incoming_up_to(b, &[3; 16]).unwrap().is_empty());
+        assert_eq!(db.incoming_ids(a).unwrap(), vec![[2; 16], [3; 16]]);
+
+        // Corrupt rows are reported, not mis-read.
+        db.conn.execute("UPDATE messages SET status = 42 WHERE id = ?1", [[2u8; 16]]).unwrap();
+        assert!(matches!(db.message(&[2; 16]), Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn outbox_heads_are_fifo_per_contact() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        let a1 = db.push_outbox(a, Some(&[1; 16]), b"a1", 10).unwrap();
+        let a2 = db.push_outbox(a, Some(&[2; 16]), b"a2", 10).unwrap();
+        let b1 = db.push_outbox(b, None, b"b1", 5).unwrap();
+        let heads: Vec<_> = db.outbox_heads().unwrap().into_iter().map(|r| r.seq).collect();
+        assert_eq!(heads, [b1, a1]); // by due time
+
+        db.outbox_retry_later(a1, 500, "offline").unwrap();
+        let e = db.outbox_entry(a1).unwrap().unwrap();
+        assert_eq!((e.attempts, e.next_attempt_ms, e.last_error.as_deref()), (1, 500, Some("offline")));
+        // Still a1 at the head of a's queue: a2 can't overtake it.
+        assert!(db.outbox_heads().unwrap().iter().all(|r| r.seq != a2));
+        assert_eq!(db.outbox_retry_all_now(20).unwrap(), 1);
+        assert_eq!(db.outbox_entry(a1).unwrap().unwrap().next_attempt_ms, 20);
+
+        assert!(db.outbox_remove(a1).unwrap());
+        assert!(!db.outbox_remove(a1).unwrap());
+        assert_eq!(db.outbox_heads().unwrap().iter().find(|r| r.contact_id == a).unwrap().seq, a2);
+        assert_eq!(db.outbox_remove_message(a, &[2; 16]).unwrap(), 1);
+        assert_eq!(db.outbox_len().unwrap(), 1);
+        assert_eq!(db.outbox_clear_contact(b).unwrap(), 1);
+        assert_eq!(db.outbox_len().unwrap(), 0);
+        assert!(db.outbox_entry(b1).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_receipts_batch_and_drain() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        for i in 0..5u8 {
+            db.add_pending_receipt(a, &[i; 16], ReceiptKind::Delivered).unwrap();
+        }
+        db.add_pending_receipt(a, &[0; 16], ReceiptKind::Delivered).unwrap(); // idempotent
+        db.add_pending_receipt(a, &[9; 16], ReceiptKind::Read).unwrap();
+        assert_eq!(
+            db.pending_receipt_groups().unwrap(),
+            vec![(a, ReceiptKind::Delivered), (a, ReceiptKind::Read)]
+        );
+        assert_eq!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().len(), 3);
+        assert_eq!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().len(), 2);
+        assert!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().is_empty());
+        assert_eq!(db.take_pending_receipts(a, ReceiptKind::Read, 3).unwrap(), vec![[9; 16]]);
+        assert!(db.pending_receipt_groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn seen_envelopes_and_pruning() {
+        let s = store();
+        let db = s.db();
+        assert!(db.mark_seen(&[1; 32], 10).unwrap());
+        assert!(!db.mark_seen(&[1; 32], 20).unwrap());
+        assert!(db.is_seen(&[1; 32]).unwrap());
+        assert!(!db.is_seen(&[2; 32]).unwrap());
+        db.mark_seen(&[2; 32], 30).unwrap();
+        assert_eq!(db.prune_seen(25).unwrap(), 1);
+        assert!(!db.is_seen(&[1; 32]).unwrap());
+    }
+
+    #[test]
+    fn chunk_state_supports_resume() {
+        let mut s = store();
+        let a = contact(&s.db(), 1);
+        s.db().insert_message(&msg(1, a, false, 1)).unwrap();
+        let ids = [[0xA0; 32], [0xA1; 32], [0xA2; 32]];
+        s.write(|db| db.put_chunk_ids(&[1; 16], &ids)).unwrap();
+        assert_eq!(s.db().missing_chunks(&[1; 16]).unwrap().len(), 3);
+        assert!(s.db().store_chunk(&[1; 16], 1, b"ct1").unwrap());
+        assert!(!s.db().store_chunk(&[1; 16], 7, b"nope").unwrap());
+        assert_eq!(s.db().missing_chunks(&[1; 16]).unwrap(), vec![(0, ids[0]), (2, ids[2])]);
+        assert_eq!(s.db().chunk_data(&ids[1]).unwrap().as_deref(), Some(&b"ct1"[..]));
+        assert!(s.db().chunk_data(&ids[0]).unwrap().is_none());
+        // Deleting the message drops its chunks.
+        s.db().conn.execute("DELETE FROM messages", []).unwrap();
+        assert!(s.db().missing_chunks(&[1; 16]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nodes_and_inboxes() {
+        let s = store();
+        let db = s.db();
+        let n = db.add_node("/dns4/node1/udp/4001/quic-v1", 1).unwrap();
+        assert_eq!(db.add_node("/dns4/node1/udp/4001/quic-v1", 2).unwrap(), n);
+        db.set_node_enabled(n, false).unwrap();
+        assert!(!db.nodes().unwrap()[0].enabled);
+        let c = contact(&db, 1);
+        db.add_inbox(&[5; 32], n, 3).unwrap();
+        assert!(db.bind_inbox(&[5; 32], c).unwrap());
+        assert!(!db.bind_inbox(&[5; 32], c).unwrap(), "already bound");
+        assert_eq!(db.inboxes().unwrap(), vec![([5; 32], n, Some(c))]);
+        db.remove_node(n).unwrap();
+        assert!(db.nodes().unwrap().is_empty());
+        assert!(db.inboxes().unwrap().is_empty(), "inboxes go with their node");
+    }
+}

@@ -1,0 +1,31 @@
+use mesh_crypto::CryptoError;
+use mesh_store::StoreError;
+
+/// Errors from the core API.
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error("no identity yet; call create_identity first")]
+    NoIdentity,
+    #[error("no such contact")]
+    NoSuchContact,
+    #[error("contact has not been accepted")]
+    ContactNotAccepted,
+    #[error("contact is blocked")]
+    ContactBlocked,
+    #[error("that is your own card")]
+    OwnCard,
+    #[error("add a community node first; a contact card needs a mailbox")]
+    NoMailboxNode,
+    #[error("display name is longer than 64 bytes")]
+    NameTooLong,
+    #[error("envelope rejected: {0}")]
+    Rejected(&'static str),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("protobuf decode failed: {0}")]
+    Decode(#[from] prost::DecodeError),
+}
+
+pub type Result<T, E = CoreError> = std::result::Result<T, E>;

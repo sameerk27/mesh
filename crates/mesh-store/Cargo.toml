@@ -1,0 +1,18 @@
+[package]
+name = "mesh-store"
+description = "Mesh encrypted local store: SQLCipher schema and migrations (PROTOCOL.md §9)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

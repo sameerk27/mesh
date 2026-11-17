@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mesh-proto", "crates/mesh-crypto"]
+members = ["crates/mesh-proto", "crates/mesh-crypto", "crates/mesh-store", "crates/mesh-core"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,8 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 mesh-proto = { path = "crates/mesh-proto" }
+mesh-crypto = { path = "crates/mesh-crypto" }
+mesh-store = { path = "crates/mesh-store" }
 
 prost = "0.14.6"
 prost-build = "0.14.6"
@@ -30,6 +32,13 @@ base45 = "3.2.0"
 getrandom = "0.4.3"
 zeroize = { version = "1.9.2", features = ["derive"] }
 thiserror = "2.0.21"
+
+# SQLCipher with OpenSSL built from source, so no system OpenSSL dev files are
+# needed on Windows, Linux CI or the Android NDK (§9).
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint"] }
+tokio = { version = "1.54.1", default-features = false }
+tempfile = "3.27.0"
+tracing = "0.1.44"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -17,6 +17,7 @@ Rule: each phase ends with a demo that runs. Don't start the next phase until th
 - Rust stable with targets `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`
 - `cargo-ndk`, Android Studio, NDK r27+, JDK 17
 - `protoc` (only if using prost-build; otherwise use the vendored build)
+- SQLCipher's OpenSSL is built from source (`bundled-sqlcipher-vendored-openssl`). Linux and the Android NDK need only `perl` and `make`. Windows needs a native Perl (Strawberry Perl), because Git's MSYS Perl is rejected; point `OPENSSL_SRC_PERL` at it in the git-ignored `.cargo/config.toml`. The first build compiles OpenSSL (about 30 minutes on Windows); later builds reuse it.
 - CI: GitHub Actions running `cargo test`, `cargo clippy -D warnings`, and the Android `assembleDebug` build
 
 ## 2. Repository layout

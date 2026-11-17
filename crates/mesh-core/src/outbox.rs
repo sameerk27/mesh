@@ -1,0 +1,148 @@
+//! The outbox worker: sends queued envelopes and drives delivery status
+//! (§6.4 step 4, BUILD_PLAN.md P2).
+//!
+//! Envelopes are sealed when a message is queued, so the ratchet state and
+//! the outbox row commit together. Each contact's queue is FIFO and only its
+//! head is in flight, which keeps envelopes in ratchet order (vodozemac only
+//! keeps 40 skipped message keys). Contacts are served in parallel.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mesh_store::{ContactId, DeliveryStatus, OutboxRow};
+use tokio::task::JoinSet;
+
+use crate::core::{Inner, now_ms};
+use crate::transport::{Delivery, TransportError};
+
+/// Retry delay after `attempts` failures: `base · 2^(attempts−1)`, capped,
+/// plus up to 10% jitter so many queued messages don't retry in lockstep.
+pub fn backoff(attempts: u32, base: Duration, cap: Duration) -> Duration {
+    let exp = attempts.saturating_sub(1).min(31);
+    let delay = base.saturating_mul(1u32 << exp).min(cap);
+    let mut r = [0u8; 2];
+    getrandom::fill(&mut r).expect("OS random number generator failed");
+    let jitter = delay.mul_f64(f64::from(u16::from_le_bytes(r)) / f64::from(u16::MAX) / 10.0);
+    delay + jitter
+}
+
+/// Longest the worker sleeps with nothing due, as a safety net.
+const IDLE: Duration = Duration::from_secs(60);
+
+pub(crate) async fn run(inner: Arc<Inner>) {
+    let mut in_flight: HashSet<ContactId> = HashSet::new();
+    let mut tasks: JoinSet<ContactId> = JoinSet::new();
+    while !inner.is_stopping() {
+        inner.flush_receipts();
+        let now = now_ms();
+        let mut next_due: Option<u64> = None;
+        for head in inner.outbox_heads() {
+            if in_flight.contains(&head.contact_id) {
+                continue;
+            }
+            if head.next_attempt_ms > now {
+                next_due = Some(next_due.map_or(head.next_attempt_ms, |d| d.min(head.next_attempt_ms)));
+                continue;
+            }
+            let Some(route) = inner.route(head.contact_id) else { continue };
+            in_flight.insert(head.contact_id);
+            let inner = inner.clone();
+            tasks.spawn(async move {
+                let contact = head.contact_id;
+                let result = inner.transport.send(route, head.envelope.clone()).await;
+                inner.on_send_result(&head, result);
+                contact
+            });
+        }
+        let sleep = next_due.map_or(IDLE, |due| Duration::from_millis(due.saturating_sub(now)));
+        tokio::select! {
+            _ = inner.wake.notified() => {}
+            Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(contact) = done {
+                    in_flight.remove(&contact);
+                } else {
+                    // A send task panicked; we can't tell whose, so recheck all.
+                    in_flight.clear();
+                    tasks.abort_all();
+                }
+            }
+            _ = tokio::time::sleep(sleep) => {}
+        }
+    }
+    tasks.abort_all();
+}
+
+impl Inner {
+    /// Apply a transport result to the outbox and the message status.
+    pub(crate) fn on_send_result(&self, row: &OutboxRow, result: Result<Delivery, TransportError>) {
+        let now = now_ms();
+        let outcome = match result {
+            Ok(Delivery::Direct) => Outcome::Done(DeliveryStatus::Sent),
+            Ok(Delivery::Mailbox) => Outcome::Done(DeliveryStatus::Mailbox),
+            Err(TransportError::Rejected(e)) => Outcome::Fail(e),
+            Err(TransportError::Unreachable(e)) => {
+                let age = Duration::from_millis(now.saturating_sub(row.created_ms));
+                if age >= self.config.max_age {
+                    Outcome::Fail(format!("expired: {e}"))
+                } else {
+                    let delay = backoff(row.attempts + 1, self.config.retry_base, self.config.retry_cap);
+                    Outcome::Retry(now + delay.as_millis() as u64, e)
+                }
+            }
+        };
+        let changed = self.with_store(|db| {
+            match &outcome {
+                Outcome::Retry(at, e) => {
+                    db.outbox_retry_later(row.seq, *at, e)?;
+                    return Ok(None);
+                }
+                Outcome::Done(_) | Outcome::Fail(_) => {
+                    if !db.outbox_remove(row.seq)? {
+                        return Ok(None); // a receipt or block already removed it
+                    }
+                }
+            }
+            let to = match &outcome {
+                Outcome::Done(s) => *s,
+                Outcome::Fail(e) => {
+                    tracing::info!(seq = row.seq, error = %e, "giving up on envelope");
+                    DeliveryStatus::Failed
+                }
+                Outcome::Retry(..) => unreachable!("handled above"),
+            };
+            match &row.message_id {
+                Some(id) => Ok(db.advance_status(id, row.contact_id, to)?.map(|s| (*id, s))),
+                None => Ok(None),
+            }
+        });
+        if let Some((id, status)) = changed {
+            self.emit_status(id, row.contact_id, status);
+        }
+    }
+}
+
+enum Outcome {
+    Done(DeliveryStatus),
+    Retry(u64, String),
+    Fail(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_from_base_to_cap() {
+        let base = Duration::from_secs(30);
+        let cap = Duration::from_secs(3600);
+        let expect = [30, 60, 120, 240, 480, 960, 1920, 3600, 3600];
+        for (i, secs) in expect.into_iter().enumerate() {
+            let d = backoff(i as u32 + 1, base, cap);
+            let lo = Duration::from_secs(secs);
+            assert!(d >= lo && d <= lo + lo / 10, "attempt {}: {d:?}", i + 1);
+        }
+        assert!(backoff(u32::MAX, base, cap) <= cap + cap / 10);
+        assert!(backoff(0, base, cap) >= base);
+    }
+}

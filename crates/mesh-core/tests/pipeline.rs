@@ -1,0 +1,446 @@
+//! P2 done-criterion and pipeline behaviour, over the in-memory fake network.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mesh_core::fake::{FakeNet, Faults};
+use mesh_core::*;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+const NODE: &str = "/dns4/node.example/udp/4001/quic-v1/p2p/12D3KooWExample";
+
+fn fast() -> Config {
+    Config {
+        retry_base: Duration::from_millis(2),
+        retry_cap: Duration::from_millis(40),
+        event_capacity: 100_000,
+        ..Config::default()
+    }
+}
+
+struct Peer {
+    core: Arc<MeshCore>,
+    ik: [u8; 32],
+    events: Option<broadcast::Receiver<Event>>,
+    pump: JoinHandle<()>,
+}
+
+impl Peer {
+    fn new(net: &FakeNet, name: &str, mailbox: bool, store: Store, config: Config) -> Self {
+        let core = Arc::new(MeshCore::open(store, net.transport(), config).unwrap());
+        if core.identity_key().is_none() {
+            core.create_identity(name).unwrap();
+            core.add_node(NODE).unwrap();
+        }
+        let events = Some(core.subscribe());
+        let ik = core.identity_key().unwrap();
+        let mut rx = net.register(ik, mailbox);
+        let c = core.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(env) = rx.recv().await {
+                c.receive(&env).expect("receive failed");
+            }
+        });
+        Self { core, ik, events, pump }
+    }
+
+    fn mem(net: &FakeNet, name: &str) -> Self {
+        Self::new(net, name, true, Store::open_in_memory(&[0x5A; 32]).unwrap(), fast())
+    }
+
+    /// Every event buffered so far (the test config's bus is large enough).
+    fn drain_events(&mut self) -> Vec<Event> {
+        let rx = self.events.as_mut().unwrap();
+        let mut out = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(e) => out.push(e),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => panic!("event bus lagged by {n}"),
+                Err(_) => return out,
+            }
+        }
+    }
+
+    async fn stop(self) {
+        self.pump.abort();
+        self.core.shutdown().await;
+    }
+}
+
+/// Both peers scan each other's QR.
+fn pair(a: &Peer, b: &Peer) -> (ContactId, ContactId) {
+    let b_at_a = a.core.add_contact(&b.core.my_contact_card_qr().unwrap()).unwrap();
+    let a_at_b = b.core.add_contact(&a.core.my_contact_card_qr().unwrap()).unwrap();
+    (b_at_a, a_at_b)
+}
+
+async fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn texts(core: &MeshCore, contact: ContactId, outgoing: bool) -> Vec<String> {
+    core.messages(contact)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.outgoing == outgoing)
+        .map(|m| match m.body {
+            MessageBody::Text(t) => t,
+            MessageBody::Media(_) => panic!("unexpected media"),
+        })
+        .collect()
+}
+
+fn all_at_least(core: &MeshCore, contact: ContactId, status: DeliveryStatus) -> bool {
+    core.messages(contact)
+        .unwrap()
+        .iter()
+        .filter(|m| m.outgoing)
+        .all(|m| m.status == status || (status == DeliveryStatus::Delivered && m.status == DeliveryStatus::Read))
+}
+
+/// BUILD_PLAN.md P2 "done when": 1,000 messages between two cores over a fake
+/// transport, with no losses and no duplicates. Here 1,000 go each way at the
+/// same time, while 20% of sends fail, 15% of ACKs are lost (so receivers see
+/// retransmissions), and Bob drops offline twice (so some go via his mailbox).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thousand_messages_each_way_no_loss_no_duplicates() {
+    const N: usize = 1000;
+    let net = FakeNet::new(0xC0FFEE, Faults { drop: 0.20, lost_ack: 0.15 });
+    let mut alice = Peer::mem(&net, "Alice");
+    let mut bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    // Bob's phone starts asleep: the first sends land in his mailbox.
+    net.set_online(&bob.ik, false);
+
+    let a = alice.core.clone();
+    let send_a = tokio::spawn(async move {
+        let mut ids = Vec::new();
+        for i in 0..N {
+            ids.push(a.send_text(bob_id, &format!("a→b {i}"), None).unwrap());
+            if i % 50 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        ids
+    });
+    let b = bob.core.clone();
+    let send_b = tokio::spawn(async move {
+        let mut ids = Vec::new();
+        for i in 0..N {
+            ids.push(b.send_text(alice_id, &format!("b→a {i}"), None).unwrap());
+            if i % 50 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        ids
+    });
+    until("deposits while asleep", 60, || net.stats().mailbox >= 20).await;
+    net.set_online(&bob.ik, true);
+    // And sleeps once more mid-stream.
+    until("half delivered", 60, || texts(&bob.core, alice_id, false).len() >= N / 2).await;
+    net.set_online(&bob.ik, false);
+    let before = net.stats().mailbox;
+    until("more deposits", 60, || net.stats().mailbox >= before + 20).await;
+    net.set_online(&bob.ik, true);
+    let a_ids = send_a.await.unwrap();
+    let b_ids = send_b.await.unwrap();
+
+    until("all messages delivered both ways", 120, || {
+        texts(&bob.core, alice_id, false).len() == N
+            && texts(&alice.core, bob_id, false).len() == N
+            && all_at_least(&alice.core, bob_id, DeliveryStatus::Delivered)
+            && all_at_least(&bob.core, alice_id, DeliveryStatus::Delivered)
+    })
+    .await;
+
+    // No losses, no duplicates, and nothing garbled.
+    let want_ab: HashSet<String> = (0..N).map(|i| format!("a→b {i}")).collect();
+    let want_ba: HashSet<String> = (0..N).map(|i| format!("b→a {i}")).collect();
+    assert_eq!(texts(&bob.core, alice_id, false).into_iter().collect::<HashSet<_>>(), want_ab);
+    assert_eq!(texts(&alice.core, bob_id, false).into_iter().collect::<HashSet<_>>(), want_ba);
+
+    // Read receipts: Bob reads everything.
+    let last = bob.core.messages(alice_id).unwrap().into_iter().rfind(|m| !m.outgoing).unwrap();
+    bob.core.mark_read(alice_id, last.id).unwrap();
+    until("read receipts", 60, || all_at_least(&alice.core, bob_id, DeliveryStatus::Read)).await;
+    until("outboxes drained", 60, || {
+        alice.core.outbox_len().unwrap() == 0 && bob.core.outbox_len().unwrap() == 0
+    })
+    .await;
+
+    // The faults really happened.
+    let s = net.stats();
+    assert!(s.dropped > 100 && s.lost_acks > 100, "{s:?}");
+    assert!(s.mailbox > 0, "mailbox path not exercised: {s:?}");
+
+    let a_events = alice.drain_events();
+    let b_events = bob.drain_events();
+    alice.stop().await;
+    bob.stop().await;
+
+    // Each incoming message raised exactly one Message event.
+    for (events, n) in [(&a_events, N), (&b_events, N)] {
+        let mut seen = HashMap::new();
+        for e in events.iter() {
+            if let Event::Message(m) = e {
+                *seen.entry(m.id).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(seen.len(), n);
+        assert!(seen.values().all(|&c| c == 1), "duplicate message event");
+    }
+    // Status events per outgoing message only ever move forward.
+    for (events, ids) in [(&a_events, &a_ids), (&b_events, &b_ids)] {
+        let ids: HashSet<_> = ids.iter().collect();
+        let mut last: HashMap<MessageId, DeliveryStatus> = HashMap::new();
+        for e in events.iter() {
+            if let Event::Status { id, status, .. } = e {
+                assert!(ids.contains(id));
+                if let Some(prev) = last.insert(*id, *status) {
+                    assert!(prev.can_advance_to(*status), "{prev:?} -> {status:?}");
+                }
+            }
+        }
+        assert_eq!(last.len(), N);
+    }
+    // Only Bob read; only Alice gets read ticks.
+    assert!(!b_events.iter().any(|e| matches!(e, Event::Status { status: DeliveryStatus::Read, .. })));
+    assert!(a_events.iter().any(|e| matches!(e, Event::Status { status: DeliveryStatus::Read, .. })));
+}
+
+/// §4.2 remote add: Bob has Alice's card, Alice doesn't have his.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contact_request_is_held_until_accepted() {
+    let net = FakeNet::new(1, Faults::default());
+    let mut alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let alice_at_bob = bob.core.add_contact(&alice.core.my_contact_card_qr().unwrap()).unwrap();
+    let mut events = alice.events.take().unwrap();
+
+    let id = bob.core.send_text(alice_at_bob, "hi, it's Bob", None).unwrap();
+    let Event::ContactRequest { contact: bob_at_alice, display_name } =
+        tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap()
+    else {
+        panic!("expected a contact request")
+    };
+    assert_eq!(display_name, "Bob");
+    assert_eq!(alice.core.contact(bob_at_alice).unwrap().state, ContactState::Request);
+    until("message stored", 10, || alice.core.messages(bob_at_alice).unwrap().len() == 1).await;
+    // Held: Alice can't reply yet, and Bob gets no delivered tick.
+    assert!(matches!(alice.core.send_text(bob_at_alice, "x", None), Err(CoreError::ContactNotAccepted)));
+    until("sent", 10, || bob.core.message(&id).unwrap().unwrap().status == DeliveryStatus::Sent).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bob.core.message(&id).unwrap().unwrap().status, DeliveryStatus::Sent);
+    assert!(events.try_recv().is_err(), "no Message event before accepting");
+
+    alice.core.accept_contact(bob_at_alice).unwrap();
+    until("delivered after accept", 10, || {
+        bob.core.message(&id).unwrap().unwrap().status == DeliveryStatus::Delivered
+    })
+    .await;
+    alice.core.send_text(bob_at_alice, "hello Bob", None).unwrap();
+    until("reply", 10, || texts(&bob.core, alice_at_bob, false) == ["hello Bob"]).await;
+    assert_eq!(alice.core.safety_number(bob_at_alice).unwrap(), bob.core.safety_number(alice_at_bob).unwrap());
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Queued messages, sessions and keys survive a restart of the sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbox_and_sessions_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.db");
+    let key = [0x42; 32];
+    let net = FakeNet::new(2, Faults::default());
+
+    let alice = Peer::new(&net, "Alice", false, Store::open(&path, &key).unwrap(), fast());
+    let bob = Peer::new(&net, "Bob", false, Store::open_in_memory(&[1; 32]).unwrap(), fast());
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "before", None).unwrap();
+    until("first", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+
+    // Bob goes offline with no mailbox: Alice's next messages stay queued.
+    net.set_online(&bob.ik, false);
+    let queued: Vec<_> = (0..5).map(|i| alice.core.send_text(bob_id, &format!("q{i}"), None).unwrap()).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(alice.core.outbox_len().unwrap() >= 5);
+    let alice_ik = alice.ik;
+    alice.stop().await;
+
+    // Restart Alice from disk; Bob comes back.
+    let alice = Peer::new(&net, "Alice", false, Store::open(&path, &key).unwrap(), fast());
+    assert_eq!(alice.ik, alice_ik, "identity reloaded");
+    net.set_online(&bob.ik, true);
+    alice.core.on_network_changed().unwrap();
+    until("queued delivered after restart", 20, || {
+        queued.iter().all(|id| alice.core.message(id).unwrap().unwrap().status == DeliveryStatus::Delivered)
+    })
+    .await;
+    // The ratchet continues in both directions.
+    bob.core.send_text(alice_id, "after", None).unwrap();
+    until("reply after restart", 10, || texts(&alice.core, bob_id, false) == ["after"]).await;
+    assert_eq!(texts(&bob.core, alice_id, false), ["before", "q0", "q1", "q2", "q3", "q4"]);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_and_expired_sends_fail() {
+    let net = FakeNet::new(3, Faults::default());
+    let alice = Peer::new(
+        &net,
+        "Alice",
+        false,
+        Store::open_in_memory(&[3; 32]).unwrap(),
+        Config { max_age: Duration::from_millis(150), ..fast() },
+    );
+    // Bob is offline and has no mailbox: every attempt fails until max_age.
+    let bob = Peer::new(&net, "Bob", false, Store::open_in_memory(&[4; 32]).unwrap(), fast());
+    let (bob_id, _) = pair(&alice, &bob);
+    net.set_online(&bob.ik, false);
+
+    let id = alice.core.send_text(bob_id, "into the void", None).unwrap();
+    until("failed after max_age", 10, || {
+        alice.core.message(&id).unwrap().unwrap().status == DeliveryStatus::Failed
+    })
+    .await;
+    assert_eq!(alice.core.outbox_len().unwrap(), 0);
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// A transport that refuses everything for good.
+struct Refuse;
+impl Transport for Refuse {
+    fn send(&self, _: Route, _: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>> {
+        Box::pin(async { Err(TransportError::Rejected("inbox deleted".into())) })
+    }
+}
+
+#[tokio::test]
+async fn permanently_rejected_send_fails_at_once() {
+    let net = FakeNet::new(6, Faults::default());
+    let bob = Peer::mem(&net, "Bob");
+    let alice = MeshCore::open(Store::open_in_memory(&[8; 32]).unwrap(), Arc::new(Refuse), fast()).unwrap();
+    alice.create_identity("Alice").unwrap();
+    alice.add_node(NODE).unwrap();
+    let bob_id = alice.add_contact(&bob.core.my_contact_card_qr().unwrap()).unwrap();
+    let mut events = alice.subscribe();
+    let id = alice.send_text(bob_id, "x", None).unwrap();
+    let mut statuses = Vec::new();
+    while statuses.last() != Some(&DeliveryStatus::Failed) {
+        if let Event::Status { id: got, status, .. } = events.recv().await.unwrap() {
+            assert_eq!(got, id);
+            statuses.push(status);
+        }
+    }
+    assert_eq!(statuses, [DeliveryStatus::Queued, DeliveryStatus::Failed]);
+    // The intro envelope (no message id) was dropped too.
+    until("outbox empty", 5, || alice.outbox_len().unwrap() == 0).await;
+    alice.shutdown().await;
+    bob.stop().await;
+}
+
+/// A retransmitted envelope (lost ACK) is recognised, not re-processed.
+#[tokio::test]
+async fn retransmission_is_a_duplicate() {
+    let net = FakeNet::new(7, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    // Bob without a pump, so the test sees his raw envelopes.
+    let bob = MeshCore::open(Store::open_in_memory(&[2; 32]).unwrap(), net.transport(), fast()).unwrap();
+    bob.create_identity("Bob").unwrap();
+    bob.add_node(NODE).unwrap();
+    let mut wire = net.register(bob.identity_key().unwrap(), false);
+    let bob_id = alice.core.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
+    let alice_id = bob.add_contact(&alice.core.my_contact_card_qr().unwrap()).unwrap();
+
+    alice.core.send_text(bob_id, "once", None).unwrap();
+    let intro = wire.recv().await.unwrap();
+    let text = wire.recv().await.unwrap();
+    assert_eq!(bob.receive(&intro).unwrap(), Inbound::Accepted);
+    assert_eq!(bob.receive(&text).unwrap(), Inbound::Accepted);
+    assert_eq!(bob.receive(&text).unwrap(), Inbound::Duplicate);
+    assert_eq!(bob.receive(&intro).unwrap(), Inbound::Duplicate);
+    assert_eq!(texts(&bob, alice_id, false), ["once"]);
+
+    // A flipped byte is an error, and doesn't poison the session.
+    alice.core.send_text(bob_id, "twice", None).unwrap();
+    let mut env = wire.recv().await.unwrap();
+    let last = env.len() - 1;
+    env[last] ^= 1;
+    assert!(bob.receive(&env).is_err());
+    env[last] ^= 1;
+    assert_eq!(bob.receive(&env).unwrap(), Inbound::Accepted);
+    assert_eq!(texts(&bob, alice_id, false), ["once", "twice"]);
+
+    alice.stop().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicates_blocking_and_bad_input() {
+    let net = FakeNet::new(4, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let mallory = Peer::mem(&net, "Mallory");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+
+    alice.core.send_text(bob_id, "one", None).unwrap();
+    until("one", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+
+    // Garbage is an error, not a panic; your own card is refused.
+    assert!(bob.core.receive(b"\xff\xff\xff").is_err());
+    assert!(matches!(bob.core.add_contact(&bob.core.my_contact_card_qr().unwrap()), Err(CoreError::OwnCard)));
+
+    // Mallory adds Bob remotely; her intro makes her a request, which Bob blocks.
+    let mal_qr = mallory.core.my_contact_card_qr().unwrap();
+    let bob_at_mal = mallory.core.add_contact(&bob.core.my_contact_card_qr().unwrap()).unwrap();
+    let mut bob_events = bob.core.subscribe();
+    mallory.core.send_text(bob_at_mal, "spam", None).unwrap();
+    let mal_at_bob = loop {
+        if let Event::ContactRequest { contact, .. } = bob_events.recv().await.unwrap() {
+            break contact;
+        }
+    };
+    until("spam stored", 10, || bob.core.messages(mal_at_bob).unwrap().len() == 1).await;
+    bob.core.block_contact(mal_at_bob).unwrap();
+    assert!(matches!(bob.core.accept_contact(mal_at_bob), Err(CoreError::ContactBlocked)));
+    assert!(matches!(bob.core.add_contact(&mal_qr), Err(CoreError::ContactBlocked)));
+    assert!(matches!(bob.core.send_text(mal_at_bob, "x", None), Err(CoreError::ContactBlocked)));
+    mallory.core.send_text(bob_at_mal, "more spam", None).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bob.core.messages(mal_at_bob).unwrap().len(), 1, "blocked sender's mail is dropped");
+
+    assert!(matches!(alice.core.contact(999), Err(CoreError::NoSuchContact)));
+    assert!(matches!(alice.core.send_text(999, "x", None), Err(CoreError::NoSuchContact)));
+    assert!(matches!(alice.core.create_identity("again"), Err(CoreError::Store(_))));
+    assert!(alice.core.set_verified(bob_id, true).is_ok());
+    assert!(alice.core.contact(bob_id).unwrap().verified);
+    assert_eq!(alice.core.contacts().unwrap().len(), 1);
+
+    alice.stop().await;
+    bob.stop().await;
+    mallory.stop().await;
+}
+
+#[tokio::test]
+async fn needs_identity_and_node() {
+    let net = FakeNet::new(5, Faults::default());
+    let core = MeshCore::open(Store::open_in_memory(&[9; 32]).unwrap(), net.transport(), Config::default()).unwrap();
+    assert!(matches!(core.my_contact_card_qr(), Err(CoreError::NoIdentity)));
+    assert!(matches!(core.receive(b"x"), Err(CoreError::NoIdentity)));
+    assert!(matches!(core.create_identity(&"x".repeat(65)), Err(CoreError::NameTooLong)));
+    core.create_identity("Solo").unwrap();
+    assert!(matches!(core.my_contact_card_qr(), Err(CoreError::NoMailboxNode)));
+    core.add_node(NODE).unwrap();
+    assert!(core.my_contact_card_qr().unwrap().starts_with("MESH1:"));
+    core.shutdown().await;
+}

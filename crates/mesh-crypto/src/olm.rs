@@ -43,6 +43,25 @@ fn olm_message(kind: MessageType, ciphertext: &[u8]) -> Result<OlmMessage> {
         .map_err(|_| CryptoError::Malformed("olm message"))
 }
 
+/// Unauthenticated header fields of a pre-key message, readable before any
+/// session exists. Used to pick the matching session, or to learn a new
+/// contact's Olm key before its `ContactIntro` is decrypted (§4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreKeyInfo {
+    /// Sender's Olm Curve25519 identity key, as claimed by the message.
+    pub sender_curve25519: [u8; 32],
+    /// ID of the session this message belongs to.
+    pub session_id: String,
+}
+
+/// Read the header of a pre-key message without decrypting it.
+pub fn prekey_info(prekey_ciphertext: &[u8]) -> Result<PreKeyInfo> {
+    let OlmMessage::PreKey(msg) = olm_message(MessageType::PreKey, prekey_ciphertext)? else {
+        unreachable!("from_parts(0, ..) always yields a pre-key message")
+    };
+    Ok(PreKeyInfo { sender_curve25519: msg.identity_key().to_bytes(), session_id: msg.session_id() })
+}
+
 /// The device's Olm account: Curve25519 + Ed25519 identity keys, one-time
 /// keys and the fallback key.
 pub struct OlmAccount {
@@ -216,6 +235,11 @@ mod tests {
         let mut a = alice.create_outbound(&bob.curve25519(), &fbk).unwrap();
         let (kind, ct) = a.encrypt(b"hello bob").unwrap();
         assert_eq!(kind, MessageType::PreKey);
+
+        let info = prekey_info(&ct).unwrap();
+        assert_eq!(info.sender_curve25519, alice.curve25519());
+        assert_eq!(info.session_id, a.session_id());
+        assert!(prekey_info(b"garbage").is_err());
 
         let (mut b, pt) = bob.create_inbound(&alice.curve25519(), &ct).unwrap();
         assert_eq!(pt, b"hello bob");

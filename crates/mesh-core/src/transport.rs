@@ -1,0 +1,45 @@
+//! The seam between the pipeline and the network. P3's libp2p implementation
+//! runs the delivery algorithm of §6.4 behind this trait; tests use
+//! [`crate::fake`].
+
+use std::future::Future;
+use std::pin::Pin;
+
+use mesh_proto::MailboxRef;
+
+/// A boxed, sendable future.
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// Everything the transport needs to reach a contact, taken from their card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub identity_key: [u8; 32],
+    pub device_key: [u8; 32],
+    pub mailboxes: Vec<MailboxRef>,
+}
+
+/// How an envelope left this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// `/mesh/msg` ACK from the recipient's device.
+    Direct,
+    /// Deposit ACK from one of the recipient's mailboxes.
+    Mailbox,
+}
+
+/// Why a send didn't complete.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportError {
+    /// Nothing reachable right now; the outbox retries with backoff.
+    #[error("unreachable: {0}")]
+    Unreachable(String),
+    /// Refused for good (e.g. every mailbox deleted our inbox); the message fails.
+    #[error("rejected: {0}")]
+    Rejected(String),
+}
+
+/// Sends one sealed envelope to one contact.
+pub trait Transport: Send + Sync + 'static {
+    /// Try every path once (§6.4 steps 1–3). Return `Ok` only on an ACK.
+    fn send(&self, route: Route, envelope: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>>;
+}

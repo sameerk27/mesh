@@ -28,7 +28,7 @@ pub use media::{
     CHUNK_SIZE, EncryptedMedia, chunk_count, chunk_id, decrypt_chunk, decrypt_media,
     encrypt_media, encrypt_stream,
 };
-pub use olm::{MessageType, OlmAccount, OlmSession};
+pub use olm::{MessageType, OlmAccount, OlmSession, PreKeyInfo, prekey_info};
 pub use padding::{BUCKETS, MAX_PAYLOAD, pad_payload, unpad_payload};
 pub use safety::safety_number;
 pub use seal::{SEAL_CONTEXT, open_envelope, seal_envelope};
