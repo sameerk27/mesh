@@ -1,0 +1,164 @@
+# Mesh Build Plan
+
+Based on: [PROTOCOL.md](PROTOCOL.md) v0.1 and the 14-screen mockup canvas.
+Rule: each phase ends with a demo that runs. Don't start the next phase until that demo passes.
+
+## 0. Decisions needed before Phase 1
+
+| # | Decision | Default if no answer |
+|---|---|---|
+| D1 | Crypto library | vodozemac (Apache-2.0) |
+| D2 | Distribution | F-Droid/APK first, Google Play later |
+| D3 | Who hosts the first 2 nodes | Two small VPSs, 1 vCPU / 1 GB each |
+| D4 | Minimum Android version | API 26 (Android 8.0) |
+
+## 1. Toolchain (one-time setup)
+
+- Rust stable with targets `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`
+- `cargo-ndk`, Android Studio, NDK r27+, JDK 17
+- `protoc` (only if using prost-build; otherwise use the vendored build)
+- CI: GitHub Actions running `cargo test`, `cargo clippy -D warnings`, and the Android `assembleDebug` build
+
+## 2. Repository layout
+
+```
+mesh/
+  Cargo.toml              # workspace
+  crates/
+    mesh-proto/           # .proto + prost
+    mesh-crypto/          # card, seal, media AEAD, vodozemac wrapper
+    mesh-store/           # SQLCipher (rusqlite bundled-sqlcipher)
+    mesh-net/             # libp2p swarm + /mesh/* protocols
+    mesh-core/            # pipeline, outbox, events, public API
+    mesh-ffi/             # UniFFI
+    mesh-cli/             # test client
+    mesh-node/            # community node
+  android/                # Kotlin + Compose app
+  docs/
+```
+
+## 3. Phases
+
+Sizes: S = 1–2 days, M = 3–5 days, L = 1–2 weeks (one developer).
+
+### P1 · Crypto core (M1) · L
+| Task | Crate | Size |
+|---|---|---|
+| Protobuf schemas from §4.2, §5.3, §5.4, §6.3, §8.2 | mesh-proto | S |
+| Identity: IK and DK generation, DK certificate signed by IK | mesh-crypto | S |
+| ContactCard: sign, verify, encode `MESH1:` Base45 | mesh-crypto | S |
+| Olm wrapper: account, outbound and inbound sessions, pickling | mesh-crypto | M |
+| Sealed-sender Envelope seal and open | mesh-crypto | S |
+| Payload padding buckets | mesh-crypto | S |
+| Media chunk AEAD, BLAKE3 IDs, manifest | mesh-crypto | M |
+| Safety number (60 digits) | mesh-crypto | S |
+
+**Done when:** `cargo test` passes round-trip tests for card, session, envelope and media, plus tamper tests (a flipped byte must fail). Coverage of `mesh-crypto` is at least 85%.
+
+### P2 · Storage + core pipeline · M
+| Task | Size |
+|---|---|
+| SQLCipher schema: identity, contacts, sessions, messages, outbox, chunks, nodes | S |
+| Migrations (refinery or a hand-rolled `user_version`) | S |
+| Outbox state machine: queued → sent → mailbox → delivered → read / failed | M |
+| Event bus (tokio broadcast) for the FFI callback | S |
+
+**Done when:** an in-memory test sends 1,000 messages between two cores over a fake transport, with no losses and no duplicates.
+
+### P3 · Network + node + CLI (M2) · L
+| Task | Crate | Size |
+|---|---|---|
+| Swarm: QUIC, TCP+Noise+Yamux, identify, ping, mDNS | mesh-net | S |
+| Kademlia `/mesh/kad/1.0.0`: client mode on phones, server mode on nodes | mesh-net | S |
+| AutoNAT v2, relay v2 client, DCUtR | mesh-net | M |
+| Locator records: derive key, publish, look up, verify signature | mesh-net | M |
+| `/mesh/msg`, `/mesh/chunk` request-response | mesh-net | M |
+| Mailbox server: register, inbox, deposit, list, fetch, delete, quotas, TTL (SQLite) | mesh-node | L |
+| `/mesh/keys` one-time-key bundles | mesh-node | S |
+| Relay server with limits of 10 min / 8 MiB | mesh-node | S |
+| Delivery algorithm from §6.4 | mesh-core | M |
+| CLI: `init`, `card`, `add`, `send`, `listen`, `nodes` | mesh-cli | S |
+| Dockerfile and systemd unit for the node | mesh-node | S |
+
+**Done when:** two laptops on different networks (one on a phone hotspot) exchange text through one VPS node, covering all three paths: direct, relay and mailbox. Use `--force-relay` and `--force-mailbox` flags to test each path.
+
+### P4 · Android app, text only (M3) · L
+| Task | Screens | Size |
+|---|---|---|
+| UniFFI bindings + Gradle task running cargo-ndk | — | M |
+| Keystore-wrapped DB key, passed to `MeshCore.open` | — | S |
+| Compose theme (colours and type from the canvas) | all | S |
+| Onboarding / create identity | 1 | S |
+| Chats list + connection strip | 2 | S |
+| Conversation (text, ticks, mailbox notice) | 3, 11 | M |
+| My QR + scan (CameraX + ML Kit or ZXing) | 4, 7 | M |
+| Contact request flow | 8 | S |
+| Contacts list + contact info + block | 9, 12 | S |
+| Safety number | 5 | S |
+| Foreground service while the app is open, plus a ConnectivityManager hook | — | S |
+
+**Done when:** two phones on mobile data from different carriers add each other by QR and chat. Messages still arrive after one phone is switched off and back on.
+
+### P5 · Media (M4) · L
+| Task | Screens | Size |
+|---|---|---|
+| Image pipeline: strip EXIF, 2048 px, WebP 80 | 10 | S |
+| Video pipeline: Media3 Transformer, 720p H.264 | 10 | M |
+| Chunk transfer: 8 in flight, resume, progress events | 3 | M |
+| Mailbox chunk store with deposit token | node | M |
+| Media viewer + auto-download rules | 3, 6 | S |
+
+**Done when:** a 50 MB video sends directly, and a 20 MB video sends through the mailbox. Switching from Wi-Fi to LTE mid-transfer resumes without starting over.
+
+### P6 · Wake-up (M5) · M
+| Task | Screens | Size |
+|---|---|---|
+| UnifiedPush connector; node POSTs an empty push on deposit | 13 | M |
+| WorkManager 15-minute fallback | 13 | S |
+| `specialUse` always-on mode | 13 | S |
+| Notifications with the hidden-preview option | 14 | S |
+
+**Done when:** with the app swiped away, a message shows a notification within 60 seconds through UnifiedPush (ntfy).
+
+### P7 · Hardening (M6) · L
+| Task | Size |
+|---|---|
+| App lock (BiometricPrompt) + auto-lock timer (screen 14) | S |
+| Encrypted backup: Argon2id + export/import (screen 14) | M |
+| `cargo fuzz` on every protobuf decoder and on envelope open | M |
+| Rate limits and abuse tests on the node | S |
+| Network screen with live stats + add node by QR (screen 6) | S |
+| External crypto review (booked, not in-house) | — |
+
+**Done when:** fuzzers run for 24 hours with no crash, and all items in the threat model (§11) are checked off or listed as accepted.
+
+## 4. Timeline (one full-time developer)
+
+| Phase | Weeks | Total |
+|---|---|---|
+| P1 | 2 | 2 |
+| P2 | 1 | 3 |
+| P3 | 3 | 6 |
+| P4 | 3 | 9 |
+| P5 | 2.5 | 11.5 |
+| P6 | 1.5 | 13 |
+| P7 | 2 | 15 |
+
+Expect about 15 weeks to a beta. P3 is the riskiest phase (NAT traversal), so allow +2 weeks of buffer there.
+
+## 5. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Hole punching fails on carrier NAT | Relay plus mailbox fallback already in the design; measure the success rate in P3 |
+| UniFFI + Tokio problems on Android | Start the runtime once in `open`, and make every FFI call non-blocking |
+| vodozemac API changes | Pin the version and keep the wrapper thin |
+| Battery drain | Always-on mode is opt-in; profile with Battery Historian in P6 |
+| Google Play rejects `specialUse` | Ship on F-Droid first; Play gets the UnifiedPush-only build |
+
+## 6. Working method to save tokens and time with Claude
+
+- **One phase per session.** Start each session with: "Implement P<n> from docs/BUILD_PLAN.md."
+- **Done criteria are the tests.** Write the tests first, then the code, and don't let tests be deleted to make a build pass.
+- **Point at specific sections:** "per PROTOCOL.md §6.3" rather than re-explaining.
+- **Keep CI green** before moving on, and commit after each task row.

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/mesh-proto", "crates/mesh-crypto"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.89"
+
+[workspace.dependencies]
+mesh-proto = { path = "crates/mesh-proto" }
+
+prost = "0.14.6"
+prost-build = "0.14.6"
+protoc-bin-vendored = "3.3.0"
+
+# Pinned exactly: mesh-crypto reads the Olm Curve25519 secret out of the
+# account pickle (see olm.rs). A test fails loudly if an upgrade breaks that.
+vodozemac = "=0.11.2"
+serde_json = "1.0"
+
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+chacha20poly1305 = "0.11.0"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+sha2 = "0.11.1"
+blake3 = "1.8.7"
+base45 = "3.2.0"
+getrandom = "0.4.3"
+zeroize = { version = "1.9.2", features = ["derive"] }
+thiserror = "2.0.21"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

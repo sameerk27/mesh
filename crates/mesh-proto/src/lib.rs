@@ -1,0 +1,45 @@
+//! Mesh wire types, generated from `proto/mesh.proto` with prost.
+//!
+//! See docs/PROTOCOL.md §4.2, §5.3, §5.4, §6.3 and §8.2.
+
+#![allow(clippy::doc_lazy_continuation, clippy::large_enum_variant)]
+
+/// Generated protobuf types for package `mesh.v1`.
+pub mod v1 {
+    include!(concat!(env!("OUT_DIR"), "/mesh.v1.rs"));
+}
+
+pub use prost::Message;
+pub use v1::*;
+
+/// Current protocol version carried in every top-level message (§12).
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum length-prefixed frame on any `/mesh/*` protocol (§6.2).
+pub const MAX_FRAME: usize = 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_text_round_trip() {
+        let p = Payload {
+            message_id: vec![7; 16],
+            sent_at_ms: 1_700_000_000_000,
+            reply_to: None,
+            body: Some(payload::Body::Text(Text { body: "hi".into() })),
+            padding: vec![],
+        };
+        let bytes = p.encode_to_vec();
+        assert_eq!(Payload::decode(bytes.as_slice()).unwrap(), p);
+    }
+
+    #[test]
+    fn envelope_round_trip_and_garbage_rejected() {
+        let e = Envelope { version: PROTOCOL_VERSION, sealed: vec![1, 2, 3] };
+        let bytes = e.encode_to_vec();
+        assert_eq!(Envelope::decode(bytes.as_slice()).unwrap(), e);
+        assert!(Envelope::decode(&[0xff, 0xff, 0xff][..]).is_err());
+    }
+}
