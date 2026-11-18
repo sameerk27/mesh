@@ -87,9 +87,15 @@ CREATE TABLE IF NOT EXISTS fallback_keys (
 "#;
 
 /// Fixed-window counters keyed by anything hashable.
-#[derive(Default)]
 struct Windows<K> {
     map: HashMap<K, (u64, u32)>,
+}
+
+// Not derived: the derive would demand `K: Default`, which `IpAddr` isn't.
+impl<K> Default for Windows<K> {
+    fn default() -> Self {
+        Self { map: HashMap::new() }
+    }
 }
 
 impl<K: std::hash::Hash + Eq> Windows<K> {
@@ -298,11 +304,10 @@ impl Service {
             Ok(_) => return Ok(resp(MbxStatus::MbxBadRequest, "unsupported envelope version")),
             Err(_) => return Ok(resp(MbxStatus::MbxBadRequest, "not an envelope")),
         }
-        if let Some(ip) = ip {
-            if !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min) {
+        if let Some(ip) = ip
+            && !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min) {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits from this address"));
             }
-        }
         // Rate-limit unknown IDs too, so probing for inboxes is slow.
         if !self.per_inbox.hit(inbox_id.to_vec(), now, 60, self.quotas.deposits_per_inbox_per_min) {
             return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits to this inbox"));
@@ -582,8 +587,13 @@ mod tests {
         let keys: Vec<[u8; 32]> = (1..=60u8).map(|i| [i; 32]).collect();
         let r = s.keys(signed_keys_request(&mok, &node, upload(keys), NOW), NOW);
         assert_eq!((r.status(), r.remaining), (MbxStatus::MbxOk, 50), "capped at 50");
-        let forged = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
-        assert_eq!(s.keys(forged, NOW).status(), MbxStatus::MbxUnauthorized);
+        // Someone else's (validly signed) MOK has no account here.
+        let stranger = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
+        assert_eq!(s.keys(stranger, NOW).status(), MbxStatus::MbxNotRegistered);
+        // A tampered signature is refused outright.
+        let mut tampered = signed_keys_request(&mok, &node, upload(vec![]), NOW);
+        tampered.auth.as_mut().unwrap().signature[0] ^= 1;
+        assert_eq!(s.keys(tampered, NOW).status(), MbxStatus::MbxUnauthorized);
 
         let claim = |inbox: [u8; 32]| KeysRequest {
             auth: None,

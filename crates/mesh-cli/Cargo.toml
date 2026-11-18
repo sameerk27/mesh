@@ -1,5 +1,18 @@
 [package]
 name = "mesh-cli"
+description = "Mesh desktop test client: init, card, add, send, listen, nodes"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
 [dependencies]
+mesh-core.workspace = true
+mesh-net.workspace = true
+getrandom.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync", "io-std", "io-util"] }
+
+[lints]
+workspace = true

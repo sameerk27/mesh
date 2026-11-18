@@ -22,6 +22,7 @@ mesh-crypto = { path = "crates/mesh-crypto" }
 mesh-store = { path = "crates/mesh-store" }
 mesh-net = { path = "crates/mesh-net" }
 mesh-core = { path = "crates/mesh-core" }
+mesh-node = { path = "crates/mesh-node" }
 
 prost = "0.14.6"
 prost-build = "0.14.6"

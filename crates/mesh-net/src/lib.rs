@@ -11,6 +11,7 @@ pub mod mailbox;
 mod net;
 
 pub use config::{NetConfig, RelayLimits, Role};
+pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use net::{
     Addresses, ConnInfo, NetEvent, NetHandle, Responder, is_relayed, peer_id_from_device_key, peer_of, spawn,

@@ -2,19 +2,24 @@
 //! state machine, and the event bus the FFI layer forwards to Kotlin.
 //!
 //! See docs/PROTOCOL.md §5.3–5.4 (payloads, envelopes), §6.4 (delivery and
-//! retry), §9 (storage) and §10.1 (API). The network is behind [`Transport`];
-//! P3 plugs in libp2p, tests use [`fake::FakeNet`].
+//! retry), §9 (storage) and §10.1 (API). The network is behind [`Transport`]:
+//! [`NetTransport`] runs §6.4 over libp2p (mesh-net) and [`Agent`] wires the
+//! whole client together; tests can use [`fake::FakeNet`] instead.
 
+mod agent;
 mod core;
 mod error;
 mod event;
 pub mod fake;
 mod outbox;
 mod transport;
+mod wire;
 
-pub use crate::core::{Config, Inbound, MeshCore};
+pub use crate::agent::{Agent, AgentConfig, Path};
+pub use crate::core::{Config, Inbound, MailboxAccount, MeshCore};
 pub use error::{CoreError, Result};
 pub use event::{Event, MessageBody, MessageView};
 pub use mesh_store::{ContactId, ContactRow, ContactState, DeliveryStatus, MessageId, Store};
 pub use outbox::backoff;
-pub use transport::{BoxFuture, Delivery, Route, Transport, TransportError};
+pub use transport::{BoxFuture, Delivery, Offline, Route, Transport, TransportError};
+pub use wire::NetTransport;

@@ -11,16 +11,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{
-    DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MessageType, OlmAccount, OlmSession, decode_qr, encode_qr,
-    open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, unpad_payload, verify_card,
+    DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_qr,
+    encode_qr, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, sign_key_update,
+    sign_locator, sign_one_time_key, unpad_payload, verify_card,
 };
 use mesh_proto::{
-    ContactCard, ContactIntro, Envelope, MailboxRef, Message, PROTOCOL_VERSION, Payload, Receipt,
-    SignedContactCard, Text, payload::Body, receipt::Kind,
+    ContactCard, ContactIntro, Envelope, KeyUpdate, Locator, MailboxRef, Message, PROTOCOL_VERSION, Payload,
+    Receipt, SignedContactCard, SignedOneTimeKey, Text, payload::Body, receipt::Kind,
 };
 use mesh_store::{
-    ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, MessageId, MessageKind, MessageRow,
-    NewContact, OutboxRow, ReceiptKind, SessionRow, Store,
+    ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, InboxSync, MessageId, MessageKind,
+    MessageRow, NewContact, OutboxRow, ReceiptKind, SessionRow, Store,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -159,6 +160,34 @@ fn card_of(c: &ContactRow) -> Result<ContactCard> {
     Ok(ContactCard::decode(signed.card.as_slice())?)
 }
 
+fn route_of(c: &ContactRow) -> Result<Route> {
+    let card = card_of(c)?;
+    Ok(Route {
+        identity_key: c.identity_key,
+        device_key: card.device_key.as_slice().try_into().map_err(|_| CoreError::Rejected("card device_key"))?,
+        locator_secret: card
+            .locator_secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| CoreError::Rejected("card locator_secret"))?,
+        mailboxes: card.mailboxes,
+    })
+}
+
+/// Our account on one mailbox node and the inbox changes it still needs (§7.2–7.3).
+#[derive(Debug)]
+pub struct MailboxAccount {
+    pub node_id: i64,
+    /// The node's multiaddr, ending in `/p2p/<PeerId>`.
+    pub addr: String,
+    pub mok: MailboxKey,
+    pub registered: bool,
+    /// Inboxes handed out in cards that the node doesn't know yet.
+    pub to_create: Vec<[u8; 32]>,
+    /// Inboxes of blocked contacts to delete on the node.
+    pub to_delete: Vec<[u8; 32]>,
+}
+
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic while holding the lock leaves no half-written state behind
@@ -194,12 +223,7 @@ impl Inner {
     pub(crate) fn route(&self, contact: ContactId) -> Option<Route> {
         let st = self.lock();
         let c = st.store.db().contact(contact).ok()??;
-        let card = card_of(&c).ok()?;
-        Some(Route {
-            identity_key: c.identity_key,
-            device_key: card.device_key.as_slice().try_into().ok()?,
-            mailboxes: card.mailboxes,
-        })
+        route_of(&c).ok()
     }
 
     /// Turn owed receipts into sealed `Receipt` payloads in the outbox.
@@ -260,20 +284,31 @@ fn save_session(db: &Db<'_>, me: &Me, contact: ContactId, session: &OlmSession) 
 /// only has us from a remote link can still learn who we are (§4.2).
 fn enqueue(db: &Db<'_>, me: &mut Me, c: &ContactRow, p: Payload, message_id: Option<&MessageId>) -> Result<()> {
     let card = card_of(c)?;
-    let now = now_ms();
     let mut session = match db.sessions(c.id)?.first() {
         Some(s) => OlmSession::from_pickle(&s.pickle, &me.pickle_key)?,
-        None => {
-            let mut s = me.olm.create_outbound(&card.olm_curve25519, &card.fallback_key)?;
-            let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
-            let env = seal(&mut s, me, &card, payload(Body::Intro(intro), None))?;
-            db.push_outbox(c.id, None, &env, now)?;
-            s
-        }
+        None => open_outbound(db, me, c, &card, None)?,
     };
     let env = seal(&mut session, me, &card, p)?;
-    db.push_outbox(c.id, message_id, &env, now)?;
+    db.push_outbox(c.id, message_id, &env, now_ms())?;
     save_session(db, me, c.id, &session)
+}
+
+/// Start an outbound session with a claimed one-time key (§7.4) or the
+/// card's fallback key, and queue our card as its first message.
+fn open_outbound(
+    db: &Db<'_>,
+    me: &mut Me,
+    c: &ContactRow,
+    card: &ContactCard,
+    one_time_key: Option<&[u8; 32]>,
+) -> Result<OlmSession> {
+    let key = one_time_key.map_or(card.fallback_key.as_slice(), |k| k.as_slice());
+    let mut s = me.olm.create_outbound(&card.olm_curve25519, key)?;
+    let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
+    let env = seal(&mut s, me, card, payload(Body::Intro(intro), None))?;
+    db.push_outbox(c.id, None, &env, now_ms())?;
+    save_session(db, me, c.id, &s)?;
+    Ok(s)
 }
 
 fn seal(session: &mut OlmSession, me: &Me, to: &ContactCard, p: Payload) -> Result<Vec<u8>> {
@@ -404,6 +439,15 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
     }
 
+    pub fn nodes(&self) -> Result<Vec<mesh_store::NodeRow>> {
+        Ok(self.inner.lock().store.db().nodes()?)
+    }
+
+    /// Forget a node, its mailbox account and the inboxes on it.
+    pub fn remove_node(&self, id: i64) -> Result<()> {
+        Ok(self.inner.lock().store.db().remove_node(id)?)
+    }
+
     /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.
     pub fn my_contact_card_qr(&self) -> Result<String> {
         let mut st = self.inner.lock();
@@ -479,6 +523,8 @@ impl MeshCore {
             db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
             db.set_contact_state(id, ContactState::Blocked)?;
             db.outbox_clear_contact(id)?;
+            // Their deposits are refused once the node deletes the inbox (§7.2).
+            db.retire_contact_inboxes(id)?;
             Ok(())
         })
     }
@@ -569,6 +615,102 @@ impl MeshCore {
         self.inner.lock().store.db().outbox_retry_all_now(now_ms())?;
         self.wake();
         Ok(())
+    }
+
+    // ───────────── network support (P3) ─────────────
+
+    /// How to reach a contact: keys, locator secret and mailboxes from their card.
+    pub fn contact_route(&self, id: ContactId) -> Result<Route> {
+        let c = self.contact(id)?;
+        route_of(&c)
+    }
+
+    /// Our locator for `addrs`, signed by IK, plus LS to seal it with (§6.3).
+    pub fn signed_locator(&self, addrs: Vec<String>) -> Result<(Locator, Zeroizing<[u8; 32]>)> {
+        let st = self.inner.lock();
+        let me = st.me.as_ref().ok_or(CoreError::NoIdentity)?;
+        let loc = sign_locator(&me.ik, &me.dk.public(), addrs, now_ms() / 1000);
+        Ok((loc, me.locator_secret.clone()))
+    }
+
+    /// Our account on every enabled node, creating MOKs for new nodes.
+    pub fn mailbox_accounts(&self) -> Result<Vec<MailboxAccount>> {
+        self.inner.lock().store.write(|db| {
+            let now = now_ms() / 1000;
+            for n in db.nodes()?.into_iter().filter(|n| n.enabled) {
+                let seed: [u8; 32] = random();
+                db.ensure_mailbox_account(n.id, &seed, now)?;
+            }
+            db.mailbox_accounts()?
+                .into_iter()
+                .map(|a| {
+                    Ok(MailboxAccount {
+                        to_create: db.inboxes_in_state(a.node_id, InboxSync::CreatePending)?,
+                        to_delete: db.inboxes_in_state(a.node_id, InboxSync::DeletePending)?,
+                        node_id: a.node_id,
+                        addr: a.addr,
+                        mok: MailboxKey::from_secret_bytes(&a.mok_secret),
+                        registered: a.registered,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+    }
+
+    pub fn set_mailbox_registered(&self, node_id: i64, registered: bool) -> Result<()> {
+        Ok(self.inner.lock().store.db().set_mailbox_registered(node_id, registered)?)
+    }
+
+    /// The node now has this inbox (or, if it was retired, no longer has it).
+    pub fn inbox_synced(&self, inbox_id: &[u8; 32], deleted: bool) -> Result<()> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        if deleted { db.remove_inbox(inbox_id)? } else { db.set_inbox_sync(inbox_id, InboxSync::Created)? }
+        Ok(())
+    }
+
+    /// Generate `count` one-time keys signed by IK for a key bundle, plus our
+    /// current fallback key (§7.4). The account is saved before returning.
+    pub fn one_time_keys_for_upload(&self, count: usize) -> Result<(Vec<SignedOneTimeKey>, KeyUpdate)> {
+        let mut st = self.inner.lock();
+        let State { store, me } = &mut *st;
+        let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+        let keys = me.olm.generate_one_time_keys(count);
+        store.db().update_olm_account(&me.olm.pickle(&me.pickle_key))?;
+        let signed = keys.iter().map(|k| sign_one_time_key(&me.ik, k)).collect();
+        Ok((signed, sign_key_update(&me.ik, &me.fallback_key, now_ms() / 1000)))
+    }
+
+    /// Open the outbound session to a contact now, with a one-time key
+    /// claimed from their mailbox when we got one (§5.2). No-op if a session
+    /// exists. Returns whether a session was opened.
+    pub fn establish_session(&self, contact: ContactId, one_time_key: Option<[u8; 32]>) -> Result<bool> {
+        let opened = {
+            let mut st = self.inner.lock();
+            let State { store, me } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            store.write(|db| {
+                let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+                if c.state != ContactState::Accepted {
+                    return Err(CoreError::ContactNotAccepted);
+                }
+                if !db.sessions(contact)?.is_empty() {
+                    return Ok(false);
+                }
+                let card = card_of(&c)?;
+                open_outbound(db, me, &c, &card, one_time_key.as_ref())?;
+                Ok(true)
+            })?
+        };
+        if opened {
+            self.wake();
+        }
+        Ok(opened)
+    }
+
+    /// A stored media chunk by ID, for `/mesh/chunk` (§8.3).
+    pub fn chunk(&self, chunk_id: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        Ok(self.inner.lock().store.db().chunk_data(chunk_id)?)
     }
 
     // ───────────── receive ─────────────

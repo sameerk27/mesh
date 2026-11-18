@@ -26,6 +26,10 @@ pub enum CoreError {
     Store(#[from] StoreError),
     #[error("protobuf decode failed: {0}")]
     Decode(#[from] prost::DecodeError),
+    #[error("network: {0}")]
+    Net(#[from] mesh_net::NetError),
+    #[error("{0}")]
+    Config(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

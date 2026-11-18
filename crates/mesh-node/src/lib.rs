@@ -108,7 +108,12 @@ fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
 /// Start the node. Must be called inside a Tokio runtime.
 pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
     let seed = load_or_create_key(&cfg.data_dir)?;
-    let (net, mut events) = mesh_net::spawn(&seed, cfg.net.clone())?;
+    let mut net_cfg = cfg.net.clone();
+    if net_cfg.external.is_empty() {
+        tracing::warn!("no --external address given; announcing listen addresses (wrong behind NAT)");
+        net_cfg.advertise_listen_addrs = true;
+    }
+    let (net, mut events) = mesh_net::spawn(&seed, net_cfg)?;
     let peer_id = net.peer_id();
     let mut service = Service::open(&cfg.data_dir.join("mailbox.db"), peer_id, cfg.quotas.clone(), cfg.mailbox)?;
     let task = tokio::spawn(async move {

@@ -42,6 +42,9 @@ pub struct NetConfig {
     pub bootstrap: Vec<Multiaddr>,
     /// Addresses a node announces as reachable (its public IP).
     pub external: Vec<Multiaddr>,
+    /// Announce concrete listen addresses as external. Nodes need at least
+    /// one external address or the relay server stays disabled.
+    pub advertise_listen_addrs: bool,
     /// LAN discovery (clients only).
     pub mdns: bool,
     /// Hole punching over relayed connections (clients only).
@@ -68,6 +71,7 @@ impl NetConfig {
             ],
             bootstrap: Vec::new(),
             external: Vec::new(),
+            advertise_listen_addrs: false,
             mdns: true,
             dcutr: true,
             autonat: true,

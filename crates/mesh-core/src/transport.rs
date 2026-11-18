@@ -15,6 +15,8 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub struct Route {
     pub identity_key: [u8; 32],
     pub device_key: [u8; 32],
+    /// The contact's LS: finds and opens their locator records (§6.3).
+    pub locator_secret: [u8; 32],
     pub mailboxes: Vec<MailboxRef>,
 }
 
@@ -42,4 +44,15 @@ pub enum TransportError {
 pub trait Transport: Send + Sync + 'static {
     /// Try every path once (§6.4 steps 1–3). Return `Ok` only on an ACK.
     fn send(&self, route: Route, envelope: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>>;
+}
+
+/// A transport with no network: everything stays queued. For commands that
+/// only touch local state (creating an identity, printing a card).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Offline;
+
+impl Transport for Offline {
+    fn send(&self, _: Route, _: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>> {
+        Box::pin(async { Err(TransportError::Unreachable("offline".into())) })
+    }
 }

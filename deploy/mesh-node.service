@@ -1,0 +1,42 @@
+# systemd unit for mesh-node.
+#   sudo useradd --system --home /var/lib/mesh-node --shell /usr/sbin/nologin mesh
+#   sudo install -m 755 target/release/mesh-node /usr/local/bin/
+#   sudo install -m 644 deploy/mesh-node.service /etc/systemd/system/
+#   sudo systemctl edit mesh-node   # set MESH_NODE_EXTERNAL to your public address
+#   sudo systemctl enable --now mesh-node
+#   journalctl -u mesh-node          # prints the MESHNODE1: line for clients
+[Unit]
+Description=Mesh community node (DHT, relay, mailbox)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mesh
+Group=mesh
+StateDirectory=mesh-node
+Environment=MESH_NODE_DATA=/var/lib/mesh-node
+Environment=MESH_NODE_PORT=4001
+Environment=RUST_LOG=info,libp2p=warn
+# Environment=MESH_NODE_EXTERNAL=/ip4/203.0.113.7/udp/4001/quic-v1,/ip4/203.0.113.7/tcp/4001
+ExecStart=/usr/local/bin/mesh-node
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the node only needs its state directory and the network.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
