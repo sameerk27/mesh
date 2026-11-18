@@ -72,9 +72,15 @@ impl RunningNode {
         for _ in 0..100 {
             if let Ok(a) = self.net.addresses().await {
                 let base = if a.external.is_empty() { a.listen } else { a.external };
-                let list: Vec<Multiaddr> = base
+                let concrete: Vec<Multiaddr> = base
                     .into_iter()
                     .filter(|m| !m.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_unspecified())))
+                    .collect();
+                // Loopback is no use to clients elsewhere; keep it only if it is all there is.
+                let only_loopback = concrete.iter().all(is_loopback);
+                let list: Vec<Multiaddr> = concrete
+                    .into_iter()
+                    .filter(|m| only_loopback || !is_loopback(m))
                     .map(|m| m.with(Protocol::P2p(self.peer_id)))
                     .collect();
                 if !list.is_empty() {
@@ -105,6 +111,14 @@ fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
+fn is_loopback(m: &Multiaddr) -> bool {
+    m.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_loopback(),
+        Protocol::Ip6(ip) => ip.is_loopback(),
+        _ => false,
+    })
+}
+
 /// With no `--external`, treat our concrete listen addresses as public (a
 /// VPS with its public IP on an interface). Loopback is left out unless it
 /// is all there is (tests). Behind NAT, pass `--external` instead.
@@ -116,13 +130,6 @@ async fn announce_listen_addrs(net: &NetHandle) {
         .filter(|m| !m.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_unspecified())))
         .filter(|m| !m.iter().any(|p| matches!(p, Protocol::Ip6(ip) if ip.is_unspecified())))
         .collect();
-    let is_loopback = |m: &Multiaddr| {
-        m.iter().any(|p| match p {
-            Protocol::Ip4(ip) => ip.is_loopback(),
-            Protocol::Ip6(ip) => ip.is_loopback(),
-            _ => false,
-        })
-    };
     let only_loopback = concrete.iter().all(is_loopback);
     for addr in concrete {
         if (only_loopback || !is_loopback(&addr)) && !a.external.contains(&addr) {

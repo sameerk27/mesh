@@ -1,5 +1,26 @@
 [package]
 name = "mesh-cli"
+description = "Mesh command-line client: init, card, add, send, listen, nodes (BUILD_PLAN.md P3)"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mesh"
+path = "src/main.rs"
+
 [dependencies]
+mesh-core.workspace = true
+mesh-net.workspace = true
+getrandom.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

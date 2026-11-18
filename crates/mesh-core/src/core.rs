@@ -483,6 +483,11 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
     }
 
+    /// Stop using a community node. Its inboxes go with it.
+    pub fn remove_node(&self, id: i64) -> Result<()> {
+        Ok(self.inner.lock().store.db().remove_node(id)?)
+    }
+
     /// Community nodes we use, enabled or not.
     pub fn nodes(&self) -> Result<Vec<mesh_store::NodeRow>> {
         Ok(self.inner.lock().store.db().nodes()?)

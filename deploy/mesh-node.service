@@ -1,0 +1,58 @@
+# systemd unit for a Mesh community node (PROTOCOL.md §7).
+#
+# Install:
+#   sudo install -m 0755 target/release/mesh-node /usr/local/bin/mesh-node
+#   sudo install -m 0644 deploy/mesh-node.service /etc/systemd/system/mesh-node.service
+#   sudo install -m 0644 deploy/mesh-node.env /etc/default/mesh-node   # then edit it
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mesh-node
+#
+# The node's identity (node.key) and mailbox database live in
+# /var/lib/mesh-node, created by systemd as StateDirectory.
+
+[Unit]
+Description=Mesh community node (DHT, relay, mailbox)
+Documentation=https://github.com/sameerk27/mesh/blob/master/docs/P3_DEMO.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mesh-node
+StateDirectoryMode=0700
+Environment=MESH_NODE_DATA=/var/lib/mesh-node
+Environment=MESH_NODE_PORT=4001
+Environment=RUST_LOG=info,libp2p=warn
+# Set MESH_NODE_EXTERNAL (and anything else) here.
+EnvironmentFile=-/etc/default/mesh-node
+ExecStart=/usr/local/bin/mesh-node
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# Hardening: the node needs its state directory and the network, nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

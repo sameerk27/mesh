@@ -94,6 +94,8 @@ struct TransportInner {
     paths: PathOptions,
     /// Verified locators by contact IK, with the time they were fetched.
     locators: Mutex<HashMap<[u8; 32], (Instant, Locator)>>,
+    /// The path of the last successful send, by contact IK.
+    last: Mutex<HashMap<[u8; 32], Delivery>>,
 }
 
 /// The libp2p [`Transport`].
@@ -102,14 +104,31 @@ pub struct NetTransport(Arc<TransportInner>);
 
 impl NetTransport {
     pub fn new(net: NetHandle, paths: PathOptions) -> Self {
-        Self(Arc::new(TransportInner { net, paths, locators: Mutex::new(HashMap::new()) }))
+        Self(Arc::new(TransportInner {
+            net,
+            paths,
+            locators: Mutex::new(HashMap::new()),
+            last: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// How the last envelope to this contact (by IK) left, if any did.
+    pub fn last_delivery(&self, identity_key: &[u8; 32]) -> Option<Delivery> {
+        self.0.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(identity_key).copied()
     }
 }
 
 impl Transport for NetTransport {
     fn send(&self, route: Route, envelope: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>> {
         let inner = self.0.clone();
-        Box::pin(async move { inner.deliver(route, envelope).await })
+        Box::pin(async move {
+            let ik = route.identity_key;
+            let r = inner.deliver(route, envelope).await;
+            if let Ok(d) = r {
+                inner.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(ik, d);
+            }
+            r
+        })
     }
 }
 
@@ -291,6 +310,7 @@ impl TransportInner {
 /// A running device: the core plus its network.
 pub struct Client {
     core: Arc<MeshCore>,
+    transport: NetTransport,
     net: NetHandle,
     nodes: Vec<Multiaddr>,
     paths: PathOptions,
@@ -322,11 +342,11 @@ impl Client {
             opts.net.dcutr = false;
         }
         let (net, events) = mesh_net::spawn(&identity.dk_secret, opts.net.clone()).map_err(net_err)?;
-        let transport = Arc::new(NetTransport::new(net.clone(), opts.paths.clone()));
-        let core = Arc::new(MeshCore::open(store, transport, opts.core.clone())?);
+        let transport = NetTransport::new(net.clone(), opts.paths.clone());
+        let core = Arc::new(MeshCore::open(store, Arc::new(transport.clone()), opts.core.clone())?);
         let publish = Arc::new(Notify::new());
 
-        let mut client = Self { core, net, nodes, paths: opts.paths.clone(), publish, tasks: Vec::new() };
+        let mut client = Self { core, transport, net, nodes, paths: opts.paths.clone(), publish, tasks: Vec::new() };
         client.tasks.push(tokio::spawn(event_loop(client.core.clone(), events, client.publish.clone())));
         if opts.reserve_relays {
             client.tasks.push(tokio::spawn(keep_reservations(client.net.clone(), client.nodes.clone())));
@@ -358,6 +378,11 @@ impl Client {
 
     pub fn core(&self) -> &Arc<MeshCore> {
         &self.core
+    }
+
+    /// How the last envelope to this contact (by IK) left, if any did.
+    pub fn last_delivery(&self, identity_key: &[u8; 32]) -> Option<Delivery> {
+        self.transport.last_delivery(identity_key)
     }
 
     pub fn net(&self) -> &NetHandle {
