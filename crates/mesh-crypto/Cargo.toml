@@ -19,6 +19,7 @@ sha2.workspace = true
 blake3.workspace = true
 base45.workspace = true
 getrandom.workspace = true
+argon2.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 

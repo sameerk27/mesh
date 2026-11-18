@@ -105,6 +105,59 @@ impl Store {
     pub fn schema_version(&self) -> Result<u32> {
         migrate::user_version(&self.conn)
     }
+
+    /// Copy the whole database into a new SQLCipher file at `dest`, keyed
+    /// with `key` (P7 backups). `dest` must not exist. Without `media`, the
+    /// copy drops chunk data: incoming media can be downloaded again while
+    /// the sender or mailbox still has it, outgoing media is marked failed.
+    pub fn export_to(&self, dest: &Path, key: &[u8; 32], media: bool) -> Result<()> {
+        if dest.exists() {
+            return Err(StoreError::Corrupt("export target already exists"));
+        }
+        copy_into(&self.conn, dest, key, self.schema_version()?)?;
+        if !media {
+            let copy = Self::open(dest, key)?;
+            copy.conn.execute_batch(
+                "UPDATE chunks SET data = NULL, uploaded = 0;
+                 UPDATE media SET upload = 0, attempts = 0, next_attempt_ms = 0, last_error = NULL,
+                     download = CASE WHEN (SELECT outgoing FROM messages WHERE id = media.message_id) THEN 3 ELSE 0 END;
+                 VACUUM;",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Restore: copy the database at `src` (keyed `src_key`) into a new file
+    /// at `dest` keyed `dest_key`, migrating it first if it is older.
+    pub fn import_from(src: &Path, src_key: &[u8; 32], dest: &Path, dest_key: &[u8; 32]) -> Result<Self> {
+        if dest.exists() {
+            return Err(StoreError::Corrupt("restore target already exists"));
+        }
+        let from = Self::open(src, src_key)?;
+        if from.db().identity()?.is_none() {
+            return Err(StoreError::Corrupt("backup has no identity"));
+        }
+        copy_into(&from.conn, dest, dest_key, from.schema_version()?)?;
+        drop(from);
+        Self::open(dest, dest_key)
+    }
+}
+
+/// `sqlcipher_export` everything in `conn` into a new database at `dest`.
+fn copy_into(conn: &Connection, dest: &Path, key: &[u8; 32], version: u32) -> Result<()> {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let attach = Zeroizing::new(format!("ATTACH DATABASE ?1 AS export KEY \"x'{hex}'\""));
+    drop(Zeroizing::new(hex));
+    let path = dest.to_str().ok_or(StoreError::Corrupt("path is not UTF-8"))?;
+    conn.execute(&attach, [path])?;
+    let r = conn
+        .query_row("SELECT sqlcipher_export('export')", [], |_| Ok(()))
+        .and_then(|()| conn.execute_batch(&format!("PRAGMA export.user_version = {version};")));
+    conn.execute_batch("DETACH DATABASE export")?;
+    if r.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    Ok(r?)
 }
 
 #[cfg(test)]

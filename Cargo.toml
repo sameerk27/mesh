@@ -9,7 +9,10 @@ members = [
     "crates/mesh-node",
     "crates/mesh-cli",
     "crates/mesh-ffi",
+    "crates/mesh-fuzz",
 ]
+# cargo-fuzz crate: nightly + libFuzzer, built on its own (fuzz/README.md).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -42,6 +45,8 @@ sha2 = "0.11.1"
 blake3 = "1.8.7"
 base45 = "3.2.0"
 getrandom = "0.4.3"
+# Backup passphrase KDF (P7). Raw hashing only; no PHC strings.
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 thiserror = "2.0.21"
 

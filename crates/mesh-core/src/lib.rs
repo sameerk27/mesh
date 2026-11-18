@@ -7,6 +7,7 @@
 //! whole client together; tests can use [`fake::FakeNet`] instead.
 
 mod agent;
+mod backup;
 mod core;
 mod error;
 mod event;
@@ -18,6 +19,7 @@ mod transport;
 mod wire;
 
 pub use crate::agent::{Agent, AgentConfig, Path};
+pub use crate::backup::restore_backup;
 pub use crate::core::{Config, Inbound, MailboxAccount, MeshCore};
 pub use error::{CoreError, Result};
 pub use event::{Event, MediaStatus, MessageBody, MessageView};

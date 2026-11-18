@@ -260,6 +260,24 @@ pub struct NodeItem {
     pub enabled: bool,
 }
 
+/// One community node with live state, for the Network screen (screen 6).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NodeStatus {
+    pub id: i64,
+    pub addr: String,
+    pub enabled: bool,
+    /// An open connection right now.
+    pub connected: bool,
+    /// That connection goes through a relay rather than straight to the node.
+    pub relayed: bool,
+    /// Our mailbox account on it is registered.
+    pub mailbox: bool,
+    /// It confirmed push wake-ups for us (§7.5).
+    pub push: bool,
+    /// Inboxes we hold there (one per contact, §7.2).
+    pub inboxes: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MyIdentity {
     pub display_name: String,

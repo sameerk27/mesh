@@ -119,6 +119,12 @@ impl Shared {
     /// Replace the session: shut the current one down, reopen the store and
     /// start networking if `online` and an identity exists. Runs on the runtime.
     async fn restart(&self, online: bool) -> Result<()> {
+        self.restart_with(online, None).await
+    }
+
+    /// As [`Self::restart`], running `between` while no session holds the
+    /// database (restore replaces the file).
+    async fn restart_with(&self, online: bool, between: Option<Box<dyn FnOnce() -> Result<()> + Send>>) -> Result<()> {
         let _guard = self.transition.lock().await;
         tracing::info!(online, "session restart");
         let old = self.session.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -143,6 +149,7 @@ impl Shared {
             tracing::info!("old session released; shutting it down");
             s.shutdown().await;
         }
+        let between = between.map_or(Ok(()), |f| f());
         tracing::info!(online, "opening session");
         // A panic while starting (e.g. in a dependency) must not leave the
         // slot empty, or every call answers "Mesh is starting" forever.
@@ -171,7 +178,7 @@ impl Shared {
         self.install(s);
         tracing::info!(online, "session ready");
         self.listener.on_resync();
-        Ok(())
+        between
     }
 
     async fn open_session(&self, online: bool) -> Result<Session> {
@@ -450,6 +457,40 @@ impl MeshClient {
         self.core(|c| c.nodes()).map(|v| v.into_iter().map(|n| NodeItem { id: n.id, addr: n.addr, enabled: n.enabled }).collect())
     }
 
+    /// Every node with its live state (screen 6). Poll every few seconds.
+    pub async fn node_statuses(&self) -> Result<Vec<NodeStatus>> {
+        self.run(|s| async move {
+            let session = s.session()?;
+            let core = session.core();
+            let accounts = if core.identity_key().is_some() { core.mailbox_accounts()? } else { Vec::new() };
+            let inboxes = if core.identity_key().is_some() { core.inboxes()? } else { Vec::new() };
+            let mut out = Vec::new();
+            for n in core.nodes()? {
+                let acct = accounts.iter().find(|a| a.node_id == n.id);
+                let mut st = NodeStatus {
+                    id: n.id,
+                    enabled: n.enabled,
+                    connected: false,
+                    relayed: false,
+                    mailbox: acct.is_some_and(|a| a.registered),
+                    push: acct.is_some_and(|a| a.registered && a.push),
+                    inboxes: u32::try_from(inboxes.iter().filter(|i| i.1 == n.id).count()).unwrap_or(u32::MAX),
+                    addr: n.addr,
+                };
+                if let (Session::Online(a), Some(peer)) =
+                    (session.as_ref(), st.addr.parse::<Multiaddr>().ok().as_ref().and_then(peer_of))
+                    && let Ok(conns) = a.net().connections(peer).await
+                {
+                    st.connected = !conns.is_empty();
+                    st.relayed = !conns.is_empty() && conns.iter().all(|c| c.relayed);
+                }
+                out.push(st);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn remove_node(&self, id: i64) -> Result<()> {
         self.core(|c| c.remove_node(id))?;
         self.run(|s| async move { s.restart(true).await }).await
@@ -471,6 +512,47 @@ impl MeshClient {
             Ok(qr)
         })
         .await
+    }
+
+    // ───────────── backup (P7, screen 14) ─────────────
+
+    /// Write an encrypted backup to `dest_path` (app cache; Kotlin copies it
+    /// to where the user chose). About a second of Argon2id plus the copy.
+    pub async fn export_backup(&self, dest_path: String, passphrase: String, include_media: bool) -> Result<()> {
+        let passphrase = Zeroizing::new(passphrase);
+        let session = self.shared.session()?;
+        self.rt()
+            .spawn_blocking(move || session.core().export_backup(std::path::Path::new(&dest_path), &passphrase, include_media))
+            .await
+            .map_err(|e| MeshError::internal(e.to_string()))?
+            .map_err(Into::into)
+    }
+
+    /// Restore an encrypted backup (screen 1, "Restore from backup"). Only
+    /// before an identity exists; then goes online as the restored identity.
+    pub async fn restore_backup(&self, backup_path: String, passphrase: String) -> Result<MyIdentity> {
+        if self.core(|c| Ok(c.identity_key()))?.is_some() {
+            return Err(MeshError::invalid("this phone already has an identity; restore only works on a fresh install"));
+        }
+        let passphrase = Zeroizing::new(passphrase);
+        self.run(move |s| async move {
+            let s2 = s.clone();
+            let restore = move || -> Result<()> {
+                let db = s2.dir.join("mesh.db");
+                // Only the empty database `open` made; never one with an identity.
+                let empty = Store::open(&db, &s2.key).map_err(CoreError::from)?.db().identity().map_err(CoreError::from)?.is_none();
+                if !empty {
+                    return Err(MeshError::invalid("this phone already has an identity"));
+                }
+                for ext in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(s2.dir.join(format!("mesh.db{ext}")));
+                }
+                Ok(mesh_core::restore_backup(std::path::Path::new(&backup_path), &passphrase, &db, &s2.key)?)
+            };
+            s.restart_with(true, Some(Box::new(restore))).await
+        })
+        .await?;
+        self.me()?.ok_or_else(|| MeshError::internal("restore finished without an identity"))
     }
 
     // ───────────── contacts ─────────────

@@ -5,6 +5,7 @@
 //! vodozemac's Olm; this crate only adds the Mesh-specific framing around it.
 //! None of it has been externally reviewed yet (§11, weakness 5).
 
+mod backup;
 mod card;
 mod error;
 mod identity;
@@ -17,6 +18,10 @@ mod safety;
 mod seal;
 mod util;
 
+pub use backup::{
+    BACKUP_HEADER_LEN, BACKUP_MAGIC, BackupSecrets, KdfParams, MIN_BACKUP_PASSPHRASE, is_backup, new_backup_key,
+    open_backup_header, seal_backup_header,
+};
 pub use card::{
     CARD_CONTEXT, MAX_DISPLAY_NAME, MAX_QR_LEN, QR_PREFIX, decode_qr, encode_qr, sign_card,
     verify_card,

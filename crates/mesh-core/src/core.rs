@@ -75,7 +75,7 @@ pub enum Inbound {
 }
 
 /// Settings key for the UnifiedPush endpoint.
-const PUSH_ENDPOINT: &str = "push_endpoint";
+pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -455,6 +455,11 @@ impl MeshCore {
     /// Add a community node (multiaddr) to put in our cards.
     pub fn add_node(&self, addr: &str) -> Result<i64> {
         Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
+    }
+
+    /// Our inboxes: `(inbox_id, node_id, bound contact)` (§7.2).
+    pub fn inboxes(&self) -> Result<Vec<mesh_store::InboxRow>> {
+        Ok(self.inner.lock().store.db().inboxes()?)
     }
 
     pub fn nodes(&self) -> Result<Vec<mesh_store::NodeRow>> {
