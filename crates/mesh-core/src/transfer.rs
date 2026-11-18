@@ -72,9 +72,13 @@ pub(crate) async fn run(s: Arc<Shared>) {
                 });
             }
         }
-        // Due work that is already running must not spin this loop.
+        // Work that is due now is running or waiting for a free slot: either
+        // way a finishing task wakes us, so only sleep for future work.
         let now = now_ms();
-        let sleep = next_due.map_or(IDLE, |d| Duration::from_millis(d.saturating_sub(now)).clamp(Duration::from_millis(200), IDLE));
+        let sleep = match next_due {
+            Some(d) if d > now => Duration::from_millis(d - now).min(IDLE),
+            _ => IDLE,
+        };
         tokio::select! {
             _ = s.core.media_changed() => {}
             Some(done) = tasks.join_next(), if !tasks.is_empty() => match done {
