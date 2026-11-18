@@ -20,7 +20,7 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 tempfile.workspace = true
 mesh-node.workspace = true
 tracing-subscriber.workspace = true

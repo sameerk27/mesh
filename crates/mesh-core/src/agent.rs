@@ -81,6 +81,8 @@ pub(crate) struct Shared {
     pub(crate) transport: NetTransport,
     cfg: AgentConfig,
     addresses_changed: Notify,
+    /// Run a mailbox sync now instead of waiting for the poll timer.
+    sync_now: Notify,
     /// Serialises mailbox syncs (poll timer vs. explicit calls).
     sync_lock: Mutex<HashSet<i64>>,
 }
@@ -123,6 +125,7 @@ impl Agent {
             transport,
             cfg,
             addresses_changed: Notify::new(),
+            sync_now: Notify::new(),
             sync_lock: Mutex::new(HashSet::new()),
         });
         let tasks = vec![
@@ -169,6 +172,26 @@ impl Agent {
     /// Run a mailbox sync now. Returns how many envelopes were processed.
     pub async fn sync_mailboxes(&self) -> Result<usize> {
         self.shared.sync_mailboxes().await
+    }
+
+    /// Set or clear the UnifiedPush endpoint our mailboxes wake (§7.5). If it
+    /// changed, every node is told on a mailbox sync that starts right away.
+    pub fn set_push_endpoint(&self, endpoint: Option<&str>) -> Result<()> {
+        if self.shared.core.set_push_endpoint(endpoint)? {
+            self.shared.sync_now.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Woken by a push or the periodic job (§7.5, §10.1 `on_wake`): fetch
+    /// from every mailbox, then give the outbox (receipts, replies) up to
+    /// `drain` to get out. Waits for a sync already running, so everything
+    /// on the nodes is stored when this returns. Returns how many envelopes
+    /// this call fetched (a concurrent sync may have taken the rest).
+    pub async fn wake(&self, drain: Duration) -> Result<usize> {
+        let n = self.shared.sync_mailboxes().await?;
+        self.wait_outbox_empty(drain).await;
+        Ok(n)
     }
 
     /// Publish our locator now (§6.3).
@@ -297,7 +320,10 @@ async fn mailbox_loop(s: Arc<Shared>) {
             Ok(n) => tracing::info!(envelopes = n, "fetched from mailboxes"),
             Err(e) => tracing::debug!(error = %e, "mailbox sync failed"),
         }
-        tokio::time::sleep(s.cfg.mailbox_poll).await;
+        tokio::select! {
+            _ = tokio::time::sleep(s.cfg.mailbox_poll) => {}
+            _ = s.sync_now.notified() => {}
+        }
     }
 }
 
@@ -402,8 +428,16 @@ impl Shared {
         };
 
         if !acct.registered {
-            expect_ok(&call(mailbox_request::Op::Register(MbxRegister::default())).await?, "register")?;
-            self.core.set_mailbox_registered(acct.node_id, true)?;
+            let push_endpoint = self.core.push_endpoint()?.unwrap_or_default();
+            let mut r = call(mailbox_request::Op::Register(MbxRegister { push_endpoint: push_endpoint.clone() })).await?;
+            if r.status() == MbxStatus::MbxBadRequest && !push_endpoint.is_empty() {
+                // The node won't take this endpoint (e.g. plain HTTP); mail
+                // must still work, so register without push.
+                tracing::info!(node = %acct.addr, error = %r.error, "node refused our push endpoint");
+                r = call(mailbox_request::Op::Register(MbxRegister::default())).await?;
+            }
+            expect_ok(&r, "register")?;
+            self.core.set_mailbox_push(acct.node_id, r.push)?;
         }
         for inbox in &acct.to_create {
             let r = call(mailbox_request::Op::CreateInbox(MbxCreateInbox { inbox_id: inbox.to_vec() })).await?;

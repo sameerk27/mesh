@@ -18,6 +18,8 @@ Environment=MESH_NODE_DATA=/var/lib/mesh-node
 Environment=MESH_NODE_PORT=4001
 Environment=RUST_LOG=info,libp2p=warn
 # Environment=MESH_NODE_EXTERNAL=/ip4/203.0.113.7/udp/4001/quic-v1,/ip4/203.0.113.7/tcp/4001
+# UnifiedPush wake sender (§7.5): POST an empty body to clients' push endpoints on new mail.
+# Environment=MESH_NODE_PUSH=true
 ExecStart=/usr/local/bin/mesh-node
 Restart=on-failure
 RestartSec=5

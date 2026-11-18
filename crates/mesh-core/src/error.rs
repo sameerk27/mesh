@@ -24,6 +24,8 @@ pub enum CoreError {
     MediaIncomplete,
     #[error("not a media message")]
     NotMedia,
+    #[error("push endpoint must be an http(s) URL of at most 2048 bytes")]
+    BadPushEndpoint,
     #[error("file: {0}")]
     Io(#[from] std::io::Error),
     #[error("envelope rejected: {0}")]

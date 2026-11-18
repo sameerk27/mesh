@@ -218,6 +218,8 @@ pub struct MailboxAccountRow {
     pub addr: String,
     pub mok_secret: [u8; 32],
     pub registered: bool,
+    /// The node confirmed it pushes our endpoint (§7.5).
+    pub push: bool,
 }
 
 /// Where an inbox stands with its node.

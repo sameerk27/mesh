@@ -253,6 +253,7 @@ message MailboxResponse {
   repeated MailboxItem items = 3;     // List and Fetch
   bool more = 4;                      // List was cut at the limit
   bytes chunk = 5;                    // GetChunk
+  bool push = 6;                      // Register: this node will wake push_endpoint on deposits (§7.5)
 }
 
 // ───────────── §7.4 /mesh/keys ─────────────

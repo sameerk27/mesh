@@ -2,6 +2,7 @@
 //! circuit relay and mailbox roles are each switched in the config. It only
 //! ever handles ciphertext.
 
+pub mod push;
 pub mod service;
 
 use std::net::IpAddr;
@@ -13,6 +14,7 @@ use mesh_net::{Multiaddr, NetConfig, NetEvent, NetHandle, PeerId};
 use mesh_proto::{ChunkResponse, MsgAck};
 use tokio::task::JoinHandle;
 
+pub use push::PushPolicy;
 pub use service::{Quotas, Service};
 
 /// Node settings.
@@ -23,6 +25,8 @@ pub struct NodeConfig {
     pub net: NetConfig,
     pub mailbox: bool,
     pub quotas: Quotas,
+    /// UnifiedPush wake sender (§7.5); off by default.
+    pub push: PushPolicy,
 }
 
 /// Errors starting a node.
@@ -36,6 +40,8 @@ pub enum NodeError {
     Db(#[from] rusqlite::Error),
     #[error(transparent)]
     Net(#[from] mesh_net::NetError),
+    #[error("push client: {0}")]
+    Push(#[from] reqwest::Error),
 }
 
 fn now() -> u64 {
@@ -115,7 +121,14 @@ pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
     }
     let (net, mut events) = mesh_net::spawn(&seed, net_cfg)?;
     let peer_id = net.peer_id();
-    let mut service = Service::open(&cfg.data_dir.join("mailbox.db"), peer_id, cfg.quotas.clone(), cfg.mailbox)?;
+    let mut service =
+        Service::open(&cfg.data_dir.join("mailbox.db"), peer_id, cfg.quotas.clone(), cfg.mailbox)?.with_push(cfg.push);
+    let pusher = if cfg.push.enabled {
+        let post = push::HttpPost::new(cfg.push.allow_local)?;
+        Some(push::Pusher::spawn(std::sync::Arc::new(post), cfg.push.min_interval))
+    } else {
+        None
+    };
     let task = tokio::spawn(async move {
         let mut sweep = tokio::time::interval(Duration::from_secs(600));
         loop {
@@ -125,6 +138,11 @@ pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
                     match ev {
                         NetEvent::Mailbox { remote, request, reply, .. } => {
                             reply.send(service.mailbox(request, remote.as_ref().and_then(ip_of), now()));
+                            for w in service.take_wakes() {
+                                if let Some(p) = &pusher {
+                                    p.wake(w);
+                                }
+                            }
                         }
                         NetEvent::Keys { request, reply, .. } => reply.send(service.keys(request, now())),
                         // Nodes don't take direct messages or serve chunks.

@@ -25,7 +25,7 @@ fn loopback_net() -> NetConfig {
 fn start_node(dir: &FsPath) -> RunningNode {
     let mut net = NetConfig::node(0);
     net.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
-    mesh_node::start(NodeConfig { data_dir: dir.to_path_buf(), net, mailbox: true, quotas: Quotas::default() }).unwrap()
+    mesh_node::start(NodeConfig { data_dir: dir.to_path_buf(), net, mailbox: true, quotas: Quotas::default(), push: Default::default() }).unwrap()
 }
 
 /// Create an identity that relies on `node`, offline.

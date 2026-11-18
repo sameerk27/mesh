@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use mesh_net::{Multiaddr, NetConfig, RelayLimits};
-use mesh_node::{NodeConfig, Quotas};
+use mesh_node::{NodeConfig, PushPolicy, Quotas};
 
 #[derive(Parser, Debug)]
 #[command(name = "mesh-node", version, about = "Mesh community node: DHT, relay and mailbox")]
@@ -46,6 +46,14 @@ struct Args {
     /// Days uploaded media chunks are kept (§7.3).
     #[arg(long, default_value_t = 7)]
     chunk_ttl_days: u64,
+    /// Turn on the UnifiedPush wake sender: POST an empty body to an account's
+    /// push endpoint when mail arrives, at most once a minute (§7.5).
+    #[arg(long, env = "MESH_NODE_PUSH")]
+    push: bool,
+    /// Let push endpoints use plain HTTP and private addresses. Local tests only:
+    /// clients could then make the node send requests inside your network.
+    #[arg(long, requires = "push")]
+    push_allow_local: bool,
 }
 
 #[tokio::main]
@@ -73,7 +81,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         chunk_ttl: Duration::from_secs(args.chunk_ttl_days * 86_400),
         ..Quotas::default()
     };
-    let node = mesh_node::start(NodeConfig { data_dir: args.data_dir, net, mailbox: !args.no_mailbox, quotas })?;
+    let push = PushPolicy { enabled: args.push && !args.no_mailbox, allow_local: args.push_allow_local, ..PushPolicy::default() };
+    let node = mesh_node::start(NodeConfig { data_dir: args.data_dir, net, mailbox: !args.no_mailbox, quotas, push })?;
+    if push.enabled {
+        println!("UnifiedPush wake sender on{}", if push.allow_local { " (local endpoints allowed)" } else { "" });
+    }
 
     println!("mesh-node {} running as {}", env!("CARGO_PKG_VERSION"), node.peer_id);
     let addrs = node.addrs().await;

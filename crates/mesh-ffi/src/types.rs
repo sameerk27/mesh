@@ -51,6 +51,7 @@ impl From<CoreError> for MeshError {
             | CoreError::NameTooLong
             | CoreError::MediaTooLarge
             | CoreError::MediaIncomplete
+            | CoreError::BadPushEndpoint
             | CoreError::Rejected(_)
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },

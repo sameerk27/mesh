@@ -147,6 +147,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     -- Outgoing chunks already in the recipient's mailbox chunk store (resume).
     ALTER TABLE chunks ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v4: wake-up (P6, §7.5).
+    r#"
+    -- Small client settings, e.g. the UnifiedPush endpoint given to mailboxes.
+    CREATE TABLE settings (
+        key             TEXT    PRIMARY KEY,
+        value           TEXT    NOT NULL
+    ) WITHOUT ROWID;
+
+    -- Whether the node said it will push our endpoint on deposits.
+    ALTER TABLE mailbox_accounts ADD COLUMN push INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// The schema version this build writes.

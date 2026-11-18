@@ -696,11 +696,17 @@ impl<'c> Db<'c> {
     /// Accounts on enabled nodes.
     pub fn mailbox_accounts(&self) -> Result<Vec<MailboxAccountRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT a.node_id, n.addr, a.mok_secret, a.registered FROM mailbox_accounts a
+            "SELECT a.node_id, n.addr, a.mok_secret, a.registered, a.push FROM mailbox_accounts a
              JOIN nodes n ON n.id = a.node_id WHERE n.enabled = 1 ORDER BY a.node_id",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(MailboxAccountRow { node_id: r.get(0)?, addr: r.get(1)?, mok_secret: r.get(2)?, registered: r.get(3)? })
+            Ok(MailboxAccountRow {
+                node_id: r.get(0)?,
+                addr: r.get(1)?,
+                mok_secret: r.get(2)?,
+                registered: r.get(3)?,
+                push: r.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -708,6 +714,40 @@ impl<'c> Db<'c> {
     pub fn set_mailbox_registered(&self, node_id: i64, registered: bool) -> Result<()> {
         self.conn
             .execute("UPDATE mailbox_accounts SET registered = ?2 WHERE node_id = ?1", params![node_id, registered])?;
+        Ok(())
+    }
+
+    /// Record a successful `Register` and whether the node will push (§7.5).
+    pub fn set_mailbox_push(&self, node_id: i64, push: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailbox_accounts SET registered = 1, push = ?2 WHERE node_id = ?1",
+            params![node_id, push],
+        )?;
+        Ok(())
+    }
+
+    /// Register again everywhere (`Register` is an upsert), e.g. to hand
+    /// every node a new push endpoint.
+    pub fn reregister_all(&self) -> Result<()> {
+        self.conn.execute("UPDATE mailbox_accounts SET registered = 0", [])?;
+        Ok(())
+    }
+
+    // ───────────── settings ─────────────
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    /// Set `key`, or remove it with `None`.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => self.conn.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+        };
         Ok(())
     }
 
@@ -1040,6 +1080,18 @@ mod tests {
     }
 
     #[test]
+    fn settings_set_replace_and_clear() {
+        let s = store();
+        let db = s.db();
+        assert_eq!(db.setting("push").unwrap(), None);
+        db.set_setting("push", Some("https://a")).unwrap();
+        db.set_setting("push", Some("https://b")).unwrap();
+        assert_eq!(db.setting("push").unwrap().as_deref(), Some("https://b"));
+        db.set_setting("push", None).unwrap();
+        assert_eq!(db.setting("push").unwrap(), None);
+    }
+
+    #[test]
     fn mailbox_accounts_and_inbox_sync() {
         let s = store();
         let db = s.db();
@@ -1054,6 +1106,12 @@ mod tests {
         assert_eq!((accts[0].mok_secret, accts[0].registered), ([9; 32], false));
         db.set_mailbox_registered(n, true).unwrap();
         assert!(db.mailbox_accounts().unwrap()[0].registered);
+        assert!(!db.mailbox_accounts().unwrap()[0].push);
+        db.set_mailbox_push(n, true).unwrap();
+        assert!(db.mailbox_accounts().unwrap()[0].push);
+        db.reregister_all().unwrap();
+        let a = &db.mailbox_accounts().unwrap()[0];
+        assert_eq!((a.registered, a.push), (false, true), "push state is kept until the node answers");
 
         let c = contact(&db, 1);
         db.add_inbox(&[1; 32], n, 1).unwrap();

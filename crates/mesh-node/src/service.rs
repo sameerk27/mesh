@@ -16,6 +16,8 @@ use mesh_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::push::{PushPolicy, Wake, check_endpoint};
+
 /// Operator-tunable limits; defaults are §7.3's.
 #[derive(Debug, Clone)]
 pub struct Quotas {
@@ -146,6 +148,9 @@ pub struct Service {
     per_ip: Windows<IpAddr>,
     claims: Windows<Vec<u8>>,
     chunk_puts: Windows<IpAddr>,
+    push: PushPolicy,
+    /// Wake-ups owed since the last [`Service::take_wakes`] (§7.5).
+    wakes: Vec<Wake>,
 }
 
 fn resp(status: MbxStatus, error: &str) -> MailboxResponse {
@@ -182,7 +187,21 @@ impl Service {
             per_ip: Windows::default(),
             claims: Windows::default(),
             chunk_puts: Windows::default(),
+            push: PushPolicy::default(),
+            wakes: Vec::new(),
         })
+    }
+
+    /// Turn the UnifiedPush wake sender on or off (§7.1, §7.5).
+    #[must_use]
+    pub fn with_push(mut self, push: PushPolicy) -> Self {
+        self.push = push;
+        self
+    }
+
+    /// Push endpoints to wake for deposits since the last call.
+    pub fn take_wakes(&mut self) -> Vec<Wake> {
+        std::mem::take(&mut self.wakes)
     }
 
     fn registered(&self, mok: &[u8; 32]) -> rusqlite::Result<bool> {
@@ -223,12 +242,19 @@ impl Service {
             if r.push_endpoint.len() > 2048 {
                 return Ok(resp(MbxStatus::MbxBadRequest, "push endpoint too long"));
             }
+            if !r.push_endpoint.is_empty()
+                && let Err(why) = check_endpoint(&r.push_endpoint, self.push.allow_local)
+            {
+                return Ok(resp(MbxStatus::MbxBadRequest, why));
+            }
             self.conn.execute(
                 "INSERT INTO accounts (mok, push_endpoint, created_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(mok) DO UPDATE SET push_endpoint = excluded.push_endpoint",
                 params![mok, r.push_endpoint, now],
             )?;
-            return Ok(ok());
+            // Tell the client whether it can rely on push from this node.
+            let push = self.push.enabled && !r.push_endpoint.is_empty();
+            return Ok(MailboxResponse { push, ..ok() });
         }
         if !self.registered(&mok)? {
             return Ok(resp(MbxStatus::MbxNotRegistered, "register first"));
@@ -368,6 +394,13 @@ impl Service {
             "INSERT INTO envelopes (mok, inbox_id, data, size, deposited_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![mok, inbox_id, envelope, envelope.len() as i64, now],
         )?;
+        if self.push.enabled {
+            let endpoint: String =
+                self.conn.query_row("SELECT push_endpoint FROM accounts WHERE mok = ?1", [&mok], |r| r.get(0))?;
+            if !endpoint.is_empty() {
+                self.wakes.push(Wake { account: mok, endpoint });
+            }
+        }
         Ok(ok())
     }
 
@@ -743,6 +776,51 @@ mod tests {
         deposit(&mut s, &[1; 32], env(1, 10));
         assert_eq!(s.expire(NOW + 86_400).unwrap(), 0);
         assert_eq!(s.expire(NOW + 31 * 86_400).unwrap(), 1);
+    }
+
+    #[test]
+    fn deposits_wake_registered_push_endpoints() {
+        let (s, node, mok) = setup();
+        let mut s = s.with_push(PushPolicy { enabled: true, ..PushPolicy::default() });
+        let reg = |ep: &str| Op::Register(MbxRegister { push_endpoint: ep.into() });
+        // Private or plain-HTTP endpoints are refused at Register (SSRF).
+        for bad in ["http://ntfy.sh/up1", "https://10.0.0.5/up", "https://localhost/up"] {
+            assert_eq!(call(&mut s, &node, &mok, reg(bad)).status(), MbxStatus::MbxBadRequest, "{bad}");
+        }
+        // No endpoint: the account works, but nothing is pushed.
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        assert_eq!(deposit(&mut s, &[1; 32], env(1, 10)), MbxStatus::MbxOk);
+        assert!(s.take_wakes().is_empty());
+
+        let r = call(&mut s, &node, &mok, reg("https://ntfy.example.org/upXYZ?up=1"));
+        assert_eq!((r.status(), r.push), (MbxStatus::MbxOk, true));
+        assert_eq!(deposit(&mut s, &[1; 32], env(2, 10)), MbxStatus::MbxOk);
+        assert_eq!(deposit(&mut s, &[1; 32], env(3, 10)), MbxStatus::MbxOk);
+        let wakes = s.take_wakes();
+        assert_eq!(wakes.len(), 2, "rate limiting is the pusher's job");
+        assert_eq!(wakes[0].endpoint, "https://ntfy.example.org/upXYZ?up=1");
+        assert_eq!(wakes[0].account, mok.public().to_vec());
+        assert!(s.take_wakes().is_empty());
+
+        // A refused deposit wakes no one.
+        assert_eq!(deposit(&mut s, &[9; 32], env(4, 10)), MbxStatus::MbxNoSuchInbox);
+        assert!(s.take_wakes().is_empty());
+
+        // Clearing the endpoint stops the pushes.
+        let r = call(&mut s, &node, &mok, reg(""));
+        assert_eq!((r.status(), r.push), (MbxStatus::MbxOk, false));
+        deposit(&mut s, &[1; 32], env(5, 10));
+        assert!(s.take_wakes().is_empty());
+    }
+
+    #[test]
+    fn push_role_off_stores_the_endpoint_but_never_pushes() {
+        let (mut s, node, mok) = setup();
+        let r = call(&mut s, &node, &mok, Op::Register(MbxRegister { push_endpoint: "https://ntfy.sh/up1".into() }));
+        assert_eq!((r.status(), r.push), (MbxStatus::MbxOk, false));
+        call(&mut s, &node, &mok, Op::CreateInbox(MbxCreateInbox { inbox_id: vec![1; 32] }));
+        assert_eq!(deposit(&mut s, &[1; 32], env(1, 10)), MbxStatus::MbxOk);
+        assert!(s.take_wakes().is_empty());
     }
 
     #[test]

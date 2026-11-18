@@ -74,6 +74,9 @@ pub enum Inbound {
     Dropped,
 }
 
+/// Settings key for the UnifiedPush endpoint.
+const PUSH_ENDPOINT: &str = "push_endpoint";
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -189,6 +192,8 @@ pub struct MailboxAccount {
     pub addr: String,
     pub mok: MailboxKey,
     pub registered: bool,
+    /// The node said it pushes our endpoint on deposits (§7.5).
+    pub push: bool,
     /// Inboxes handed out in cards that the node doesn't know yet.
     pub to_create: Vec<[u8; 32]>,
     /// Inboxes of blocked contacts to delete on the node.
@@ -672,6 +677,7 @@ impl MeshCore {
                         addr: a.addr,
                         mok: MailboxKey::from_secret_bytes(&a.mok_secret),
                         registered: a.registered,
+                        push: a.push,
                     })
                 })
                 .collect::<Result<Vec<_>>>()
@@ -680,6 +686,34 @@ impl MeshCore {
 
     pub fn set_mailbox_registered(&self, node_id: i64, registered: bool) -> Result<()> {
         Ok(self.inner.lock().store.db().set_mailbox_registered(node_id, registered)?)
+    }
+
+    /// `Register` succeeded on this node; `push` is whether it will wake us.
+    pub fn set_mailbox_push(&self, node_id: i64, push: bool) -> Result<()> {
+        Ok(self.inner.lock().store.db().set_mailbox_push(node_id, push)?)
+    }
+
+    /// The UnifiedPush endpoint we give our mailboxes (§7.5), if any.
+    pub fn push_endpoint(&self) -> Result<Option<String>> {
+        Ok(self.inner.lock().store.db().setting(PUSH_ENDPOINT)?)
+    }
+
+    /// Set or clear the UnifiedPush endpoint. When it changes, every mailbox
+    /// account is marked for `Register` again so the nodes learn it on the
+    /// next sync. Returns whether it changed.
+    pub fn set_push_endpoint(&self, endpoint: Option<&str>) -> Result<bool> {
+        let endpoint = endpoint.map(str::trim).filter(|e| !e.is_empty());
+        if endpoint.is_some_and(|e| e.len() > 2048 || !(e.starts_with("https://") || e.starts_with("http://"))) {
+            return Err(CoreError::BadPushEndpoint);
+        }
+        self.inner.lock().store.write(|db| {
+            if db.setting(PUSH_ENDPOINT)?.as_deref() == endpoint {
+                return Ok(false);
+            }
+            db.set_setting(PUSH_ENDPOINT, endpoint)?;
+            db.reregister_all()?;
+            Ok(true)
+        })
     }
 
     /// The node now has this inbox (or, if it was retired, no longer has it).
