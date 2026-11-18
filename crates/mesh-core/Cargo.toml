@@ -10,6 +10,8 @@ rust-version.workspace = true
 mesh-proto.workspace = true
 mesh-crypto.workspace = true
 mesh-store.workspace = true
+mesh-net.workspace = true
+libp2p.workspace = true
 prost.workspace = true
 blake3.workspace = true
 getrandom.workspace = true
@@ -19,8 +21,10 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
+mesh-node = { path = "../mesh-node" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

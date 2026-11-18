@@ -9,10 +9,11 @@ mod core;
 mod error;
 mod event;
 pub mod fake;
+pub mod net;
 mod outbox;
 mod transport;
 
-pub use crate::core::{Config, Inbound, MeshCore};
+pub use crate::core::{Config, Inbound, MeshCore, create_identity};
 pub use error::{CoreError, Result};
 pub use event::{Event, MessageBody, MessageView};
 pub use mesh_store::{ContactId, ContactRow, ContactState, DeliveryStatus, MessageId, Store};

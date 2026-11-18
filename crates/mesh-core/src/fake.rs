@@ -143,7 +143,7 @@ impl Transport for FakeTransport {
                 return Err(TransportError::Unreachable("peer offline".into()));
             };
             match delivery {
-                Delivery::Direct => n.stats.direct += 1,
+                Delivery::Direct | Delivery::Relay => n.stats.direct += 1,
                 Delivery::Mailbox => n.stats.mailbox += 1,
             }
             if lost_ack {
@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     fn route(ik: u8) -> Route {
-        Route { identity_key: [ik; 32], device_key: [0; 32], mailboxes: vec![] }
+        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: [0; 32], mailboxes: vec![] }
     }
 
     #[tokio::test]

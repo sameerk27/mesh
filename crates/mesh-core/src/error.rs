@@ -20,6 +20,8 @@ pub enum CoreError {
     NameTooLong,
     #[error("envelope rejected: {0}")]
     Rejected(&'static str),
+    #[error("network: {0}")]
+    Net(String),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
     #[error(transparent)]

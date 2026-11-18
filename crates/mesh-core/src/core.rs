@@ -12,15 +12,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{
     DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MessageType, OlmAccount, OlmSession, decode_qr, encode_qr,
-    open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, unpad_payload, verify_card,
+    locator_epoch, locator_record_key, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope,
+    seal_locator, sign_card, sign_locator, unpad_payload, verify_card,
 };
 use mesh_proto::{
     ContactCard, ContactIntro, Envelope, MailboxRef, Message, PROTOCOL_VERSION, Payload, Receipt,
     SignedContactCard, Text, payload::Body, receipt::Kind,
 };
 use mesh_store::{
-    ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, MessageId, MessageKind, MessageRow,
-    NewContact, OutboxRow, ReceiptKind, SessionRow, Store,
+    ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, InboxSync, MailboxAccountRow, MessageId,
+    MessageKind, MessageRow, NewContact, OutboxRow, ReceiptKind, SessionRow, Store,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -138,6 +139,16 @@ impl Me {
     }
 }
 
+/// A DHT `(key, value)` pair.
+pub(crate) type DhtRecord = (Vec<u8>, Vec<u8>);
+
+/// One mailbox node's pending work, from [`Inner::mailbox_plan`].
+pub(crate) struct MailboxPlan {
+    pub(crate) account: MailboxAccountRow,
+    pub(crate) create: Vec<[u8; 32]>,
+    pub(crate) delete: Vec<[u8; 32]>,
+}
+
 pub(crate) struct State {
     store: Store,
     me: Option<Me>,
@@ -198,8 +209,57 @@ impl Inner {
         Some(Route {
             identity_key: c.identity_key,
             device_key: card.device_key.as_slice().try_into().ok()?,
+            locator_secret: card.locator_secret.as_slice().try_into().ok()?,
             mailboxes: card.mailboxes,
         })
+    }
+
+    /// Sealed locator records for `addrs`, for epochs `e` and `e+1` (§6.3),
+    /// as `(dht key, value)` pairs. `None` before an identity exists.
+    pub(crate) fn locator_records(&self, addrs: Vec<String>, now_secs: u64) -> Result<Option<Vec<DhtRecord>>> {
+        let st = self.lock();
+        let Some(me) = st.me.as_ref() else { return Ok(None) };
+        let loc = sign_locator(&me.ik, &me.dk.public(), addrs, now_secs);
+        let epoch = locator_epoch(now_secs);
+        let mut out = Vec::with_capacity(2);
+        for e in [epoch, epoch + 1] {
+            let key = locator_record_key(&me.locator_secret, e).to_vec();
+            out.push((key, seal_locator(&me.locator_secret, e, &loc)?));
+        }
+        Ok(Some(out))
+    }
+
+    /// What each enabled mailbox node needs from us: a MOK account (created
+    /// here on first use), inboxes to create and inboxes to delete (§7.2).
+    pub(crate) fn mailbox_plan(&self) -> Result<Vec<MailboxPlan>> {
+        let mut st = self.lock();
+        st.store.write(|db| {
+            let now = now_ms() / 1000;
+            for node in db.nodes()?.into_iter().filter(|n| n.enabled) {
+                db.ensure_mailbox_account(node.id, &random(), now)?;
+            }
+            let mut plans = Vec::new();
+            for a in db.mailbox_accounts()? {
+                plans.push(MailboxPlan {
+                    create: db.inboxes_in_state(a.node_id, InboxSync::CreatePending)?,
+                    delete: db.inboxes_in_state(a.node_id, InboxSync::DeletePending)?,
+                    account: a,
+                });
+            }
+            Ok(plans)
+        })
+    }
+
+    pub(crate) fn mailbox_registered(&self, node_id: i64) -> Result<()> {
+        Ok(self.lock().store.db().set_mailbox_registered(node_id, true)?)
+    }
+
+    pub(crate) fn inbox_created(&self, inbox_id: &[u8; 32]) -> Result<()> {
+        Ok(self.lock().store.db().set_inbox_sync(inbox_id, InboxSync::Created)?)
+    }
+
+    pub(crate) fn inbox_deleted(&self, inbox_id: &[u8; 32]) -> Result<()> {
+        Ok(self.lock().store.db().remove_inbox(inbox_id)?)
     }
 
     /// Turn owed receipts into sealed `Receipt` payloads in the outbox.
@@ -316,6 +376,38 @@ fn decrypt_known(
     Err(CoreError::Crypto(mesh_crypto::CryptoError::Decrypt))
 }
 
+fn new_identity_row(display_name: &str) -> Result<IdentityRow> {
+    if display_name.len() > MAX_DISPLAY_NAME {
+        return Err(CoreError::NameTooLong);
+    }
+    let ik = IdentityKey::generate();
+    let dk = DeviceKey::generate();
+    let mut olm = OlmAccount::new();
+    let fallback_key = olm.rotate_fallback_key();
+    let pickle_key: [u8; 32] = random();
+    Ok(IdentityRow {
+        ik_secret: *ik.secret_bytes(),
+        dk_secret: *dk.secret_bytes(),
+        olm_account: olm.pickle(&pickle_key),
+        fallback_key,
+        pickle_key,
+        locator_secret: random(),
+        display_name: display_name.to_owned(),
+        created_at: now_ms() / 1000,
+    })
+}
+
+/// Create an identity directly in a store, before any core or network is
+/// running (the network needs the device key to start). Same as
+/// [`MeshCore::create_identity`].
+pub fn create_identity(store: &Store, display_name: &str) -> Result<()> {
+    if store.db().identity()?.is_some() {
+        return Err(mesh_store::StoreError::IdentityExists.into());
+    }
+    store.db().insert_identity(&new_identity_row(display_name)?)?;
+    Ok(())
+}
+
 /// The public API (§10.1). Create inside a Tokio runtime: it spawns the outbox worker.
 pub struct MeshCore {
     inner: Arc<Inner>,
@@ -350,6 +442,10 @@ impl MeshCore {
         }
     }
 
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
+    }
+
     /// A new receiver for UI events.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
@@ -367,28 +463,11 @@ impl MeshCore {
 
     /// Make a new identity: IK, DK, Olm account with a fallback key, and LS.
     pub fn create_identity(&self, display_name: &str) -> Result<()> {
-        if display_name.len() > MAX_DISPLAY_NAME {
-            return Err(CoreError::NameTooLong);
-        }
         let mut st = self.inner.lock();
         if st.me.is_some() {
             return Err(mesh_store::StoreError::IdentityExists.into());
         }
-        let ik = IdentityKey::generate();
-        let dk = DeviceKey::generate();
-        let mut olm = OlmAccount::new();
-        let fallback_key = olm.rotate_fallback_key();
-        let pickle_key: [u8; 32] = random();
-        let row = IdentityRow {
-            ik_secret: *ik.secret_bytes(),
-            dk_secret: *dk.secret_bytes(),
-            olm_account: olm.pickle(&pickle_key),
-            fallback_key,
-            pickle_key,
-            locator_secret: random(),
-            display_name: display_name.to_owned(),
-            created_at: now_ms() / 1000,
-        };
+        let row = new_identity_row(display_name)?;
         st.store.db().insert_identity(&row)?;
         st.me = Some(Me::from_row(&row)?);
         Ok(())
@@ -402,6 +481,16 @@ impl MeshCore {
     /// Add a community node (multiaddr) to put in our cards.
     pub fn add_node(&self, addr: &str) -> Result<i64> {
         Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
+    }
+
+    /// Community nodes we use, enabled or not.
+    pub fn nodes(&self) -> Result<Vec<mesh_store::NodeRow>> {
+        Ok(self.inner.lock().store.db().nodes()?)
+    }
+
+    /// Our display name, if an identity exists.
+    pub fn display_name(&self) -> Option<String> {
+        self.inner.lock().me.as_ref().map(|m| m.display_name.clone())
     }
 
     /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.
@@ -479,6 +568,8 @@ impl MeshCore {
             db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
             db.set_contact_state(id, ContactState::Blocked)?;
             db.outbox_clear_contact(id)?;
+            // Their inboxes go on the next mailbox sync, so deposits are refused (§7.2).
+            db.retire_contact_inboxes(id)?;
             Ok(())
         })
     }

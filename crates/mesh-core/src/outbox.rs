@@ -78,7 +78,7 @@ impl Inner {
     pub(crate) fn on_send_result(&self, row: &OutboxRow, result: Result<Delivery, TransportError>) {
         let now = now_ms();
         let outcome = match result {
-            Ok(Delivery::Direct) => Outcome::Done(DeliveryStatus::Sent),
+            Ok(Delivery::Direct | Delivery::Relay) => Outcome::Done(DeliveryStatus::Sent),
             Ok(Delivery::Mailbox) => Outcome::Done(DeliveryStatus::Mailbox),
             Err(TransportError::Rejected(e)) => Outcome::Fail(e),
             Err(TransportError::Unreachable(e)) => {

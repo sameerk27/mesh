@@ -2313,7 +2313,10 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.3",
+ "libp2p",
  "mesh-crypto",
+ "mesh-net",
+ "mesh-node",
  "mesh-proto",
  "mesh-store",
  "prost",
@@ -2321,6 +2324,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 

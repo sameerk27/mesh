@@ -105,12 +105,40 @@ fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
+/// With no `--external`, treat our concrete listen addresses as public (a
+/// VPS with its public IP on an interface). Loopback is left out unless it
+/// is all there is (tests). Behind NAT, pass `--external` instead.
+async fn announce_listen_addrs(net: &NetHandle) {
+    let Ok(a) = net.addresses().await else { return };
+    let concrete: Vec<Multiaddr> = a
+        .listen
+        .into_iter()
+        .filter(|m| !m.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_unspecified())))
+        .filter(|m| !m.iter().any(|p| matches!(p, Protocol::Ip6(ip) if ip.is_unspecified())))
+        .collect();
+    let is_loopback = |m: &Multiaddr| {
+        m.iter().any(|p| match p {
+            Protocol::Ip4(ip) => ip.is_loopback(),
+            Protocol::Ip6(ip) => ip.is_loopback(),
+            _ => false,
+        })
+    };
+    let only_loopback = concrete.iter().all(is_loopback);
+    for addr in concrete {
+        if (only_loopback || !is_loopback(&addr)) && !a.external.contains(&addr) {
+            tracing::info!(%addr, "announcing listen address as external (set --external if behind NAT)");
+            let _ = net.add_external_address(addr).await;
+        }
+    }
+}
+
 /// Start the node. Must be called inside a Tokio runtime.
 pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
     let seed = load_or_create_key(&cfg.data_dir)?;
     let (net, mut events) = mesh_net::spawn(&seed, cfg.net.clone())?;
     let peer_id = net.peer_id();
     let mut service = Service::open(&cfg.data_dir.join("mailbox.db"), peer_id, cfg.quotas.clone(), cfg.mailbox)?;
+    let announce = cfg.net.external.is_empty().then(|| net.clone());
     let task = tokio::spawn(async move {
         let mut sweep = tokio::time::interval(Duration::from_secs(600));
         loop {
@@ -129,6 +157,11 @@ pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
                         NetEvent::Chunk { reply, .. } => reply.send(ChunkResponse::default()),
                         NetEvent::ConnectionEstablished { peer, relayed } => {
                             tracing::debug!(%peer, relayed, "connected");
+                        }
+                        NetEvent::AddressesChanged => {
+                            if let Some(net) = &announce {
+                                announce_listen_addrs(net).await;
+                            }
                         }
                         _ => {}
                     }

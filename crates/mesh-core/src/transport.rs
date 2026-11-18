@@ -15,14 +15,18 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub struct Route {
     pub identity_key: [u8; 32],
     pub device_key: [u8; 32],
+    /// The contact's LS, to find and open their locator record (§6.3).
+    pub locator_secret: [u8; 32],
     pub mailboxes: Vec<MailboxRef>,
 }
 
 /// How an envelope left this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// `/mesh/msg` ACK from the recipient's device.
+    /// `/mesh/msg` ACK from the recipient's device over a direct connection.
     Direct,
+    /// `/mesh/msg` ACK from the recipient's device through a circuit relay.
+    Relay,
     /// Deposit ACK from one of the recipient's mailboxes.
     Mailbox,
 }
