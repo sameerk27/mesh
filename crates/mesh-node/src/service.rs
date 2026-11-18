@@ -87,9 +87,16 @@ CREATE TABLE IF NOT EXISTS fallback_keys (
 "#;
 
 /// Fixed-window counters keyed by anything hashable.
-#[derive(Default)]
 struct Windows<K> {
     map: HashMap<K, (u64, u32)>,
+}
+
+// Hand-written: `#[derive(Default)]` would demand `K: Default`, which
+// `IpAddr` doesn't implement.
+impl<K> Default for Windows<K> {
+    fn default() -> Self {
+        Self { map: HashMap::new() }
+    }
 }
 
 impl<K: std::hash::Hash + Eq> Windows<K> {
@@ -582,7 +589,12 @@ mod tests {
         let keys: Vec<[u8; 32]> = (1..=60u8).map(|i| [i; 32]).collect();
         let r = s.keys(signed_keys_request(&mok, &node, upload(keys), NOW), NOW);
         assert_eq!((r.status(), r.remaining), (MbxStatus::MbxOk, 50), "capped at 50");
-        let forged = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
+        // A valid signature from a key with no account is "not registered"
+        // (as for mailbox ops); a broken signature is "unauthorized".
+        let stranger = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
+        assert_eq!(s.keys(stranger, NOW).status(), MbxStatus::MbxNotRegistered);
+        let mut forged = signed_keys_request(&mok, &node, upload(vec![]), NOW);
+        forged.auth.as_mut().unwrap().signature[0] ^= 1;
         assert_eq!(s.keys(forged, NOW).status(), MbxStatus::MbxUnauthorized);
 
         let claim = |inbox: [u8; 32]| KeysRequest {
