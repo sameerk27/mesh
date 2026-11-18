@@ -281,6 +281,19 @@ pub struct ConnectionInfo {
     pub outbox: u64,
 }
 
+/// Push wake-up state (§7.5) for the "Staying reachable" screen (13).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PushStatus {
+    /// The endpoint our distributor gave us, if push is set up.
+    pub endpoint: Option<String>,
+    /// Enabled mailbox nodes.
+    pub nodes: u32,
+    /// Nodes that confirmed they will push the endpoint.
+    pub nodes_pushing: u32,
+    /// Nodes still to be told about a changed endpoint.
+    pub nodes_pending: u32,
+}
+
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

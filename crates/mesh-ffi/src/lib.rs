@@ -156,6 +156,9 @@ impl Shared {
     }
 }
 
+/// How long a wake-up waits for the outbox (receipts) after fetching.
+const WAKE_DRAIN: Duration = Duration::from_secs(10);
+
 fn agent_config() -> AgentConfig {
     AgentConfig {
         // The app is in the foreground while the agent runs (P4); poll
@@ -282,15 +285,48 @@ impl MeshClient {
         }
     }
 
-    /// Check mailboxes now. Returns how many envelopes were processed.
+    /// Woken by a push or the periodic job (§7.5, §10.1): fetch from every
+    /// mailbox, then give receipts and queued messages up to 10 s to leave.
+    /// Call [`Self::start`] first; offline this does nothing. When it
+    /// returns, everything that was on the nodes is stored and announced.
+    /// Returns how many envelopes this call fetched.
     pub async fn on_wake(&self) -> Result<u32> {
         self.run(|s| async move {
             match s.session()?.as_ref() {
-                Session::Online(a) => Ok(u32::try_from(a.sync_mailboxes().await?).unwrap_or(u32::MAX)),
+                Session::Online(a) => Ok(u32::try_from(a.wake(WAKE_DRAIN).await?).unwrap_or(u32::MAX)),
                 Session::Offline(_) => Ok(0),
             }
         })
         .await
+    }
+
+    /// Set or clear the UnifiedPush endpoint (§7.5). Our mailbox nodes are
+    /// told at once when online, else on the next start.
+    pub fn set_push_endpoint(&self, endpoint: Option<String>) -> Result<()> {
+        match self.shared.session()?.as_ref() {
+            Session::Online(a) => Ok(a.set_push_endpoint(endpoint.as_deref())?),
+            Session::Offline(c) => {
+                c.set_push_endpoint(endpoint.as_deref())?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether push wake-ups are set up, and how many nodes will send them.
+    pub fn push_status(&self) -> Result<PushStatus> {
+        self.core(|c| {
+            let endpoint = c.push_endpoint()?;
+            let accounts = if c.identity_key().is_some() { c.mailbox_accounts()? } else { Vec::new() };
+            let count = |f: &dyn Fn(&mesh_core::MailboxAccount) -> bool| {
+                u32::try_from(accounts.iter().filter(|a| f(a)).count()).unwrap_or(u32::MAX)
+            };
+            Ok(PushStatus {
+                nodes: count(&|_| true),
+                nodes_pushing: count(&|a| a.registered && a.push),
+                nodes_pending: count(&|a| !a.registered),
+                endpoint,
+            })
+        })
     }
 
     /// State for the connection strip on the chats list.
@@ -649,6 +685,27 @@ mod tests {
         drop(again);
         // A different key must not open the store.
         assert!(MeshClient::open(path, key(), Arc::new(Recorder::default())).is_err());
+    }
+
+    /// Push endpoint set while offline: stored, and every node is marked to
+    /// be told on the next start (§7.5).
+    #[test]
+    fn push_endpoint_offline() {
+        let node = "/ip4/127.0.0.1/udp/9/quic-v1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        let dir = tempfile::tempdir().unwrap();
+        let c = MeshClient::open(dir.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        let empty = PushStatus { endpoint: None, nodes: 0, nodes_pushing: 0, nodes_pending: 0 };
+        assert_eq!(c.push_status().unwrap(), empty, "no identity yet");
+        c.core(|core| core.create_identity("Alex")).unwrap();
+        c.core(|core| core.add_node(node)).unwrap();
+        c.set_push_endpoint(Some("https://ntfy.sh/upX?up=1".into())).unwrap();
+        let st = c.push_status().unwrap();
+        assert_eq!(st.endpoint.as_deref(), Some("https://ntfy.sh/upX?up=1"));
+        assert_eq!((st.nodes, st.nodes_pushing, st.nodes_pending), (1, 0, 1));
+        assert!(matches!(c.set_push_endpoint(Some("nope".into())), Err(MeshError::InvalidInput { .. })));
+        c.set_push_endpoint(Some("  ".into())).unwrap();
+        assert_eq!(c.push_status().unwrap().endpoint, None, "blank clears it");
+        assert_eq!(block(c.on_wake()).unwrap(), 0, "offline wake does nothing");
     }
 
     /// Two offline clients with a (fake, unreachable) node: cards swap, the
