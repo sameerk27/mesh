@@ -310,7 +310,7 @@ The app ships a default list of bootstrap nodes run by the project and lets user
 | `Deposit(inbox_id, Envelope)` | **None**; knowing the inbox ID is the capability | Rate limited per inbox and per source IP |
 | `List(since_cursor)` | MOK | Returns envelope IDs and sizes across all of the owner's inboxes |
 | `Fetch(ids)` / `Delete(ids)` | MOK | The client deletes after storing locally |
-| `PutChunk` / `GetChunk` | Deposit token (§8.3) / MOK | Chunk store for media |
+| `PutChunk` / `GetChunk`, `DeleteChunks` | Deposit token (§8.3) / MOK | Chunk store for media; the node checks `chunk_id = BLAKE3(data)` |
 
 Every MOK-authenticated request carries `Ed25519(MOK, "mesh/mbx/v1" || node_peer_id || op || timestamp || body_hash)`. Timestamps more than ±5 minutes off are rejected.
 
@@ -370,7 +370,7 @@ A random key per file means the same photo sent twice produces different chunk I
 ### 8.3 Transfer
 
 1. **Direct:** the recipient requests chunk IDs over `/mesh/chunk` from the sender's DK, with up to 8 requests in flight. Each chunk's hash is checked on arrival.
-2. **Via mailbox:** if the recipient isn't reachable, the sender uploads chunks to the **recipient's** mailbox using `PutChunk`. Uploading is authorised by a deposit token derived from the inbox ID: `HMAC(inbox_id, "mesh/chunk" || chunk_id)`. The manifest's `sources` field says which mailbox holds them.
+2. **Via mailbox:** if the manifest itself did not go over a direct connection (it was deposited at a mailbox, or sent over a relay circuit, which is capped at 8 MiB, §6.5), the sender uploads the chunks to the **recipient's** mailbox using `PutChunk`. Uploading is authorised by a deposit token derived from the inbox ID: `HMAC-SHA256(inbox_id, "mesh/chunk" || chunk_id)`. The manifest's `sources` field lists the recipient's mailboxes, set when the manifest is sealed. The recipient tries the sender's device first, then these sources, and deletes the chunks (`DeleteChunks`) once it has them all.
 3. **Resume:** both sides record which chunk IDs they've finished, so a transfer interrupted by a network change carries on where it stopped.
 4. Downloads over mobile data follow user settings (auto-download images on Wi-Fi only, and so on).
 
