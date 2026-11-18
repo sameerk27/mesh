@@ -6,7 +6,9 @@
 //! - relay reservations on 1–2 community nodes (§6.1);
 //! - locator publishing whenever our addresses change and every 6 h (§6.3);
 //! - mailbox sync: register, create/delete inboxes, top up one-time keys,
-//!   then list → fetch → receive → delete (§7.3–7.4).
+//!   then list → fetch → receive → delete (§7.3–7.4);
+//! - media transfers: chunk downloads and mailbox uploads (§8.3, see
+//!   [`crate::transfer`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -73,10 +75,10 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-struct Shared {
-    core: MeshCore,
-    net: NetHandle,
-    transport: NetTransport,
+pub(crate) struct Shared {
+    pub(crate) core: MeshCore,
+    pub(crate) net: NetHandle,
+    pub(crate) transport: NetTransport,
     cfg: AgentConfig,
     addresses_changed: Notify,
     /// Serialises mailbox syncs (poll timer vs. explicit calls).
@@ -128,6 +130,7 @@ impl Agent {
             tokio::spawn(locator_loop(shared.clone())),
             tokio::spawn(mailbox_loop(shared.clone())),
             tokio::spawn(relay_loop(shared.clone(), nodes)),
+            tokio::spawn(crate::transfer::run(shared.clone())),
         ];
         Ok(Self { shared, tasks })
     }

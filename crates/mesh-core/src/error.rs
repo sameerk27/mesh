@@ -18,6 +18,14 @@ pub enum CoreError {
     NoMailboxNode,
     #[error("display name is longer than 64 bytes")]
     NameTooLong,
+    #[error("file is larger than {} MiB", crate::media::MAX_MEDIA_BYTES >> 20)]
+    MediaTooLarge,
+    #[error("this media has not finished downloading")]
+    MediaIncomplete,
+    #[error("not a media message")]
+    NotMedia,
+    #[error("file: {0}")]
+    Io(#[from] std::io::Error),
     #[error("envelope rejected: {0}")]
     Rejected(&'static str),
     #[error(transparent)]

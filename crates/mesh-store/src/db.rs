@@ -78,6 +78,32 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
     })
 }
 
+const MEDIA_SELECT: &str = "SELECT x.message_id, m.contact_id, m.outgoing, x.download, x.upload, x.attempts,
+    x.next_attempt_ms, x.last_error FROM media x JOIN messages m ON m.id = x.message_id";
+
+fn media_row(r: &Row<'_>) -> rusqlite::Result<(MediaRow, i64, i64)> {
+    Ok((
+        MediaRow {
+            message_id: r.get(0)?,
+            contact_id: r.get(1)?,
+            outgoing: r.get(2)?,
+            download: TransferState::Idle, // fixed up by `finish_media`
+            upload: TransferState::Idle,
+            attempts: r.get(5)?,
+            next_attempt_ms: r.get(6)?,
+            last_error: r.get(7)?,
+        },
+        r.get(3)?,
+        r.get(4)?,
+    ))
+}
+
+fn finish_media((mut m, d, u): (MediaRow, i64, i64)) -> Result<MediaRow> {
+    m.download = TransferState::from_code(d).ok_or(StoreError::Corrupt("media download state"))?;
+    m.upload = TransferState::from_code(u).ok_or(StoreError::Corrupt("media upload state"))?;
+    Ok(m)
+}
+
 const OUTBOX_COLS: &str =
     "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error";
 
@@ -478,7 +504,135 @@ impl<'c> Db<'c> {
             .optional()?)
     }
 
+    /// Store all chunks of an outgoing file we encrypted: `(chunk_id, ciphertext)` in order.
+    pub fn put_chunks(&self, message_id: &MessageId, chunks: &[([u8; 32], Vec<u8>)]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("INSERT INTO chunks (message_id, idx, chunk_id, data) VALUES (?1, ?2, ?3, ?4)")?;
+        for (i, (id, data)) in chunks.iter().enumerate() {
+            stmt.execute(params![message_id, i as i64, id, data])?;
+        }
+        Ok(())
+    }
+
+    /// Ciphertext of chunk `idx` of a message, if we hold it.
+    pub fn chunk_at(&self, message_id: &MessageId, idx: u32) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT data FROM chunks WHERE message_id = ?1 AND idx = ?2", params![message_id, idx], |r| {
+                r.get::<_, Option<Vec<u8>>>(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    pub fn chunk_progress(&self, message_id: &MessageId) -> Result<ChunkProgress> {
+        Ok(self.conn.query_row(
+            "SELECT count(*), count(data), coalesce(sum(uploaded), 0) FROM chunks WHERE message_id = ?1",
+            [message_id],
+            |r| Ok(ChunkProgress { total: r.get(0)?, have: r.get(1)?, uploaded: r.get(2)? }),
+        )?)
+    }
+
+    /// Outgoing chunks not yet in the recipient's mailbox: `(idx, chunk_id)`.
+    pub fn chunks_to_upload(&self, message_id: &MessageId) -> Result<Vec<(u32, [u8; 32])>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT idx, chunk_id FROM chunks WHERE message_id = ?1 AND uploaded = 0 AND data IS NOT NULL ORDER BY idx",
+        )?;
+        let rows = stmt.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_uploaded(&self, message_id: &MessageId, idx: u32) -> Result<()> {
+        self.conn
+            .execute("UPDATE chunks SET uploaded = 1 WHERE message_id = ?1 AND idx = ?2", params![message_id, idx])?;
+        Ok(())
+    }
+
+    // ───────────── media transfers (§8.3) ─────────────
+
+    /// Start tracking a media message. No-op if it is tracked already.
+    pub fn insert_media(&self, message_id: &MessageId, download: TransferState) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO media (message_id, download) VALUES (?1, ?2)",
+            params![message_id, download.code()],
+        )?;
+        Ok(())
+    }
+
+    pub fn media(&self, message_id: &MessageId) -> Result<Option<MediaRow>> {
+        self.conn
+            .query_row(&format!("{MEDIA_SELECT} WHERE x.message_id = ?1"), [message_id], media_row)
+            .optional()?
+            .map(finish_media)
+            .transpose()
+    }
+
+    /// Transfers with work left (download or upload pending), due by `now_ms`.
+    pub fn media_due(&self, now_ms: u64) -> Result<Vec<MediaRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{MEDIA_SELECT} WHERE (x.download = 1 OR x.upload = 1) AND x.next_attempt_ms <= ?1 ORDER BY m.sent_at_ms"
+        ))?;
+        let rows = stmt.query_map([now_ms], media_row)?;
+        rows.map(|r| finish_media(r?)).collect()
+    }
+
+    /// Earliest `next_attempt_ms` of any pending transfer.
+    pub fn media_next_due(&self) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            "SELECT min(next_attempt_ms) FROM media WHERE download = 1 OR upload = 1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Set the download state. Asking again (`Pending`) clears the backoff.
+    pub fn set_download(&self, message_id: &MessageId, state: TransferState) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media SET download = ?2, attempts = 0, next_attempt_ms = 0, last_error = NULL WHERE message_id = ?1",
+            params![message_id, state.code()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_upload(&self, message_id: &MessageId, state: TransferState) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media SET upload = ?2, attempts = 0, next_attempt_ms = 0, last_error = NULL WHERE message_id = ?1",
+            params![message_id, state.code()],
+        )?;
+        Ok(())
+    }
+
+    /// Back off after a transfer attempt that left work to do. `progressed`
+    /// resets the attempt count, so a slow but moving transfer retries fast.
+    pub fn media_retry_later(&self, message_id: &MessageId, progressed: bool, next_attempt_ms: u64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media SET attempts = CASE WHEN ?2 THEN 0 ELSE attempts + 1 END,
+                 next_attempt_ms = ?3, last_error = ?4 WHERE message_id = ?1",
+            params![message_id, progressed, next_attempt_ms, error],
+        )?;
+        Ok(())
+    }
+
+    /// Retry every pending transfer now (the network changed, §8.3 resume).
+    pub fn media_retry_all_now(&self) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE media SET next_attempt_ms = 0 WHERE download = 1 OR upload = 1", [])?)
+    }
+
     // ───────────── nodes and inboxes ─────────────
+
+    /// Our mailbox account on the node that holds `inbox_id`: `(node addr, MOK seed)`.
+    pub fn account_for_inbox(&self, inbox_id: &[u8]) -> Result<Option<(String, [u8; 32])>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT n.addr, a.mok_secret FROM inboxes i JOIN nodes n ON n.id = i.node_id
+                 JOIN mailbox_accounts a ON a.node_id = i.node_id WHERE i.inbox_id = ?1",
+                [inbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
 
     /// Add a node (or return the existing one with that address).
     pub fn add_node(&self, addr: &str, now: u64) -> Result<i64> {
@@ -804,6 +958,67 @@ mod tests {
         // Deleting the message drops its chunks.
         s.db().conn.execute("DELETE FROM messages", []).unwrap();
         assert!(s.db().missing_chunks(&[1; 16]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn media_transfer_state_and_upload_resume() {
+        let mut s = store();
+        let a = contact(&s.db(), 1);
+        s.db().insert_message(&msg(1, a, true, 1)).unwrap();
+        s.db().insert_message(&msg(2, a, false, 2)).unwrap();
+        let out = [1u8; 16];
+        let chunks = vec![([0xB0; 32], b"c0".to_vec()), ([0xB1; 32], b"c1".to_vec())];
+        s.write(|db| {
+            db.put_chunks(&out, &chunks)?;
+            db.insert_media(&out, TransferState::Done)?;
+            db.insert_media(&[2; 16], TransferState::Idle)
+        })
+        .unwrap();
+        let db = s.db();
+        assert_eq!(db.chunk_progress(&out).unwrap(), ChunkProgress { total: 2, have: 2, uploaded: 0 });
+        assert_eq!(db.chunk_at(&out, 1).unwrap().as_deref(), Some(&b"c1"[..]));
+        assert_eq!(db.chunk_at(&out, 5).unwrap(), None);
+        assert!(db.media_due(0).unwrap().is_empty(), "nothing pending yet");
+        assert_eq!(db.media_next_due().unwrap(), None);
+
+        db.set_upload(&out, TransferState::Pending).unwrap();
+        db.mark_uploaded(&out, 0).unwrap();
+        assert_eq!(db.chunks_to_upload(&out).unwrap(), vec![(1, [0xB1; 32])]);
+        assert_eq!(db.chunk_progress(&out).unwrap().uploaded, 1);
+        let due = db.media_due(0).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].outgoing && due[0].upload == TransferState::Pending && due[0].contact_id == a);
+
+        // Backoff: not due until next_attempt_ms; progress resets attempts.
+        db.media_retry_later(&out, false, 500, "offline").unwrap();
+        db.media_retry_later(&out, false, 500, "offline").unwrap();
+        assert!(db.media_due(499).unwrap().is_empty());
+        assert_eq!(db.media_next_due().unwrap(), Some(500));
+        let m = db.media(&out).unwrap().unwrap();
+        assert_eq!((m.attempts, m.last_error.as_deref()), (2, Some("offline")));
+        db.media_retry_later(&out, true, 500, "slow").unwrap();
+        assert_eq!(db.media(&out).unwrap().unwrap().attempts, 0);
+        assert_eq!(db.media_retry_all_now().unwrap(), 1);
+        assert_eq!(db.media_due(0).unwrap().len(), 1);
+
+        db.set_download(&[2; 16], TransferState::Pending).unwrap();
+        assert_eq!(db.media_due(0).unwrap().len(), 2);
+        db.set_upload(&out, TransferState::Done).unwrap();
+        db.set_download(&[2; 16], TransferState::Done).unwrap();
+        assert!(db.media_due(u64::MAX >> 1).unwrap().is_empty());
+        assert!(db.media(&[9; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn account_for_inbox_finds_the_mok() {
+        let s = store();
+        let db = s.db();
+        let n = db.add_node("/dns4/n/p2p/x", 1).unwrap();
+        db.add_inbox(&[5; 32], n, 1).unwrap();
+        assert_eq!(db.account_for_inbox(&[5; 32]).unwrap(), None, "no account yet");
+        db.ensure_mailbox_account(n, &[6; 32], 1).unwrap();
+        assert_eq!(db.account_for_inbox(&[5; 32]).unwrap(), Some(("/dns4/n/p2p/x".into(), [6; 32])));
+        assert_eq!(db.account_for_inbox(&[7; 32]).unwrap(), None);
     }
 
     #[test]

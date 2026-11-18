@@ -21,7 +21,7 @@ use mesh_proto::{
 };
 use mesh_store::{
     ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, InboxSync, MessageId, MessageKind,
-    MessageRow, NewContact, OutboxRow, ReceiptKind, SessionRow, Store,
+    MessageRow, NewContact, OutboxRow, ReceiptKind, SessionRow, Store, TransferState,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -44,6 +44,10 @@ pub struct Config {
     pub event_capacity: usize,
     /// Most message IDs in one `Receipt` payload (keeps it ≤ 16 KiB bucket).
     pub receipt_batch: usize,
+    /// Download incoming media as soon as its manifest arrives. Off by
+    /// default: the app applies the user's rules (§8.3 step 4) and calls
+    /// [`MeshCore::request_download`].
+    pub auto_download: bool,
 }
 
 impl Default for Config {
@@ -54,6 +58,7 @@ impl Default for Config {
             max_age: Duration::from_secs(30 * 86_400),
             event_capacity: 1024,
             receipt_batch: 256,
+            auto_download: false,
         }
     }
 }
@@ -73,18 +78,18 @@ pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
     getrandom::fill(&mut buf).expect("OS random number generator failed");
     buf
 }
 
-fn id16(bytes: &[u8], what: &'static str) -> Result<MessageId> {
+pub(crate) fn id16(bytes: &[u8], what: &'static str) -> Result<MessageId> {
     bytes.try_into().map_err(|_| CoreError::Rejected(what))
 }
 
 /// The unlocked identity.
-struct Me {
+pub(crate) struct Me {
     ik: IdentityKey,
     dk: DeviceKey,
     olm: OlmAccount,
@@ -140,8 +145,8 @@ impl Me {
 }
 
 pub(crate) struct State {
-    store: Store,
-    me: Option<Me>,
+    pub(crate) store: Store,
+    pub(crate) me: Option<Me>,
 }
 
 /// Shared between the API handle and the outbox worker.
@@ -150,12 +155,14 @@ pub(crate) struct Inner {
     pub(crate) transport: Arc<dyn Transport>,
     pub(crate) config: Config,
     pub(crate) wake: Notify,
-    events: broadcast::Sender<Event>,
+    /// Media transfers changed (requested, new upload, network change).
+    pub(crate) media_wake: Notify,
+    pub(crate) events: broadcast::Sender<Event>,
     stopping: AtomicBool,
 }
 
 /// Contact card stored with a contact, decoded (it was verified when added).
-fn card_of(c: &ContactRow) -> Result<ContactCard> {
+pub(crate) fn card_of(c: &ContactRow) -> Result<ContactCard> {
     let signed = SignedContactCard::decode(c.card.as_slice())?;
     Ok(ContactCard::decode(signed.card.as_slice())?)
 }
@@ -189,7 +196,7 @@ pub struct MailboxAccount {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         // A panic while holding the lock leaves no half-written state behind
         // (every write is a transaction), so carrying on is safe.
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -259,7 +266,7 @@ impl Inner {
     }
 }
 
-fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
+pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
     Payload {
         message_id: random::<16>().to_vec(),
         sent_at_ms: now_ms(),
@@ -282,7 +289,7 @@ fn save_session(db: &Db<'_>, me: &Me, contact: ContactId, session: &OlmSession) 
 /// Encrypt `p` for contact `c` and append it to their outbox queue. A new
 /// outbound session opens with our card (`ContactIntro`), so a contact who
 /// only has us from a remote link can still learn who we are (§4.2).
-fn enqueue(db: &Db<'_>, me: &mut Me, c: &ContactRow, p: Payload, message_id: Option<&MessageId>) -> Result<()> {
+pub(crate) fn enqueue(db: &Db<'_>, me: &mut Me, c: &ContactRow, p: Payload, message_id: Option<&MessageId>) -> Result<()> {
     let card = card_of(c)?;
     let mut session = match db.sessions(c.id)?.first() {
         Some(s) => OlmSession::from_pickle(&s.pickle, &me.pickle_key)?,
@@ -353,7 +360,7 @@ fn decrypt_known(
 
 /// The public API (§10.1). Create inside a Tokio runtime: it spawns the outbox worker.
 pub struct MeshCore {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -367,6 +374,7 @@ impl MeshCore {
             transport,
             config,
             wake: Notify::new(),
+            media_wake: Notify::new(),
             events,
             stopping: AtomicBool::new(false),
         });
@@ -390,11 +398,11 @@ impl MeshCore {
         self.inner.events.subscribe()
     }
 
-    fn emit(&self, e: Event) {
+    pub(crate) fn emit(&self, e: Event) {
         let _ = self.inner.events.send(e);
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.inner.wake.notify_one();
     }
 
@@ -601,13 +609,15 @@ impl MeshCore {
 
     /// A conversation in display order.
     pub fn messages(&self, contact: ContactId) -> Result<Vec<MessageView>> {
-        let rows = self.inner.lock().store.db().messages(contact)?;
-        rows.into_iter().map(MessageView::try_from).collect()
+        let st = self.inner.lock();
+        let db = st.store.db();
+        db.messages(contact)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
     }
 
     pub fn message(&self, id: &MessageId) -> Result<Option<MessageView>> {
-        let row = self.inner.lock().store.db().message(id)?;
-        row.map(MessageView::try_from).transpose()
+        let st = self.inner.lock();
+        let db = st.store.db();
+        db.message(id)?.map(|r| crate::media::view(&db, r)).transpose()
     }
 
     /// Envelopes still waiting for a transport ACK.
@@ -617,8 +627,14 @@ impl MeshCore {
 
     /// The network changed: retry everything now (§6.4 step 4).
     pub fn on_network_changed(&self) -> Result<()> {
-        self.inner.lock().store.db().outbox_retry_all_now(now_ms())?;
+        {
+            let st = self.inner.lock();
+            st.store.db().outbox_retry_all_now(now_ms())?;
+            // Interrupted transfers resume where they stopped (§8.3).
+            st.store.db().media_retry_all_now()?;
+        }
         self.wake();
+        self.inner.media_wake.notify_one();
         Ok(())
     }
 
@@ -733,12 +749,17 @@ impl MeshCore {
             }
             let envelope = Envelope::decode(bytes)?;
             let (sender_ik, kind, ct) = open_envelope(&me.olm, &envelope)?;
-            store.write(|db| receive_in_tx(db, me, &hash, sender_ik, kind, &ct, &mut events))?
+            let auto = self.inner.config.auto_download;
+            store.write(|db| receive_in_tx(db, me, &hash, sender_ik, kind, &ct, auto, &mut events))?
         };
+        let media = events.iter().any(|e| matches!(e, Event::Message(m) if matches!(m.body, crate::MessageBody::Media(_))));
         for e in events {
             self.emit(e);
         }
         self.wake();
+        if media {
+            self.inner.media_wake.notify_one();
+        }
         Ok(outcome)
     }
 }
@@ -758,6 +779,7 @@ fn receive_in_tx(
     sender_ik: [u8; 32],
     kind: MessageType,
     ct: &[u8],
+    auto_download: bool,
     events: &mut Vec<Event>,
 ) -> Result<Inbound> {
     let now = now_ms();
@@ -805,24 +827,32 @@ fn receive_in_tx(
     }
     db.mark_seen(hash, now)?;
     let p = unpad_payload(&plaintext)?;
-    handle_payload(db, &contact, p, now, events)?;
+    handle_payload(db, &contact, p, now, auto_download, events)?;
     Ok(Inbound::Accepted)
 }
 
-fn handle_payload(db: &Db<'_>, c: &ContactRow, p: Payload, now: u64, events: &mut Vec<Event>) -> Result<()> {
+fn handle_payload(
+    db: &Db<'_>,
+    c: &ContactRow,
+    p: Payload,
+    now: u64,
+    auto_download: bool,
+    events: &mut Vec<Event>,
+) -> Result<()> {
     let reply_to = p.reply_to.as_deref().map(|r| id16(r, "reply_to")).transpose()?;
     let (kind, body) = match p.body {
         Some(Body::Text(t)) => (MessageKind::Text, t.body.into_bytes()),
         Some(Body::Media(m)) => {
-            let ids: Vec<[u8; 32]> = m
-                .chunk_ids
-                .iter()
-                .map(|i| i.as_slice().try_into().map_err(|_| CoreError::Rejected("chunk id")))
-                .collect::<Result<_>>()?;
+            let ids = crate::media::check_manifest(&m)?;
             let id = id16(&p.message_id, "message_id")?;
             let row = incoming(c, id, MessageKind::Media, m.encode_to_vec(), reply_to, p.sent_at_ms, now);
-            if store_incoming(db, c, &row, events)? {
+            // Chunk rows first, so the event already carries the transfer state.
+            if db.message(&id)?.is_none() {
+                db.insert_message(&row)?;
                 db.put_chunk_ids(&id, &ids)?;
+                let wanted = auto_download && c.state == ContactState::Accepted;
+                db.insert_media(&id, if wanted { TransferState::Pending } else { TransferState::Idle })?;
+                announce_incoming(db, c, &row, events)?;
             }
             return Ok(());
         }
@@ -887,10 +917,16 @@ fn store_incoming(db: &Db<'_>, c: &ContactRow, row: &MessageRow, events: &mut Ve
     if !db.insert_message(row)? {
         return Ok(false);
     }
-    // Requests stay invisible and unacknowledged until accepted (§4.2).
+    announce_incoming(db, c, row, events)?;
+    Ok(true)
+}
+
+/// Owe a delivery receipt and tell the UI. Requests stay invisible and
+/// unacknowledged until accepted (§4.2).
+fn announce_incoming(db: &Db<'_>, c: &ContactRow, row: &MessageRow, events: &mut Vec<Event>) -> Result<()> {
     if c.state == ContactState::Accepted {
         db.add_pending_receipt(c.id, &row.id, ReceiptKind::Delivered)?;
-        events.push(Event::Message(Box::new(MessageView::try_from(row.clone())?)));
+        events.push(Event::Message(Box::new(crate::media::view(db, row.clone())?)));
     }
-    Ok(true)
+    Ok(())
 }

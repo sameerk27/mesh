@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_store::{ContactId, DeliveryStatus, OutboxRow};
+use mesh_store::{ContactId, DeliveryStatus, OutboxRow, TransferState};
 use tokio::task::JoinSet;
 
 use crate::core::{Inner, now_ms};
@@ -77,8 +77,12 @@ impl Inner {
     /// Apply a transport result to the outbox and the message status.
     pub(crate) fn on_send_result(&self, row: &OutboxRow, result: Result<Delivery, TransportError>) {
         let now = now_ms();
+        // A media manifest that didn't go over a direct connection: the
+        // recipient may not reach us for the chunks, so copy them to their
+        // mailbox chunk store too (§8.3 step 2).
+        let needs_upload = matches!(result, Ok(Delivery::Mailbox | Delivery::Relayed));
         let outcome = match result {
-            Ok(Delivery::Direct) => Outcome::Done(DeliveryStatus::Sent),
+            Ok(Delivery::Direct | Delivery::Relayed) => Outcome::Done(DeliveryStatus::Sent),
             Ok(Delivery::Mailbox) => Outcome::Done(DeliveryStatus::Mailbox),
             Err(TransportError::Rejected(e)) => Outcome::Fail(e),
             Err(TransportError::Unreachable(e)) => {
@@ -111,11 +115,19 @@ impl Inner {
                 }
                 Outcome::Retry(..) => unreachable!("handled above"),
             };
-            match &row.message_id {
-                Some(id) => Ok(db.advance_status(id, row.contact_id, to)?.map(|s| (*id, s))),
-                None => Ok(None),
+            let Some(id) = &row.message_id else { return Ok(None) };
+            if needs_upload
+                && let Some(m) = db.media(id)?
+                && m.outgoing
+                && m.upload == TransferState::Idle
+            {
+                db.set_upload(id, TransferState::Pending)?;
             }
+            Ok(db.advance_status(id, row.contact_id, to)?.map(|s| (*id, s)))
         });
+        if needs_upload {
+            self.media_wake.notify_one();
+        }
         if let Some((id, status)) = changed {
             self.emit_status(id, row.contact_id, status);
         }

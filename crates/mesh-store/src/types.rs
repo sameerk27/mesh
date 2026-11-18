@@ -46,6 +46,42 @@ int_enum!(
 );
 
 int_enum!(
+    /// Where one direction of a media transfer stands (§8.3).
+    TransferState {
+        /// Not asked for (download not yet wanted / upload not needed).
+        Idle = 0,
+        /// Wanted: the media worker keeps trying, resuming where it stopped.
+        Pending = 1,
+        Done = 2,
+        /// Gave up (the file is corrupt, or the mailbox refused it for good).
+        Failed = 3,
+    }
+);
+
+/// Transfer state of one media message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRow {
+    pub message_id: MessageId,
+    pub contact_id: ContactId,
+    pub outgoing: bool,
+    pub download: TransferState,
+    pub upload: TransferState,
+    pub attempts: u32,
+    pub next_attempt_ms: u64,
+    pub last_error: Option<String>,
+}
+
+/// How much of a media message's ciphertext is here (or uploaded).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChunkProgress {
+    pub total: u32,
+    /// Chunks whose bytes we hold.
+    pub have: u32,
+    /// Chunks already in the recipient's mailbox (outgoing only).
+    pub uploaded: u32,
+}
+
+int_enum!(
     /// Which receipt we owe a contact.
     ReceiptKind {
         Delivered = 1,

@@ -23,8 +23,11 @@ pub struct Route {
 /// How an envelope left this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// `/mesh/msg` ACK from the recipient's device.
+    /// `/mesh/msg` ACK from the recipient's device over a direct connection.
     Direct,
+    /// `/mesh/msg` ACK from the recipient's device over a relay circuit.
+    /// Relays cap circuits at 8 MiB (§6.5), so media also goes to the mailbox.
+    Relayed,
     /// Deposit ACK from one of the recipient's mailboxes.
     Mailbox,
 }

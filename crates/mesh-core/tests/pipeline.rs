@@ -444,3 +444,68 @@ async fn needs_identity_and_node() {
     assert!(core.my_contact_card_qr().unwrap().starts_with("MESH1:"));
     core.shutdown().await;
 }
+
+/// P5, core side: a media manifest goes through the normal pipeline; the
+/// sender keeps the encrypted chunks, the receiver tracks what it lacks, and
+/// a manifest that went via the mailbox marks the chunks for upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_manifest_and_transfer_state() {
+    let net = FakeNet::new(7, Faults::default());
+    let mut alice = Peer::mem(&net, "Alice");
+    let auto = Config { auto_download: true, ..fast() };
+    let bob = Peer::new(&net, "Bob", true, Store::open_in_memory(&[0x5B; 32]).unwrap(), auto);
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    until("sessions open", 5, || alice.core.outbox_len().unwrap() == 0 && bob.core.outbox_len().unwrap() == 0).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("photo.webp");
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file, &data).unwrap();
+    let meta = MediaMeta { width: 640, height: 480, duration_ms: 0, thumbnail: vec![1; 100] };
+
+    // Online: direct delivery, nothing to upload.
+    let id = alice.core.send_media(bob_id, &file, "image/webp", meta.clone()).unwrap();
+    until("delivered", 5, || all_at_least(&alice.core, bob_id, DeliveryStatus::Delivered)).await;
+    let out = alice.core.media_status(&id).unwrap();
+    assert_eq!((out.download, out.upload, out.have_bytes, out.total_bytes), (TransferState::Done, TransferState::Idle, 200_000, 200_000));
+    let copy = dir.path().join("sent-copy");
+    alice.core.export_media(&id, &copy).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), data);
+
+    // Bob has the manifest and wants the chunks (auto-download is on), but has none yet.
+    let got = bob.core.message(&id).unwrap().unwrap();
+    let MessageBody::Media(m) = &got.body else { panic!("expected media") };
+    assert_eq!((m.mime.as_str(), m.width, m.height, m.thumbnail.len()), ("image/webp", 640, 480, 100));
+    assert_eq!(m.sources.len(), 1, "sources = Bob's own mailboxes");
+    let st = got.media.unwrap();
+    assert_eq!((st.download, st.have_bytes, st.total_bytes), (TransferState::Pending, 0, 200_000));
+    assert!(matches!(bob.core.export_media(&id, &dir.path().join("x")), Err(CoreError::MediaIncomplete)));
+    assert!(!dir.path().join("x").exists() && !dir.path().join("x.part").exists());
+
+    // Offline recipient: the manifest goes via the mailbox, so the chunks must follow.
+    net.set_online(&bob.ik, false);
+    let id2 = alice.core.send_media(bob_id, &file, "image/webp", MediaMeta::default()).unwrap();
+    until("deposited", 5, || alice.core.message(&id2).unwrap().unwrap().status == DeliveryStatus::Mailbox).await;
+    assert_eq!(alice.core.media_status(&id2).unwrap().upload, TransferState::Pending);
+
+    // Without auto-download, the receiver waits for the user.
+    let events = alice.drain_events();
+    assert!(!events.is_empty());
+    bob.core.send_media(alice_id, &file, "image/webp", MediaMeta::default()).unwrap();
+    until("alice got it", 5, || alice.core.messages(bob_id).unwrap().iter().any(|m| !m.outgoing)).await;
+    let incoming = alice.core.messages(bob_id).unwrap().into_iter().find(|m| !m.outgoing).unwrap();
+    assert_eq!(incoming.media.unwrap().download, TransferState::Idle);
+    alice.core.request_download(&incoming.id).unwrap();
+    assert_eq!(alice.core.media_status(&incoming.id).unwrap().download, TransferState::Pending);
+    assert!(matches!(alice.core.request_download(&[0; 16]), Err(CoreError::NotMedia)));
+
+    // Limits.
+    let big = MediaMeta { thumbnail: vec![0; MAX_THUMBNAIL + 1], ..MediaMeta::default() };
+    assert!(alice.core.send_media(bob_id, &file, "image/webp", big).is_err());
+    assert!(matches!(
+        alice.core.send_media(bob_id, &dir.path().join("missing"), "image/webp", MediaMeta::default()),
+        Err(CoreError::Io(_))
+    ));
+    alice.stop().await;
+    bob.stop().await;
+}

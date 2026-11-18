@@ -81,6 +81,21 @@ impl NetTransport {
         self.shared.paths.lock().expect("paths lock").get(identity_key).copied()
     }
 
+    /// Connect to a contact's device for `/mesh/chunk` (§8.3 step 1).
+    /// `None` under `force_mailbox`, or when they can't be reached.
+    pub(crate) async fn connect(&self, route: &Route) -> Option<(PeerId, bool)> {
+        if self.shared.policy.force_mailbox {
+            return None;
+        }
+        match self.shared.connect(route).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot reach contact for chunks");
+                None
+            }
+        }
+    }
+
     /// Forget cached locators (the network changed).
     pub fn clear_cache(&self) {
         self.shared.locators.lock().expect("locator lock").clear();
@@ -106,6 +121,7 @@ impl Shared {
         let mut why = Vec::new();
         if !self.policy.force_mailbox {
             match self.direct(&route, &envelope).await {
+                Ok(Path::Relay) => return Ok((Delivery::Relayed, Path::Relay)),
                 Ok(path) => return Ok((Delivery::Direct, path)),
                 Err(e) => why.push(e),
             }
@@ -147,6 +163,25 @@ impl Shared {
 
     /// Step 2: locator lookup, then dial direct and relay addresses.
     async fn dial_and_send(&self, route: &Route, envelope: &Envelope) -> Result<Path, String> {
+        let peer = self.dial(route).await?;
+        self.send_msg(peer, envelope).await.ok_or_else(|| "no ACK".into())
+    }
+
+    /// A live connection to the contact's device: an existing one, or one
+    /// dialled from their locator. Returns the peer and whether every
+    /// connection to it is relayed.
+    async fn connect(&self, route: &Route) -> Result<(PeerId, bool), String> {
+        let card_peer = peer_id_from_device_key(&route.device_key).map_err(|e| e.to_string())?;
+        if let Some(relayed) = self.connected(card_peer).await {
+            return Ok((card_peer, relayed));
+        }
+        let peer = self.dial(route).await?;
+        let relayed = self.connected(peer).await.ok_or("connection closed")?;
+        Ok((peer, relayed))
+    }
+
+    /// Look up the locator and dial its direct, then relay, addresses.
+    async fn dial(&self, route: &Route) -> Result<PeerId, String> {
         let loc = self.locate(route).await.ok_or("no locator")?;
         // The locator is IK-signed, so a rotated DK in it is trustworthy (§6.3).
         let peer = peer_id_from_device_key(&loc.device_key).map_err(|e| e.to_string())?;
@@ -163,7 +198,7 @@ impl Shared {
             self.locators.lock().expect("locator lock").remove(&route.identity_key);
             return Err("could not connect".into());
         }
-        self.send_msg(peer, envelope).await.ok_or_else(|| "no ACK".into())
+        Ok(peer)
     }
 
     /// Some(relayed?) if there is an open connection to `peer`.

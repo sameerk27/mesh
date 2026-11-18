@@ -143,7 +143,7 @@ impl Transport for FakeTransport {
                 return Err(TransportError::Unreachable("peer offline".into()));
             };
             match delivery {
-                Delivery::Direct => n.stats.direct += 1,
+                Delivery::Direct | Delivery::Relayed => n.stats.direct += 1,
                 Delivery::Mailbox => n.stats.mailbox += 1,
             }
             if lost_ack {

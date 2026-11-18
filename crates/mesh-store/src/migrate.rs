@@ -130,6 +130,23 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     -- 2 = delete pending (the contact was blocked, §7.2).
     ALTER TABLE inboxes ADD COLUMN sync_state INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v3: media transfer state (P5, §8.3).
+    r#"
+    -- One row per media message. download (incoming): see TransferState;
+    -- upload (outgoing): copying chunks to the recipient's mailbox chunk store,
+    -- needed when the manifest did not go over a direct connection.
+    CREATE TABLE media (
+        message_id      BLOB    PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        download        INTEGER NOT NULL DEFAULT 0,
+        upload          INTEGER NOT NULL DEFAULT 0,
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        next_attempt_ms INTEGER NOT NULL DEFAULT 0,
+        last_error      TEXT
+    ) WITHOUT ROWID;
+
+    -- Outgoing chunks already in the recipient's mailbox chunk store (resume).
+    ALTER TABLE chunks ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// The schema version this build writes.
