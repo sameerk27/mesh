@@ -1,0 +1,219 @@
+package org.mesh.android.ui.screens
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.navigation.NavHostController
+import org.mesh.android.MeshApp
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.Push
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.Notice
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.components.timeLabel
+import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.theme.Mesh
+
+/**
+ * Screen 13 (staying reachable: push, always connected, periodic check) and
+ * screen 14 (notifications). App lock and backup join screen 14 in P7.
+ */
+@Composable
+fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
+    val context = LocalContext.current
+    val app = context.applicationContext as MeshApp
+    val status by rememberLoad(repo) { pushStatus() }
+    val alwaysOn by repo.settings.alwaysOn.collectAsState()
+    val hide by repo.settings.hidePreviews.collectAsState()
+    val lastWake by repo.settings.lastWake.collectAsState()
+    val pushError by repo.settings.pushError.collectAsState()
+
+    // Distributors can be installed and permissions granted while we're away.
+    var distributors by remember { mutableStateOf(Push.distributors(context)) }
+    var current by remember { mutableStateOf(Push.current(context)) }
+    var notifications by remember { mutableStateOf(repo.notifier.allowed()) }
+    LifecycleResumeEffect(Unit) {
+        distributors = Push.distributors(context)
+        current = Push.current(context)
+        notifications = repo.notifier.allowed()
+        repo.refresh()
+        onPauseOrDispose { }
+    }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        notifications = repo.notifier.allowed()
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Settings", style = MaterialTheme.typography.headlineSmall)
+        }
+
+        // ───── Screen 13: staying reachable ─────
+        Heading("STAYING REACHABLE")
+        Card {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Push wake-ups", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                val st = status?.getOrNull()
+                val label = distributors.firstOrNull { it.packageName == current }?.label ?: current
+                when {
+                    current != null -> {
+                        val line = when {
+                            st == null || st.endpoint == null -> "Waiting for $label…"
+                            st.nodesPending > 0u -> "Using $label. Telling your nodes…"
+                            else -> "Using $label. ${st.nodesPushing} of ${st.nodes} nodes will wake this phone."
+                        }
+                        Body(line)
+                        if (st?.endpoint != null && st.nodesPending == 0u && st.nodesPushing == 0u && st.nodes > 0u) {
+                            Warning("None of your nodes sends push wake-ups yet. Its operator can turn this on with --push. Until then Mesh checks every 15 minutes.")
+                        }
+                        SecondaryButton("Turn off push", { Push.disable(context); current = null; repo.refresh() })
+                    }
+                    distributors.isEmpty() -> Body(
+                        "Install a UnifiedPush app such as ntfy to get messages within a minute while Mesh is closed. " +
+                            "Your node sends it an empty nudge; no message content or names ever pass through it.",
+                    )
+                    else -> {
+                        Body("Pick the app that wakes Mesh when mail arrives. It only learns that something arrived.")
+                        distributors.forEach { d ->
+                            PrimaryButton("Use ${d.label}", { Push.use(context, d.packageName); current = d.packageName }, height = 48.dp)
+                        }
+                    }
+                }
+                pushError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
+            }
+            HorizontalDivider(color = Mesh.LineSoft)
+            Toggle(
+                "Always connected",
+                "Keeps a connection open all the time, so messages arrive instantly even without push. " +
+                    "Uses more battery and shows a permanent notification.",
+                alwaysOn,
+            ) { app.alwaysOnChanged(it) }
+            HorizontalDivider(color = Mesh.LineSoft)
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Background check", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Body(
+                    "Every 15 minutes Mesh also checks your mailboxes, in case a push goes missing. " +
+                        "Android may delay this while the phone is idle." +
+                        if (lastWake > 0) " Last check: ${timeLabel(lastWake)}." else "",
+                )
+            }
+        }
+
+        // ───── Screen 14: notifications ─────
+        Heading("NOTIFICATIONS")
+        Card {
+            if (!notifications) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Notice(Mesh.AmberBg, Mesh.AmberInk) {
+                        Icon(Icons.Outlined.NotificationsOff, contentDescription = null)
+                        Text("Notifications are off, so new messages arrive silently.", fontSize = 14.sp)
+                    }
+                    PrimaryButton("Allow notifications", {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !repo.settings.askedNotifications) {
+                            repo.settings.askedNotifications = true
+                            ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            context.startActivity(
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+                            )
+                        }
+                    }, height = 48.dp)
+                }
+                HorizontalDivider(color = Mesh.LineSoft)
+            }
+            Toggle(
+                "Hide message previews",
+                "Notifications say only how many messages arrived, without names or text. " +
+                    "With previews on, the lock screen still hides them until you unlock.",
+                hide,
+            ) { repo.settings.setHidePreviews(it) }
+        }
+    }
+}
+
+@Composable
+private fun Heading(text: String) {
+    Text(
+        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+        modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 8.dp),
+    )
+}
+
+@Composable
+private fun Card(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface)
+            .border(1.dp, Mesh.Line, RoundedCornerShape(16.dp)),
+        content = content,
+    )
+}
+
+@Composable
+private fun Body(text: String) {
+    Text(text, fontSize = 14.sp, color = Mesh.Muted, lineHeight = 20.sp)
+}
+
+@Composable
+private fun Warning(text: String) {
+    Notice(Mesh.AmberBg, Mesh.AmberInk) {
+        Icon(Icons.Outlined.WarningAmber, contentDescription = null)
+        Text(text, fontSize = 13.sp, lineHeight = 18.sp)
+    }
+}
+
+@Composable
+private fun Toggle(title: String, body: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Body(body)
+        }
+        Switch(
+            checked = checked, onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+        )
+    }
+}

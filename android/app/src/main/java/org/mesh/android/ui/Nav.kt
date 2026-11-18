@@ -19,7 +19,13 @@ import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,9 +56,11 @@ import org.mesh.android.ui.screens.NetworkScreen
 import org.mesh.android.ui.screens.OnboardingScreen
 import org.mesh.android.ui.screens.RequestScreen
 import org.mesh.android.ui.screens.SafetyNumberScreen
+import org.mesh.android.ui.screens.SettingsScreen
 import org.mesh.android.ui.screens.ScanMode
 import org.mesh.android.ui.screens.ScanScreen
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.MeshClient
 
 object Routes {
@@ -61,6 +69,7 @@ object Routes {
     const val CONTACTS = "contacts"
     const val NETWORK = "network"
     const val ADD = "add"
+    const val SETTINGS = "settings"
     fun chat(id: Long) = "chat/$id"
     fun request(id: Long) = "request/$id"
     fun contact(id: Long) = "contact/$id"
@@ -81,6 +90,30 @@ fun MeshNav(repo: MeshRepository) {
     val nav = rememberNavController()
     val start = if (repo.me.value == null) Routes.ONBOARDING else Routes.CHATS
     val idArg = listOf(navArgument("id") { type = NavType.LongType })
+
+    // A tapped notification names a chat (or a contact request) to open.
+    val pending by repo.pendingChat.collectAsState()
+    LaunchedEffect(pending) {
+        val id = pending ?: return@LaunchedEffect
+        repo.chatShown()
+        if (repo.me.value == null) return@LaunchedEffect
+        val c = runCatching { repo.io { contact(id) } }.getOrNull() ?: return@LaunchedEffect
+        nav.navigate(if (c.status == ContactStatus.REQUEST) Routes.request(id) else Routes.chat(id)) {
+            launchSingleTop = true
+        }
+    }
+
+    // Ask once for notifications (API 33+); screen 14 offers it again.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val me by repo.me.collectAsState()
+    LaunchedEffect(me) {
+        if (me != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !repo.notifier.allowed() && !repo.settings.askedNotifications
+        ) {
+            repo.settings.askedNotifications = true
+            ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
         composable(Routes.ONBOARDING) {
             OnboardingScreen(repo) {
@@ -91,7 +124,15 @@ fun MeshNav(repo: MeshRepository) {
         composable(Routes.CONTACTS) { TopLevel(nav, Routes.CONTACTS) { ContactsScreen(repo, nav) } }
         composable(Routes.NETWORK) { TopLevel(nav, Routes.NETWORK) { NetworkScreen(repo, nav) } }
         composable(Routes.ADD) { AddContactScreen(repo, nav) }
-        composable("chat/{id}", idArg) { ConversationScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("chat/{id}", idArg) {
+            val id = it.arguments!!.getLong("id")
+            DisposableEffect(id) {
+                repo.chatOpened(id)
+                onDispose { repo.chatClosed(id) }
+            }
+            ConversationScreen(repo, nav, id)
+        }
+        composable(Routes.SETTINGS) { SettingsScreen(repo, nav) }
         composable("request/{id}", idArg) { RequestScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }

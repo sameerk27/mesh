@@ -325,7 +325,7 @@ Alice MAY upload up to 50 Olm one-time keys signed by IK, plus her current fallb
 Android stops background apps from listening on the network, so the app uses three tiers:
 
 1. **Foreground service** while the user has the app open, and optionally always on, at a battery cost. See §10.2 for the service-type question.
-2. **UnifiedPush:** at `Register`, Alice MAY give the mailbox a UnifiedPush endpoint. On each deposit, the mailbox POSTs an **empty** body to it, rate limited to one push per 60 seconds per account. The app wakes, connects, and fetches. The push distributor learns only that "something arrived".
+2. **UnifiedPush:** at `Register`, Alice MAY give the mailbox a UnifiedPush endpoint. On each deposit, the mailbox POSTs an **empty** body to it, rate limited to one push per 60 seconds per account. The app wakes, connects, and fetches. The push distributor learns only that "something arrived". A deposit inside the 60-second window is not dropped: the node sends one trailing push when the window ends. The node only accepts `https` endpoints whose host resolves to public addresses (no redirects), so clients can't aim it at the operator's own network. The `Register` response says whether the node will push (`MailboxResponse.push`); the role is off unless the operator turns it on.
 3. **Periodic WorkManager** job every 15 minutes as a fallback. This is the minimum interval Android allows, and it is not guaranteed under Doze.
 
 FCM is not used. A user who wants to rely on Google can choose a UnifiedPush distributor that uses FCM, such as the FCM gateway option in ntfy.

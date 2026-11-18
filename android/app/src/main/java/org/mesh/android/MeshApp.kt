@@ -8,30 +8,48 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.MeshService
+import org.mesh.android.core.Notifier
+import org.mesh.android.core.Push
+import org.mesh.android.core.Wake
 
 class MeshApp : Application() {
     lateinit var repo: MeshRepository
         private set
 
     private val handler = Handler(Looper.getMainLooper())
-    private val stopLater = Runnable { MeshService.stop(this) }
+    private val stopLater = Runnable { if (!repo.settings.alwaysOn.value) MeshService.stop(this) }
 
     override fun onCreate() {
         super.onCreate()
+        Notifier.createChannels(this)
         repo = MeshRepository(this)
+        if (repo.me.value != null) {
+            // Both survive restarts; KEEP makes these cheap no-ops after the first time.
+            Wake.schedulePeriodic(this)
+            Push.refresh(this)
+        }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
+                repo.uiVisible = true
+                repo.notifier.clearHidden()
                 handler.removeCallbacks(stopLater)
                 // No identity yet: nothing to connect. Onboarding starts it.
                 if (repo.me.value != null) MeshService.start(this@MeshApp)
             }
 
             override fun onStop(owner: LifecycleOwner) {
+                repo.uiVisible = false
                 // Grace period so a quick trip to another app (share sheet,
                 // camera permission) doesn't drop the connection.
                 handler.postDelayed(stopLater, GRACE_MS)
             }
         })
+    }
+
+    /** Always-connected was switched on screen 13 (called from the UI). */
+    fun alwaysOnChanged(on: Boolean) {
+        repo.settings.setAlwaysOn(on)
+        if (on || repo.uiVisible) MeshService.start(this) else MeshService.stop(this)
     }
 
     companion object {

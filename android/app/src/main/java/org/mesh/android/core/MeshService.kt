@@ -1,10 +1,9 @@
 package org.mesh.android.core
 
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -21,9 +20,17 @@ import org.mesh.android.MeshApp
 import org.mesh.android.R
 
 /**
- * Keeps the core online while the app is open (BUILD_PLAN P4), and tells it
- * when the network changes so the outbox retries at once (§6.4 step 4).
- * The always-on mode (`specialUse`) and push wake-ups come in P6.
+ * Keeps the core online (§7.5 tier 1) and tells it when the network changes
+ * so the outbox retries at once (§6.4 step 4). It runs in one of two modes:
+ *
+ * - **App open** (default): while the UI is visible plus a short grace
+ *   period, as a `dataSync` service.
+ * - **Always connected** (opt-in, screen 13): all the time, as a
+ *   `specialUse` service on Android 14+ (§10.2; no 6-hour limit), restarted
+ *   after a reboot by [BootReceiver].
+ *
+ * When neither applies, push wake-ups and the 15-minute job ([Wake]) bring
+ * the core online briefly instead.
  */
 class MeshService : Service() {
     private val repo get() = (application as MeshApp).repo
@@ -52,35 +59,45 @@ class MeshService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.service_channel), NotificationManager.IMPORTANCE_MIN),
-        )
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), type)
-        repo.goOnline()
+        promote()
+        repo.hold(HOLD)
         cm = getSystemService(ConnectivityManager::class.java)
         cm.registerDefaultNetworkCallback(callback)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Called again when always-on is switched: update type and notification.
+        promote()
+        return if (repo.settings.alwaysOn.value) START_STICKY else START_NOT_STICKY
+    }
 
     override fun onDestroy() {
         runCatching { cm.unregisterNetworkCallback(callback) }
-        repo.goOffline()
+        repo.release(HOLD)
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun notification(): Notification {
+    private fun promote() {
+        val always = repo.settings.alwaysOn.value
+        val type = when {
+            always && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            else -> 0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(always), type)
+    }
+
+    private fun notification(always: Boolean): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, CHANNEL)
+        return NotificationCompat.Builder(this, Notifier.CONNECTION)
             .setSmallIcon(R.drawable.ic_stat_mesh)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.service_text))
+            .setContentText(getString(if (always) R.string.service_text_always else R.string.service_text))
             .setContentIntent(open)
             .setOngoing(true)
             .setSilent(true)
@@ -88,12 +105,25 @@ class MeshService : Service() {
     }
 
     companion object {
-        private const val CHANNEL = "connection"
         private const val NOTIFICATION_ID = 1
+        private const val HOLD = "service"
 
-        fun start(context: Context) =
-            ContextCompat.startForegroundService(context, Intent(context, MeshService::class.java))
+        /** Start or update the service. Only from the foreground or boot. */
+        fun start(context: Context) {
+            runCatching {
+                ContextCompat.startForegroundService(context, Intent(context, MeshService::class.java))
+            }
+        }
 
         fun stop(context: Context) = context.stopService(Intent(context, MeshService::class.java))
+    }
+}
+
+/** Restarts always-connected mode after a reboot or an app update. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        val repo = (context.applicationContext as MeshApp).repo
+        if (repo.me.value != null && repo.settings.alwaysOn.value) MeshService.start(context)
     }
 }

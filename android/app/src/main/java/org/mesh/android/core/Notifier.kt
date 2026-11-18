@@ -1,0 +1,146 @@
+package org.mesh.android.core
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import org.mesh.android.MainActivity
+import org.mesh.android.R
+
+/**
+ * Message and contact-request notifications (screen 14).
+ *
+ * With previews shown, each chat gets its own notification with the
+ * sender's name and the last few lines; on the lock screen only "New
+ * message" is visible until the phone is unlocked. With previews hidden,
+ * there is a single notification that says how many messages arrived and
+ * nothing else, so neither names nor text reach the system UI.
+ */
+class Notifier(private val context: Context, private val settings: AppSettings) {
+    private val nm = NotificationManagerCompat.from(context)
+    private val lines = HashMap<Long, ArrayDeque<String>>()
+    private var hiddenCount = 0
+
+    /** Notifications are allowed (API 33+ asks at runtime). */
+    fun allowed(): Boolean =
+        nm.areNotificationsEnabled() && (
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            )
+
+    @Synchronized
+    fun message(contact: Long, name: String, preview: String) {
+        if (!allowed()) return
+        if (settings.hidePreviews.value) {
+            hiddenCount++
+            val text = context.resources.getQuantityString(R.plurals.new_messages, hiddenCount, hiddenCount)
+            post(HIDDEN_ID, base(MESSAGES, null).setContentTitle(context.getString(R.string.app_name)).setContentText(text).setNumber(hiddenCount))
+            return
+        }
+        val recent = lines.getOrPut(contact) { ArrayDeque() }
+        recent.addLast(preview)
+        while (recent.size > MAX_LINES) recent.removeFirst()
+        val style = NotificationCompat.InboxStyle()
+        recent.forEach { style.addLine(it) }
+        val public = base(MESSAGES, contact)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(context.getString(R.string.notify_new_message))
+            .build()
+        post(
+            chatId(contact),
+            base(MESSAGES, contact)
+                .setContentTitle(name)
+                .setContentText(preview)
+                .setStyle(style)
+                .setNumber(recent.size)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(public),
+        )
+    }
+
+    @Synchronized
+    fun contactRequest(contact: Long, name: String) {
+        if (!allowed()) return
+        val b = base(REQUESTS, contact).setContentTitle(context.getString(R.string.notify_request_title))
+        if (settings.hidePreviews.value) {
+            b.setContentText(context.getString(R.string.notify_request_hidden))
+        } else {
+            b.setContentText(context.getString(R.string.notify_request_text, name))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        }
+        post(REQUEST_ID_BASE + (contact % 100_000).toInt(), b)
+    }
+
+    /** The user is looking at this chat: its notification has done its job. */
+    @Synchronized
+    fun clear(contact: Long) {
+        lines.remove(contact)
+        nm.cancel(chatId(contact))
+        nm.cancel(REQUEST_ID_BASE + (contact % 100_000).toInt())
+        if (hiddenCount > 0) {
+            hiddenCount = 0
+            nm.cancel(HIDDEN_ID)
+        }
+    }
+
+    /** The app came to the front: the hidden summary is no longer news. */
+    @Synchronized
+    fun clearHidden() {
+        hiddenCount = 0
+        nm.cancel(HIDDEN_ID)
+    }
+
+    private fun chatId(contact: Long) = CHAT_ID_BASE + (contact % 100_000).toInt()
+
+    private fun base(channel: String, contact: Long?): NotificationCompat.Builder {
+        val intent = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (contact != null) intent.putExtra(MainActivity.EXTRA_CONTACT, contact)
+        val open = PendingIntent.getActivity(
+            context, (contact ?: -1L).toInt(), intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, channel)
+            .setSmallIcon(R.drawable.ic_stat_mesh)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+    }
+
+    @SuppressLint("MissingPermission") // checked in allowed()
+    private fun post(id: Int, b: NotificationCompat.Builder) {
+        runCatching { nm.notify(id, b.build()) }
+    }
+
+    companion object {
+        const val MESSAGES = "messages"
+        const val REQUESTS = "requests"
+        const val CONNECTION = "connection"
+        private const val MAX_LINES = 6
+        private const val HIDDEN_ID = 10
+        private const val CHAT_ID_BASE = 1_000_000
+        private const val REQUEST_ID_BASE = 2_000_000
+
+        /** Create every channel the app posts to. Safe to call repeatedly. */
+        fun createChannels(context: Context) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannels(
+                listOf(
+                    NotificationChannel(MESSAGES, context.getString(R.string.channel_messages), NotificationManager.IMPORTANCE_HIGH),
+                    NotificationChannel(REQUESTS, context.getString(R.string.channel_requests), NotificationManager.IMPORTANCE_DEFAULT),
+                    NotificationChannel(CONNECTION, context.getString(R.string.service_channel), NotificationManager.IMPORTANCE_MIN),
+                ),
+            )
+        }
+    }
+}

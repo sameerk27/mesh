@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.EventListener
@@ -66,6 +68,26 @@ class MeshRepository(context: Context) : EventListener {
 
     /** Auto-download rules (screen 6). */
     val mediaRules = MediaRulesStore(context)
+
+    /** Wake-up and notification settings (screens 13, 14). */
+    val settings = AppSettings(context)
+    val notifier = Notifier(context, settings)
+
+    /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
+    @Volatile var uiVisible = false
+
+    /** The conversation on screen, if any: no notifications for it. */
+    @Volatile private var openChat: Long? = null
+
+    private val _pendingChat = MutableStateFlow<Long?>(null)
+    /** A notification was tapped: open this chat, then [chatShown]. */
+    val pendingChat: StateFlow<Long?> = _pendingChat.asStateFlow()
+
+    // Presence: the core is online while anything holds it (§7.5 tiers).
+    private val holds = mutableSetOf<String>()
+    private val presence = Mutex()
+    private var online = false
+    private var wakeSeq = 0L
 
     private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     /** Live progress of media transfers, by message ID. */
@@ -123,33 +145,93 @@ class MeshRepository(context: Context) : EventListener {
     suspend fun createIdentity(name: String): MyIdentity {
         val me = client.createIdentity(name)
         _me.value = me
+        Wake.schedulePeriodic(app)
         refresh()
         return me
     }
 
-    /** Called by [MeshService] while the app is open. */
-    fun goOnline() {
-        scope.launch {
-            runCatching { client.start() }.onFailure { Log.w(TAG, "start failed", it) }
-            refresh()
-        }
-        if (poller?.isActive != true) {
-            poller = scope.launch {
-                while (isActive) {
-                    _connection.value = runCatching { client.connection() }.getOrNull()
-                    delay(4_000)
+    /**
+     * Keep the core online for `reason` until [release]. Reasons: the
+     * foreground service (app open or always-on) and each wake-up run.
+     */
+    fun hold(reason: String): Job {
+        synchronized(holds) { holds.add(reason) }
+        return reconcile()
+    }
+
+    fun release(reason: String): Job {
+        synchronized(holds) { holds.remove(reason) }
+        return reconcile()
+    }
+
+    /** Start or stop the core to match [holds]; transitions run one at a time. */
+    private fun reconcile(): Job = scope.launch {
+        presence.withLock {
+            val want = synchronized(holds) { holds.isNotEmpty() }
+            if (want == online) return@withLock
+            if (want) {
+                runCatching { client.start() }.onFailure { Log.w(TAG, "start failed", it) }
+                online = true
+                if (poller?.isActive != true) {
+                    poller = scope.launch {
+                        while (isActive) {
+                            _connection.value = runCatching { client.connection() }.getOrNull()
+                            delay(4_000)
+                        }
+                    }
                 }
+            } else {
+                poller?.cancel()
+                poller = null
+                runCatching { client.stop() }
+                online = false
+                _connection.value = runCatching { client.connection() }.getOrNull()
             }
+            refresh()
         }
     }
 
-    fun goOffline() {
-        poller?.cancel()
-        poller = null
-        scope.launch {
-            runCatching { client.stop() }
-            _connection.value = runCatching { client.connection() }.getOrNull()
+    /**
+     * One background wake-up (§7.5, §10.1 `on_wake`): connect, drain the
+     * mailboxes and outbox, then let go. If nothing else holds the core,
+     * it goes offline again right after.
+     */
+    suspend fun wake(): Int {
+        if (_me.value == null) return 0
+        val reason = synchronized(holds) { "wake-${wakeSeq++}" }
+        hold(reason).join()
+        try {
+            return withContext(Dispatchers.IO) { client.onWake().toInt() }
+        } finally {
+            settings.setLastWake(System.currentTimeMillis())
+            release(reason)
         }
+    }
+
+    /** The distributor gave us an endpoint (or took it away): tell the nodes. */
+    fun setPushEndpoint(url: String?) {
+        scope.launch(Dispatchers.IO) {
+            runCatching { client.setPushEndpoint(url) }.onFailure { Log.w(TAG, "push endpoint", it) }
+            refresh()
+        }
+    }
+
+    fun chatOpened(contact: Long) {
+        openChat = contact
+        notifier.clear(contact)
+    }
+
+    fun chatClosed(contact: Long) {
+        if (openChat == contact) openChat = null
+    }
+
+    /** From a notification tap ([org.mesh.android.MainActivity]). */
+    fun openChatLater(contact: Long) {
+        _pendingChat.value = contact
+    }
+
+    fun chatShown() {
+        _pendingChat.value = null
     }
 
     fun onNetworkChanged(kind: NetKind) {
@@ -164,7 +246,21 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onMessage(message: MessageItem) {
         if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
+        if (!message.outgoing && !(uiVisible && openChat == message.contact)) {
+            val name = runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
+            notifier.message(message.contact, name, preview(message))
+        }
         refresh()
+    }
+
+    private fun preview(m: MessageItem): String {
+        m.text?.let { return it }
+        val mime = m.media?.mime.orEmpty()
+        return when {
+            mime.startsWith("image/") -> "Photo"
+            mime.startsWith("video/") -> "Video"
+            else -> "File"
+        }
     }
 
     override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) {
@@ -181,7 +277,10 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onStatus(id: String, contact: Long, status: MessageStatus) = refresh()
 
-    override fun onContactRequest(contact: Long, displayName: String) = refresh()
+    override fun onContactRequest(contact: Long, displayName: String) {
+        notifier.contactRequest(contact, displayName)
+        refresh()
+    }
 
     override fun onResync() {
         _me.value = runCatching { client.me() }.getOrNull()
