@@ -30,6 +30,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,7 +89,8 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 @Composable
 fun MeshNav(repo: MeshRepository) {
     val nav = rememberNavController()
-    val start = if (repo.me.value == null) Routes.ONBOARDING else Routes.CHATS
+    // Read once: the graph must not be rebuilt when the identity appears.
+    val start = remember { if (repo.me.value == null) Routes.ONBOARDING else Routes.CHATS }
     val idArg = listOf(navArgument("id") { type = NavType.LongType })
 
     // A tapped notification names a chat (or a contact request) to open.
@@ -103,17 +105,7 @@ fun MeshNav(repo: MeshRepository) {
         }
     }
 
-    // Ask once for notifications (API 33+); screen 14 offers it again.
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    val me by repo.me.collectAsState()
-    LaunchedEffect(me) {
-        if (me != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !repo.notifier.allowed() && !repo.settings.askedNotifications
-        ) {
-            repo.settings.askedNotifications = true
-            ask.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
+    AskNotificationsOnce(repo)
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
         composable(Routes.ONBOARDING) {
             OnboardingScreen(repo) {
@@ -147,6 +139,25 @@ fun MeshNav(repo: MeshRepository) {
             listOf(navArgument("mode") { type = NavType.StringType }, navArgument("id") { type = NavType.LongType }),
         ) {
             ScanScreen(repo, nav, ScanMode.valueOf(it.arguments!!.getString("mode")!!), it.arguments!!.getLong("id"))
+        }
+    }
+}
+
+/**
+ * Ask once for notifications (API 33+) after onboarding; screen 14 offers it
+ * again. Its own composable so the identity appearing doesn't recompose the
+ * NavHost (that would drop the onboarding screen mid-call).
+ */
+@Composable
+private fun AskNotificationsOnce(repo: MeshRepository) {
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val me by repo.me.collectAsState()
+    LaunchedEffect(me) {
+        if (me != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !repo.notifier.allowed() && !repo.settings.askedNotifications
+        ) {
+            repo.settings.askedNotifications = true
+            ask.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }

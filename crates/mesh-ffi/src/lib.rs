@@ -13,11 +13,16 @@ uniffi::setup_scaffolding!();
 
 mod types;
 
+#[cfg(target_os = "android")]
+mod android;
+
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use futures::FutureExt;
 use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, Offline, Store};
 use mesh_net::{Multiaddr, peer_of};
 use tokio::runtime::Runtime;
@@ -115,21 +120,44 @@ impl Shared {
     /// start networking if `online` and an identity exists. Runs on the runtime.
     async fn restart(&self, online: bool) -> Result<()> {
         let _guard = self.transition.lock().await;
+        tracing::info!(online, "session restart");
         let old = self.session.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(mut old) = old {
             // In-flight calls hold clones for at most their own timeouts.
+            let started = tokio::time::Instant::now();
+            let mut warned = 0u64;
             let s = loop {
                 match Arc::try_unwrap(old) {
                     Ok(s) => break s,
                     Err(still_shared) => {
                         old = still_shared;
+                        let secs = started.elapsed().as_secs();
+                        if secs >= 5 && secs / 5 > warned {
+                            warned = secs / 5;
+                            tracing::warn!(secs, refs = Arc::strong_count(&old), "session restart waiting for in-flight calls");
+                        }
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
             };
+            tracing::info!("old session released; shutting it down");
             s.shutdown().await;
         }
-        let result = self.open_session(online).await;
+        tracing::info!(online, "opening session");
+        // A panic while starting (e.g. in a dependency) must not leave the
+        // slot empty, or every call answers "Mesh is starting" forever.
+        let result = match AssertUnwindSafe(self.open_session(online)).catch_unwind().await {
+            Ok(r) => r,
+            Err(panic) => {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".into());
+                tracing::error!(%msg, "starting the session panicked");
+                Err(MeshError::internal(format!("starting Mesh failed: {msg}")))
+            }
+        };
         let s = match result {
             Ok(s) => s,
             Err(e) => {
@@ -141,6 +169,7 @@ impl Shared {
             }
         };
         self.install(s);
+        tracing::info!(online, "session ready");
         self.listener.on_resync();
         Ok(())
     }
@@ -153,6 +182,20 @@ impl Shared {
         } else {
             Ok(Session::Offline(MeshCore::open(store, Arc::new(Offline), Config::default())?))
         }
+    }
+}
+
+/// Send the core's tracing output to logcat, once per process.
+fn init_logging() {
+    #[cfg(target_os = "android")]
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let filter = tracing_subscriber::EnvFilter::new("info,libp2p=warn");
+            let subscriber = tracing_subscriber::registry().with(paranoid_android::layer("mesh").with_ansi(false)).with(filter);
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
     }
 }
 
@@ -237,6 +280,7 @@ impl MeshClient {
     /// Starts offline and returns quickly; call [`Self::start`] to connect.
     #[uniffi::constructor]
     pub fn open(data_dir: String, db_key: Vec<u8>, listener: Arc<dyn EventListener>) -> Result<Arc<Self>> {
+        init_logging();
         let key: [u8; 32] = db_key.as_slice().try_into().map_err(|_| MeshError::invalid("db key must be 32 bytes"))?;
         drop(Zeroizing::new(db_key));
         let rt = tokio::runtime::Builder::new_multi_thread()

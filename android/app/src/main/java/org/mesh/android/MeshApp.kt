@@ -8,6 +8,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.MeshService
+import org.mesh.android.core.NativeContext
 import org.mesh.android.core.Notifier
 import org.mesh.android.core.Push
 import org.mesh.android.core.Wake
@@ -22,6 +23,7 @@ class MeshApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Notifier.createChannels(this)
+        NativeContext.init(this)
         repo = MeshRepository(this)
         if (repo.me.value != null) {
             // Both survive restarts; KEEP makes these cheap no-ops after the first time.

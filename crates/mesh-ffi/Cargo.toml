@@ -27,7 +27,17 @@ blake3.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# The core's tracing output in logcat (`adb logcat -s mesh`).
+[target.'cfg(target_os = "android")'.dependencies]
+paranoid-android = "0.2.2"
+tracing-subscriber.workspace = true
+# libp2p's DNS resolver (hickory) reads the system DNS servers over JNI and
+# needs the JavaVM and app Context handed to ndk-context first (android.rs).
+ndk-context = "0.1.1"
+jni-sys = "0.3.1"
 
 [dev-dependencies]
 tempfile.workspace = true
