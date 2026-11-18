@@ -32,6 +32,46 @@ impl Default for RelayLimits {
     }
 }
 
+/// Connection caps against resource exhaustion (P7). `None` means no limit.
+#[derive(Debug, Clone)]
+pub struct ConnLimits {
+    /// Established inbound connections, all peers together.
+    pub max_incoming: Option<u32>,
+    /// Inbound connections still in the handshake.
+    pub max_pending_incoming: Option<u32>,
+    /// Established connections to or from one peer.
+    pub max_per_peer: Option<u32>,
+    /// Direct (non-relayed) inbound connections from one IP address. Nodes
+    /// only: a PeerId costs nothing to mint, an address does. Kept loose,
+    /// since carrier-grade NAT shares addresses.
+    pub max_per_ip: Option<u32>,
+    /// Concurrent request streams per `/mesh/*` protocol per connection.
+    pub max_streams: usize,
+}
+
+impl ConnLimits {
+    /// Phones and laptops: no caps. They talk to a handful of peers, and a
+    /// refused connection costs a redial, which on some systems fails while
+    /// the reused local port is still in TIME_WAIT.
+    pub fn client() -> Self {
+        Self { max_incoming: None, max_pending_incoming: None, max_per_peer: None, max_per_ip: None, max_streams: 64 }
+    }
+
+    /// Community nodes.
+    pub fn node() -> Self {
+        Self {
+            max_incoming: Some(8192),
+            max_pending_incoming: Some(512),
+            // A client dials once per concurrent request until one connection
+            // is up, so a burst at startup can briefly hold several.
+            max_per_peer: Some(32),
+            // Carrier-grade NAT puts many phones behind one address.
+            max_per_ip: Some(512),
+            max_streams: 64,
+        }
+    }
+}
+
 /// Swarm settings.
 #[derive(Debug, Clone)]
 pub struct NetConfig {
@@ -58,6 +98,7 @@ pub struct NetConfig {
     pub idle_timeout: Duration,
     pub kad_replication: usize,
     pub kad_max_records: usize,
+    pub limits: ConnLimits,
 }
 
 impl NetConfig {
@@ -81,6 +122,7 @@ impl NetConfig {
             idle_timeout: Duration::from_secs(60),
             kad_replication: 3,
             kad_max_records: 1024,
+            limits: ConnLimits::client(),
         }
     }
 
@@ -97,6 +139,7 @@ impl NetConfig {
             autonat: false,
             relay_server: true,
             kad_max_records: 200_000,
+            limits: ConnLimits::node(),
             ..Self::client()
         }
     }

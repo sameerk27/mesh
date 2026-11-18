@@ -46,6 +46,9 @@ struct Args {
     /// Days uploaded media chunks are kept (§7.3).
     #[arg(long, default_value_t = 7)]
     chunk_ttl_days: u64,
+    /// Disk budget for envelopes and chunks of all accounts together, in GiB.
+    #[arg(long, env = "MESH_NODE_STORAGE_GIB", default_value_t = 16)]
+    storage_gib: u64,
     /// Turn on the UnifiedPush wake sender: POST an empty body to an account's
     /// push endpoint when mail arrives, at most once a minute (§7.5).
     #[arg(long, env = "MESH_NODE_PUSH")]
@@ -79,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         envelope_ttl: Duration::from_secs(args.ttl_days * 86_400),
         max_chunk_bytes: args.chunk_quota_mib * 1024 * 1024,
         chunk_ttl: Duration::from_secs(args.chunk_ttl_days * 86_400),
+        max_total_bytes: args.storage_gib * 1024 * 1024 * 1024,
         ..Quotas::default()
     };
     let push = PushPolicy { enabled: args.push && !args.no_mailbox, allow_local: args.push_allow_local, ..PushPolicy::default() };

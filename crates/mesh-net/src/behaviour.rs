@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use libp2p::swarm::NetworkBehaviour;
 use libp2p::swarm::behaviour::toggle::Toggle;
-use libp2p::{StreamProtocol, autonat, dcutr, identify, identity, kad, mdns, ping, relay, request_response};
+use libp2p::{StreamProtocol, autonat, connection_limits, dcutr, identify, identity, kad, mdns, ping, relay, request_response};
 use mesh_crypto::LOCATOR_TTL_SECS;
 use mesh_proto::{
     ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
@@ -26,6 +26,8 @@ pub type KeysBehaviour = request_response::Behaviour<ProtoCodec<KeysRequest, Key
 
 #[derive(NetworkBehaviour)]
 pub struct Behaviour {
+    // First, so it can deny a connection before any other behaviour sets one up.
+    pub limits: connection_limits::Behaviour,
     pub relay_client: relay::client::Behaviour,
     pub relay: Toggle<relay::Behaviour>,
     pub autonat_client: Toggle<autonat::v2::client::Behaviour>,
@@ -44,11 +46,13 @@ pub struct Behaviour {
 fn rr<C: request_response::Codec<Protocol = StreamProtocol> + Default + Clone + Send + 'static>(
     name: &'static str,
     support: request_response::ProtocolSupport,
-    timeout: Duration,
+    cfg: &NetConfig,
 ) -> request_response::Behaviour<C> {
     request_response::Behaviour::new(
         [(StreamProtocol::new(name), support)],
-        request_response::Config::default().with_request_timeout(timeout),
+        request_response::Config::default()
+            .with_request_timeout(cfg.request_timeout)
+            .with_max_concurrent_streams(cfg.limits.max_streams),
     )
 }
 
@@ -102,7 +106,13 @@ impl Behaviour {
         );
 
         let (client_side, node_side) = if node { (Outbound, Inbound) } else { (Full, Outbound) };
+        let l = &cfg.limits;
+        let limits = connection_limits::ConnectionLimits::default()
+            .with_max_established_incoming(l.max_incoming)
+            .with_max_pending_incoming(l.max_pending_incoming)
+            .with_max_established_per_peer(l.max_per_peer);
         Ok(Self {
+            limits: connection_limits::Behaviour::new(limits),
             relay_client,
             relay: relay.into(),
             autonat_client: (cfg.autonat && !node).then(autonat::v2::client::Behaviour::default).into(),
@@ -112,10 +122,10 @@ impl Behaviour {
             identify,
             ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(30))),
             kad,
-            msg: rr(protocols::MSG, client_side.clone(), cfg.request_timeout),
-            chunk: rr(protocols::CHUNK, client_side, cfg.request_timeout),
-            mailbox: rr(protocols::MAILBOX, node_side.clone(), cfg.request_timeout),
-            keys: rr(protocols::KEYS, node_side, cfg.request_timeout),
+            msg: rr(protocols::MSG, client_side.clone(), cfg),
+            chunk: rr(protocols::CHUNK, client_side, cfg),
+            mailbox: rr(protocols::MAILBOX, node_side.clone(), cfg),
+            keys: rr(protocols::KEYS, node_side, cfg),
         })
     }
 }

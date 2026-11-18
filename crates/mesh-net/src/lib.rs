@@ -10,11 +10,11 @@ mod config;
 pub mod mailbox;
 mod net;
 
-pub use config::{NetConfig, RelayLimits, Role};
+pub use config::{ConnLimits, NetConfig, RelayLimits, Role};
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use net::{
-    Addresses, ConnInfo, NetEvent, NetHandle, Responder, is_relayed, peer_id_from_device_key, peer_of, spawn,
+    Addresses, ConnInfo, NetEvent, NetHandle, Responder, ip_of, is_relayed, peer_id_from_device_key, peer_of, spawn,
 };
 
 /// Errors from the network layer.

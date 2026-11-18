@@ -41,6 +41,19 @@ pub struct Quotas {
     pub chunk_ttl: Duration,
     /// Chunk uploads per source IP per minute (a 25 MB video is ~400 chunks).
     pub chunk_puts_per_ip_per_min: u32,
+    /// New accounts per source IP per hour. Each account gets the full
+    /// storage quota, so minting them freely would get around it.
+    pub registrations_per_ip_per_hour: u32,
+    /// Signed requests (list, fetch, get chunk, ...) per account per minute;
+    /// a 25 MB download through the mailbox is ~400 chunk requests.
+    pub requests_per_account_per_min: u32,
+    /// Key claims per source IP per hour (claims need no signature).
+    pub claims_per_ip_per_hour: u32,
+    /// Envelopes and chunks of all accounts together: the node's disk budget.
+    pub max_total_bytes: u64,
+    /// Most keys any one rate-limit table tracks between sweeps; past it,
+    /// new keys are refused. Bounds memory under a flood of random IDs.
+    pub max_tracked: usize,
 }
 
 impl Default for Quotas {
@@ -59,6 +72,11 @@ impl Default for Quotas {
             max_chunk_bytes: 512 * 1024 * 1024,
             chunk_ttl: Duration::from_secs(7 * 86_400),
             chunk_puts_per_ip_per_min: 3000,
+            registrations_per_ip_per_hour: 20,
+            requests_per_account_per_min: 1200,
+            claims_per_ip_per_hour: 120,
+            max_total_bytes: 16 * 1024 * 1024 * 1024,
+            max_tracked: 100_000,
         }
     }
 }
@@ -122,9 +140,16 @@ impl<K> Default for Windows<K> {
 }
 
 impl<K: std::hash::Hash + Eq> Windows<K> {
-    /// Count one event at `now`; false if `limit` per `window` secs is exceeded.
-    fn hit(&mut self, key: K, now: u64, window: u64, limit: u32) -> bool {
+    /// Count one event at `now`; false if `limit` per `window` secs is
+    /// exceeded, or if `key` is new and the table already holds `cap` keys.
+    fn hit(&mut self, key: K, now: u64, window: u64, limit: u32, cap: usize) -> bool {
         let start = now - now % window.max(1);
+        if self.map.len() >= cap && !self.map.contains_key(&key) {
+            self.prune(now, window);
+            if self.map.len() >= cap {
+                return false;
+            }
+        }
         let e = self.map.entry(key).or_insert((start, 0));
         if e.0 != start {
             *e = (start, 0);
@@ -148,6 +173,12 @@ pub struct Service {
     per_ip: Windows<IpAddr>,
     claims: Windows<Vec<u8>>,
     chunk_puts: Windows<IpAddr>,
+    registrations: Windows<IpAddr>,
+    per_account: Windows<[u8; 32]>,
+    claims_per_ip: Windows<IpAddr>,
+    /// Bytes of envelopes and chunks stored, all accounts. Exact after
+    /// [`Service::expire`]; between sweeps it may run high, never low.
+    stored: u64,
     push: PushPolicy,
     /// Wake-ups owed since the last [`Service::take_wakes`] (§7.5).
     wakes: Vec<Wake>,
@@ -159,6 +190,14 @@ fn resp(status: MbxStatus, error: &str) -> MailboxResponse {
 
 fn ok() -> MailboxResponse {
     resp(MbxStatus::MbxOk, "")
+}
+
+fn stored_bytes(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT (SELECT coalesce(sum(size), 0) FROM envelopes) + (SELECT coalesce(sum(size), 0) FROM chunks)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 fn keys_resp(status: MbxStatus, error: &str) -> KeysResponse {
@@ -178,6 +217,7 @@ impl Service {
     fn init(conn: Connection, node: PeerId, quotas: Quotas, mailbox_enabled: bool) -> rusqlite::Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
+        let stored = stored_bytes(&conn)?;
         Ok(Self {
             conn,
             node,
@@ -187,6 +227,10 @@ impl Service {
             per_ip: Windows::default(),
             claims: Windows::default(),
             chunk_puts: Windows::default(),
+            registrations: Windows::default(),
+            per_account: Windows::default(),
+            claims_per_ip: Windows::default(),
+            stored,
             push: PushPolicy::default(),
             wakes: Vec::new(),
         })
@@ -239,6 +283,12 @@ impl Service {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad signature or clock"));
         };
         if let Op::Register(r) = op {
+            if let Some(ip) = ip
+                && !self.registered(&mok)?
+                && !self.registrations.hit(ip, now, 3600, self.quotas.registrations_per_ip_per_hour, self.quotas.max_tracked)
+            {
+                return Ok(resp(MbxStatus::MbxRateLimited, "too many new accounts from this address"));
+            }
             if r.push_endpoint.len() > 2048 {
                 return Ok(resp(MbxStatus::MbxBadRequest, "push endpoint too long"));
             }
@@ -258,6 +308,9 @@ impl Service {
         }
         if !self.registered(&mok)? {
             return Ok(resp(MbxStatus::MbxNotRegistered, "register first"));
+        }
+        if !self.per_account.hit(mok, now, 60, self.quotas.requests_per_account_per_min, self.quotas.max_tracked) {
+            return Ok(resp(MbxStatus::MbxRateLimited, "too many requests"));
         }
         Ok(match req.op.expect("checked above") {
             Op::CreateInbox(c) => {
@@ -280,7 +333,11 @@ impl Service {
                 ok()
             }
             Op::DeleteInbox(d) => {
-                self.conn.execute("DELETE FROM inboxes WHERE inbox_id = ?1 AND mok = ?2", params![d.inbox_id, mok])?;
+                let n = self.conn.execute("DELETE FROM inboxes WHERE inbox_id = ?1 AND mok = ?2", params![d.inbox_id, mok])?;
+                if n > 0 {
+                    // The cascade freed an unknown amount: recount.
+                    self.stored = stored_bytes(&self.conn)?;
+                }
                 ok()
             }
             Op::List(l) => {
@@ -337,10 +394,19 @@ impl Service {
             }
             Op::Delete(d) => {
                 let tx = self.conn.transaction()?;
-                for id in &d.ids {
-                    tx.execute("DELETE FROM envelopes WHERE id = ?1 AND mok = ?2", params![*id as i64, mok])?;
+                let mut freed = 0u64;
+                for id in d.ids.iter().take(self.quotas.list_limit as usize) {
+                    freed += tx
+                        .query_row(
+                            "DELETE FROM envelopes WHERE id = ?1 AND mok = ?2 RETURNING size",
+                            params![*id as i64, mok],
+                            |r| r.get::<_, u64>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
                 }
                 tx.commit()?;
+                self.stored = self.stored.saturating_sub(freed);
                 ok()
             }
             Op::GetChunk(g) => {
@@ -355,10 +421,19 @@ impl Service {
             }
             Op::DeleteChunks(d) => {
                 let tx = self.conn.transaction()?;
+                let mut freed = 0u64;
                 for id in d.chunk_ids.iter().take(self.quotas.list_limit as usize) {
-                    tx.execute("DELETE FROM chunks WHERE chunk_id = ?1 AND mok = ?2", params![id, mok])?;
+                    freed += tx
+                        .query_row(
+                            "DELETE FROM chunks WHERE chunk_id = ?1 AND mok = ?2 RETURNING size",
+                            params![id, mok],
+                            |r| r.get::<_, u64>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
                 }
                 tx.commit()?;
+                self.stored = self.stored.saturating_sub(freed);
                 ok()
             }
             Op::Register(_) | Op::Deposit(_) | Op::PutChunk(_) => unreachable!("handled above"),
@@ -369,17 +444,21 @@ impl Service {
         if envelope.len() > self.quotas.max_envelope {
             return Ok(resp(MbxStatus::MbxQuota, "envelope too large"));
         }
+        // Checked before any rate-limit table sees it, so keys stay 32 bytes.
+        if inbox_id.len() != 32 {
+            return Ok(resp(MbxStatus::MbxBadRequest, "inbox id must be 32 bytes"));
+        }
         match Envelope::decode(envelope) {
             Ok(e) if e.version == PROTOCOL_VERSION && !e.sealed.is_empty() => {}
             Ok(_) => return Ok(resp(MbxStatus::MbxBadRequest, "unsupported envelope version")),
             Err(_) => return Ok(resp(MbxStatus::MbxBadRequest, "not an envelope")),
         }
         if let Some(ip) = ip
-            && !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min) {
+            && !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min, self.quotas.max_tracked) {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits from this address"));
             }
         // Rate-limit unknown IDs too, so probing for inboxes is slow.
-        if !self.per_inbox.hit(inbox_id.to_vec(), now, 60, self.quotas.deposits_per_inbox_per_min) {
+        if !self.per_inbox.hit(inbox_id.to_vec(), now, 60, self.quotas.deposits_per_inbox_per_min, self.quotas.max_tracked) {
             return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits to this inbox"));
         }
         let Some(mok) = self.inbox_owner(inbox_id)? else {
@@ -390,10 +469,14 @@ impl Service {
         if used + envelope.len() as u64 > self.quotas.max_account_bytes {
             return Ok(resp(MbxStatus::MbxQuota, "mailbox full"));
         }
+        if self.stored + envelope.len() as u64 > self.quotas.max_total_bytes {
+            return Ok(resp(MbxStatus::MbxQuota, "node storage full"));
+        }
         self.conn.execute(
             "INSERT INTO envelopes (mok, inbox_id, data, size, deposited_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![mok, inbox_id, envelope, envelope.len() as i64, now],
         )?;
+        self.stored += envelope.len() as u64;
         if self.push.enabled {
             let endpoint: String =
                 self.conn.query_row("SELECT push_endpoint FROM accounts WHERE mok = ?1", [&mok], |r| r.get(0))?;
@@ -409,6 +492,9 @@ impl Service {
         if c.data.len() > mesh_crypto::CHUNK_SIZE + 16 {
             return Ok(resp(MbxStatus::MbxQuota, "chunk too large"));
         }
+        if c.inbox_id.len() != 32 {
+            return Ok(resp(MbxStatus::MbxBadRequest, "inbox id must be 32 bytes"));
+        }
         if c.chunk_id.len() != 32 || mesh_crypto::chunk_id(&c.data).as_slice() != c.chunk_id.as_slice() {
             return Ok(resp(MbxStatus::MbxBadRequest, "chunk id is not BLAKE3(data)"));
         }
@@ -416,7 +502,7 @@ impl Service {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad deposit token"));
         }
         if let Some(ip) = ip
-            && !self.chunk_puts.hit(ip, now, 60, self.quotas.chunk_puts_per_ip_per_min) {
+            && !self.chunk_puts.hit(ip, now, 60, self.quotas.chunk_puts_per_ip_per_min, self.quotas.max_tracked) {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many chunk uploads from this address"));
             }
         let Some(mok) = self.inbox_owner(&c.inbox_id)? else {
@@ -435,19 +521,23 @@ impl Service {
         if used + c.data.len() as u64 > self.quotas.max_chunk_bytes {
             return Ok(resp(MbxStatus::MbxQuota, "chunk store full"));
         }
+        if self.stored + c.data.len() as u64 > self.quotas.max_total_bytes {
+            return Ok(resp(MbxStatus::MbxQuota, "node storage full"));
+        }
         self.conn.execute(
             "INSERT INTO chunks (chunk_id, mok, inbox_id, data, size, stored_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![c.chunk_id, mok, c.inbox_id, c.data, c.data.len() as i64, now],
         )?;
+        self.stored += c.data.len() as u64;
         Ok(ok())
     }
 
     /// Answer one `/mesh/keys` request.
-    pub fn keys(&mut self, req: KeysRequest, now: u64) -> KeysResponse {
+    pub fn keys(&mut self, req: KeysRequest, ip: Option<IpAddr>, now: u64) -> KeysResponse {
         if !self.mailbox_enabled {
             return keys_resp(MbxStatus::MbxDisabled, "mailbox role is off on this node");
         }
-        match self.keys_inner(req, now) {
+        match self.keys_inner(req, ip, now) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "keys request failed");
@@ -456,11 +546,20 @@ impl Service {
         }
     }
 
-    fn keys_inner(&mut self, req: KeysRequest, now: u64) -> rusqlite::Result<KeysResponse> {
+    fn keys_inner(&mut self, req: KeysRequest, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<KeysResponse> {
         match &req.op {
             None => Ok(keys_resp(MbxStatus::MbxBadRequest, "no op")),
             Some(keys_request::Op::Claim(c)) => {
-                if !self.claims.hit(c.inbox_id.clone(), now, 3600, self.quotas.claims_per_inbox_per_hour) {
+                if c.inbox_id.len() != 32 {
+                    return Ok(keys_resp(MbxStatus::MbxBadRequest, "inbox id must be 32 bytes"));
+                }
+                let max = self.quotas.max_tracked;
+                if let Some(ip) = ip
+                    && !self.claims_per_ip.hit(ip, now, 3600, self.quotas.claims_per_ip_per_hour, max)
+                {
+                    return Ok(keys_resp(MbxStatus::MbxRateLimited, "too many claims from this address"));
+                }
+                if !self.claims.hit(c.inbox_id.clone(), now, 3600, self.quotas.claims_per_inbox_per_hour, max) {
                     return Ok(keys_resp(MbxStatus::MbxRateLimited, "too many claims"));
                 }
                 let Some(mok) = self.inbox_owner(&c.inbox_id)? else {
@@ -494,6 +593,9 @@ impl Service {
                 };
                 if !self.registered(&mok)? {
                     return Ok(keys_resp(MbxStatus::MbxNotRegistered, "register first"));
+                }
+                if !self.per_account.hit(mok, now, 60, self.quotas.requests_per_account_per_min, self.quotas.max_tracked) {
+                    return Ok(keys_resp(MbxStatus::MbxRateLimited, "too many requests"));
                 }
                 let Some(keys_request::Op::Upload(u)) = req.op else { unreachable!("matched above") };
                 let tx = self.conn.transaction()?;
@@ -531,8 +633,13 @@ impl Service {
         self.per_ip.prune(now, 60);
         self.claims.prune(now, 3600);
         self.chunk_puts.prune(now, 60);
+        self.registrations.prune(now, 3600);
+        self.per_account.prune(now, 60);
+        self.claims_per_ip.prune(now, 3600);
         let n = self.conn.execute("DELETE FROM envelopes WHERE deposited_at < ?1", [cutoff as i64])?;
-        Ok(n + self.conn.execute("DELETE FROM chunks WHERE stored_at < ?1", [chunk_cutoff as i64])?)
+        let n = n + self.conn.execute("DELETE FROM chunks WHERE stored_at < ?1", [chunk_cutoff as i64])?;
+        self.stored = stored_bytes(&self.conn)?;
+        Ok(n)
     }
 }
 
@@ -828,7 +935,7 @@ mod tests {
         let node = Keypair::generate_ed25519().public().to_peer_id();
         let mut s = Service::init(Connection::open_in_memory().unwrap(), node, Quotas::default(), false).unwrap();
         assert_eq!(deposit(&mut s, &[1; 32], env(1, 1)), MbxStatus::MbxDisabled);
-        assert_eq!(s.keys(KeysRequest::default(), NOW).status(), MbxStatus::MbxDisabled);
+        assert_eq!(s.keys(KeysRequest::default(), None, NOW).status(), MbxStatus::MbxDisabled);
     }
 
     #[test]
@@ -841,38 +948,193 @@ mod tests {
                 fallback: Some(sign_key_update(&ik, &[9; 32], 1)),
             })
         };
-        let r = s.keys(signed_keys_request(&mok, &node, upload(vec![[1; 32]]), NOW), NOW);
+        let r = s.keys(signed_keys_request(&mok, &node, upload(vec![[1; 32]]), NOW), None, NOW);
         assert_eq!(r.status(), MbxStatus::MbxNotRegistered);
         register_with_inbox(&mut s, &node, &mok, [7; 32]);
         let keys: Vec<[u8; 32]> = (1..=60u8).map(|i| [i; 32]).collect();
-        let r = s.keys(signed_keys_request(&mok, &node, upload(keys), NOW), NOW);
+        let r = s.keys(signed_keys_request(&mok, &node, upload(keys), NOW), None, NOW);
         assert_eq!((r.status(), r.remaining), (MbxStatus::MbxOk, 50), "capped at 50");
         // Someone else's (validly signed) MOK has no account here.
         let stranger = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
-        assert_eq!(s.keys(stranger, NOW).status(), MbxStatus::MbxNotRegistered);
+        assert_eq!(s.keys(stranger, None, NOW).status(), MbxStatus::MbxNotRegistered);
         // A tampered signature is refused outright.
         let mut tampered = signed_keys_request(&mok, &node, upload(vec![]), NOW);
         tampered.auth.as_mut().unwrap().signature[0] ^= 1;
-        assert_eq!(s.keys(tampered, NOW).status(), MbxStatus::MbxUnauthorized);
+        assert_eq!(s.keys(tampered, None, NOW).status(), MbxStatus::MbxUnauthorized);
 
         let claim = |inbox: [u8; 32]| KeysRequest {
             auth: None,
             op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: inbox.to_vec() })),
         };
-        let a = s.keys(claim([7; 32]), NOW);
-        let b = s.keys(claim([7; 32]), NOW);
+        let a = s.keys(claim([7; 32]), None, NOW);
+        let b = s.keys(claim([7; 32]), None, NOW);
         let ka = verify_one_time_key(&ik.public(), a.one_time_key.as_ref().unwrap()).unwrap();
         let kb = verify_one_time_key(&ik.public(), b.one_time_key.as_ref().unwrap()).unwrap();
         assert_ne!(ka, kb, "each key is handed out once");
         assert_eq!(a.fallback.unwrap().fallback_key, vec![9; 32]);
-        assert_eq!(s.keys(claim([8; 32]), NOW).status(), MbxStatus::MbxNoSuchInbox);
+        assert_eq!(s.keys(claim([8; 32]), None, NOW).status(), MbxStatus::MbxNoSuchInbox);
         for _ in 0..8 {
-            s.keys(claim([7; 32]), NOW);
+            s.keys(claim([7; 32]), None, NOW);
         }
-        assert_eq!(s.keys(claim([7; 32]), NOW).status(), MbxStatus::MbxRateLimited);
-        assert_eq!(s.keys(KeysRequest::default(), NOW).status(), MbxStatus::MbxBadRequest);
+        assert_eq!(s.keys(claim([7; 32]), None, NOW).status(), MbxStatus::MbxRateLimited);
+        assert_eq!(s.keys(KeysRequest::default(), None, NOW).status(), MbxStatus::MbxBadRequest);
         // A new hour: claims resume and drain what is left.
-        let r = s.keys(claim([7; 32]), NOW + 3600);
+        let r = s.keys(claim([7; 32]), None, NOW + 3600);
         assert!(r.one_time_key.is_some());
+    }
+
+    // ---- P7 abuse tests: each limit holds against a hostile client. ----
+
+    fn ip(s: &str) -> Option<IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    fn register_at(s: &mut Service, node: &PeerId, mok: &MailboxKey, from: &str, now: u64) -> MbxStatus {
+        s.mailbox(signed_mailbox_request(mok, node, Op::Register(MbxRegister::default()), now), ip(from), now).status()
+    }
+
+    #[test]
+    fn account_minting_is_rate_limited_per_address() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { registrations_per_ip_per_hour: 3, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let keys: Vec<MailboxKey> = (0..5).map(|_| MailboxKey::generate()).collect();
+        for k in &keys[..3] {
+            assert_eq!(register_at(&mut s, &node, k, "198.51.100.1", NOW), MbxStatus::MbxOk);
+        }
+        assert_eq!(register_at(&mut s, &node, &keys[3], "198.51.100.1", NOW), MbxStatus::MbxRateLimited);
+        // Re-registering an existing account (a new push endpoint) is not a new account.
+        assert_eq!(register_at(&mut s, &node, &keys[0], "198.51.100.1", NOW), MbxStatus::MbxOk);
+        // Other addresses are unaffected, and the window resets after an hour.
+        assert_eq!(register_at(&mut s, &node, &keys[3], "198.51.100.2", NOW), MbxStatus::MbxOk);
+        assert_eq!(register_at(&mut s, &node, &keys[4], "198.51.100.1", NOW + 3600), MbxStatus::MbxOk);
+    }
+
+    #[test]
+    fn signed_requests_are_rate_limited_per_account() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { requests_per_account_per_min: 5, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let (mok, other) = (MailboxKey::generate(), MailboxKey::generate());
+        register_with_inbox(&mut s, &node, &mok, [1; 32]); // CreateInbox counts as one
+        register_with_inbox(&mut s, &node, &other, [2; 32]);
+        let list = || Op::List(MbxList::default());
+        for _ in 0..4 {
+            assert_eq!(call(&mut s, &node, &mok, list()).status(), MbxStatus::MbxOk);
+        }
+        assert_eq!(call(&mut s, &node, &mok, list()).status(), MbxStatus::MbxRateLimited);
+        assert_eq!(call(&mut s, &node, &other, list()).status(), MbxStatus::MbxOk, "per account, not global");
+        // Deposits are anonymous and counted apart: a flooded account still gets mail.
+        assert_eq!(deposit(&mut s, &[1; 32], env(1, 10)), MbxStatus::MbxOk);
+    }
+
+    #[test]
+    fn node_wide_storage_cap_holds_across_accounts() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let e = env(1, 80);
+        let n = e.len() as u64;
+        let q = Quotas { max_total_bytes: 2 * n + 10, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let (a, b) = (MailboxKey::generate(), MailboxKey::generate());
+        register_with_inbox(&mut s, &node, &a, [1; 32]);
+        register_with_inbox(&mut s, &node, &b, [2; 32]);
+        assert_eq!(deposit(&mut s, &[1; 32], e.clone()), MbxStatus::MbxOk);
+        assert_eq!(deposit(&mut s, &[2; 32], e.clone()), MbxStatus::MbxOk);
+        assert_eq!(deposit(&mut s, &[2; 32], e.clone()), MbxStatus::MbxQuota, "a second account can't get past the node cap");
+        // Chunks count against the same budget.
+        assert_eq!(put(&mut s, &[2; 32], &[7; 64], "10.0.0.9"), MbxStatus::MbxQuota);
+        // Deleting frees space at once.
+        let ids: Vec<u64> = call(&mut s, &node, &a, Op::List(MbxList::default())).items.iter().map(|i| i.id).collect();
+        call(&mut s, &node, &a, Op::Delete(MbxDelete { ids }));
+        assert_eq!(deposit(&mut s, &[2; 32], e.clone()), MbxStatus::MbxOk);
+        // So does deleting an inbox (its mail cascades away).
+        call(&mut s, &node, &b, Op::DeleteInbox(MbxDeleteInbox { inbox_id: vec![2; 32] }));
+        assert_eq!(deposit(&mut s, &[1; 32], e.clone()), MbxStatus::MbxOk);
+        assert_eq!(deposit(&mut s, &[1; 32], e), MbxStatus::MbxOk);
+    }
+
+    #[test]
+    fn storage_count_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox.db");
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let mok = MailboxKey::generate();
+        let e = env(1, 80);
+        let q = Quotas { max_total_bytes: e.len() as u64 + 10, ..Quotas::default() };
+        {
+            let mut s = Service::open(&path, node, q.clone(), true).unwrap();
+            register_with_inbox(&mut s, &node, &mok, [1; 32]);
+            assert_eq!(deposit(&mut s, &[1; 32], e.clone()), MbxStatus::MbxOk);
+        }
+        let mut s = Service::open(&path, node, q, true).unwrap();
+        assert_eq!(deposit(&mut s, &[1; 32], e), MbxStatus::MbxQuota);
+    }
+
+    #[test]
+    fn malformed_inbox_ids_are_refused_before_tracking() {
+        let (mut s, _, _) = setup();
+        let huge = vec![0xAB; 64 * 1024];
+        assert_eq!(deposit(&mut s, &huge, env(1, 10)), MbxStatus::MbxBadRequest);
+        assert_eq!(deposit(&mut s, &[1; 31], env(1, 10)), MbxStatus::MbxBadRequest);
+        assert_eq!(put(&mut s, &huge, &[1; 10], "10.0.0.1"), MbxStatus::MbxBadRequest);
+        let claim = KeysRequest { auth: None, op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: huge })) };
+        assert_eq!(s.keys(claim, None, NOW).status(), MbxStatus::MbxBadRequest);
+        assert!(s.per_inbox.map.is_empty() && s.claims.map.is_empty(), "nothing was tracked");
+    }
+
+    #[test]
+    fn a_flood_of_random_inbox_ids_cannot_grow_memory() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { max_tracked: 50, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let mok = MailboxKey::generate();
+        register_with_inbox(&mut s, &node, &mok, [0; 32]);
+        for i in 0..500u32 {
+            let mut id = [0xFF; 32];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            let st = deposit(&mut s, &id, env(1, 10));
+            assert!(matches!(st, MbxStatus::MbxNoSuchInbox | MbxStatus::MbxRateLimited), "{st:?}");
+        }
+        assert!(s.per_inbox.map.len() <= 50);
+        // The next window frees the table, and real mail flows again.
+        let req = MailboxRequest {
+            auth: None,
+            op: Some(Op::Deposit(MbxDeposit { inbox_id: vec![0; 32], envelope: env(2, 10) })),
+        };
+        assert_eq!(s.mailbox(req, ip("10.0.0.2"), NOW + 60).status(), MbxStatus::MbxOk);
+    }
+
+    #[test]
+    fn key_claims_are_rate_limited_per_address() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { claims_per_ip_per_hour: 3, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let mok = MailboxKey::generate();
+        register_with_inbox(&mut s, &node, &mok, [7; 32]);
+        // Spread over many inbox IDs, so only the per-address limit can stop it.
+        let claim = |i: u8| KeysRequest {
+            auth: None,
+            op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: vec![i; 32] })),
+        };
+        for i in 0..3 {
+            assert_ne!(s.keys(claim(i), ip("203.0.113.5"), NOW).status(), MbxStatus::MbxRateLimited);
+        }
+        assert_eq!(s.keys(claim(7), ip("203.0.113.5"), NOW).status(), MbxStatus::MbxRateLimited);
+        assert_eq!(s.keys(claim(7), ip("203.0.113.6"), NOW).status(), MbxStatus::MbxOk);
+    }
+
+    #[test]
+    fn stale_and_tampered_signatures_are_refused() {
+        let (mut s, node, mok) = setup();
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        // Signed 6 minutes off: outside the ±5 minute window (§7.3).
+        for t in [NOW - 360, NOW + 360] {
+            let r = signed_mailbox_request(&mok, &node, Op::List(MbxList::default()), t);
+            assert_eq!(s.mailbox(r, None, NOW).status(), MbxStatus::MbxUnauthorized);
+        }
+        // A signature over one op can't be reused for another.
+        let mut swapped = signed_mailbox_request(&mok, &node, Op::List(MbxList::default()), NOW);
+        swapped.op = Some(Op::Delete(MbxDelete { ids: vec![1] }));
+        assert_eq!(s.mailbox(swapped, None, NOW).status(), MbxStatus::MbxUnauthorized);
     }
 }

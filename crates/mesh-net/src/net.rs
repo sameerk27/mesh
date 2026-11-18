@@ -3,6 +3,7 @@
 //! [`NetEvent`]s (inbound requests carrying a [`Responder`]).
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -195,6 +196,15 @@ pub fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
     }
 }
 
+/// The IP address in a multiaddr, if it has one.
+pub fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
+    addr.iter().find_map(|p| match p {
+        Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+        Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        _ => None,
+    })
+}
+
 /// Whether `addr` goes through a relay circuit.
 pub fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
@@ -238,6 +248,9 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         gets: HashMap::new(),
         replies: FuturesUnordered::new(),
         conns: HashMap::new(),
+        max_per_ip: config.limits.max_per_ip,
+        inbound_ips: HashMap::new(),
+        per_ip: HashMap::new(),
         relay_listeners: HashSet::new(),
         reservations: HashMap::new(),
     };
@@ -278,6 +291,10 @@ struct Driver {
     gets: HashMap<kad::QueryId, PendingGet>,
     replies: FuturesUnordered<BoxFuture<'static, Option<ReplyReady>>>,
     conns: HashMap<PeerId, HashMap<ConnectionId, ConnInfo>>,
+    /// Per-IP cap on direct inbound connections, and the counts behind it.
+    max_per_ip: Option<u32>,
+    inbound_ips: HashMap<ConnectionId, IpAddr>,
+    per_ip: HashMap<IpAddr, u32>,
     relay_listeners: HashSet<libp2p::core::transport::ListenerId>,
     reservations: HashMap<PeerId, Multiaddr>,
 }
@@ -411,6 +428,17 @@ impl Driver {
                     ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.clone(),
                 };
                 let relayed = endpoint.is_relayed();
+                if let (Some(max), false, ConnectedPoint::Listener { .. }) = (self.max_per_ip, relayed, &endpoint)
+                    && let Some(ip) = ip_of(&remote)
+                {
+                    self.inbound_ips.insert(connection_id, ip);
+                    let n = self.per_ip.entry(ip).or_default();
+                    *n += 1;
+                    if *n > max {
+                        tracing::debug!(%ip, "too many connections from one address; closing");
+                        self.swarm.close_connection(connection_id);
+                    }
+                }
                 self.conns.entry(peer_id).or_default().insert(connection_id, ConnInfo { remote, relayed });
                 if let Some(tx) = self.dials.remove(&connection_id) {
                     let _ = tx.send(Ok(()));
@@ -418,6 +446,14 @@ impl Driver {
                 self.emit(NetEvent::ConnectionEstablished { peer: peer_id, relayed });
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                if let Some(ip) = self.inbound_ips.remove(&connection_id)
+                    && let Some(n) = self.per_ip.get_mut(&ip)
+                {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.per_ip.remove(&ip);
+                    }
+                }
                 if let Some(m) = self.conns.get_mut(&peer_id) {
                     m.remove(&connection_id);
                     if m.is_empty() {
@@ -609,5 +645,45 @@ mod tests {
         let kp = identity::Keypair::ed25519_from_bytes(&mut seed).unwrap();
         assert_eq!(peer_id_from_device_key(&dk.public()).unwrap(), kp.public().to_peer_id());
         assert!(peer_id_from_device_key(&[0u8; 5]).is_err());
+    }
+
+    /// P7: one address can't hold more than `max_per_ip` inbound connections
+    /// to a node, however many PeerIds it mints.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_caps_connections_per_ip() {
+        let mut node_cfg = NetConfig::node(0);
+        node_cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        node_cfg.relay_server = false;
+        node_cfg.limits.max_per_ip = Some(2);
+        let (node, _node_events) = spawn(&[7; 32], node_cfg).unwrap();
+        let mut addr = None;
+        for _ in 0..100 {
+            if let Some(a) = node.addresses().await.unwrap().listen.into_iter().next() {
+                addr = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let addr = addr.expect("node is listening");
+
+        let mut clients = Vec::new();
+        for i in 0..4u8 {
+            let mut c = NetConfig::client();
+            c.listen = Vec::new();
+            c.mdns = false;
+            c.autonat = false;
+            let (h, ev) = spawn(&[100 + i; 32], c).unwrap();
+            // A dial may resolve just before the node closes it again.
+            let _ = tokio::time::timeout(Duration::from_secs(5), h.dial(node.peer_id(), vec![addr.clone()])).await;
+            clients.push((h, ev));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut connected = 0;
+        for (h, _) in &clients {
+            if !h.connections(node.peer_id()).await.unwrap().is_empty() {
+                connected += 1;
+            }
+        }
+        assert_eq!(connected, 2);
     }
 }

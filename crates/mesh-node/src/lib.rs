@@ -5,12 +5,11 @@
 pub mod push;
 pub mod service;
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
-use mesh_net::{Multiaddr, NetConfig, NetEvent, NetHandle, PeerId};
+use mesh_net::{Multiaddr, NetConfig, NetEvent, NetHandle, PeerId, ip_of};
 use mesh_proto::{ChunkResponse, MsgAck};
 use tokio::task::JoinHandle;
 
@@ -103,14 +102,6 @@ impl Drop for RunningNode {
     }
 }
 
-fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
-    addr.iter().find_map(|p| match p {
-        Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-        Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
-        _ => None,
-    })
-}
-
 /// Start the node. Must be called inside a Tokio runtime.
 pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
     let seed = load_or_create_key(&cfg.data_dir)?;
@@ -144,7 +135,9 @@ pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
                                 }
                             }
                         }
-                        NetEvent::Keys { request, reply, .. } => reply.send(service.keys(request, now())),
+                        NetEvent::Keys { remote, request, reply, .. } => {
+                            reply.send(service.keys(request, remote.as_ref().and_then(ip_of), now()));
+                        }
                         // Nodes don't take direct messages or serve chunks.
                         NetEvent::Envelope { reply, .. } => {
                             reply.send(MsgAck { ok: false, error: "this is a community node".into() });
