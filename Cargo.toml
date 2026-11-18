@@ -8,6 +8,7 @@ members = [
     "crates/mesh-core",
     "crates/mesh-node",
     "crates/mesh-cli",
+    "crates/mesh-ffi",
 ]
 
 [workspace.package]

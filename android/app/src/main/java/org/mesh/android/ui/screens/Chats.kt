@@ -1,0 +1,192 @@
+package org.mesh.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.QrCode2
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NetKind
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.Avatar
+import org.mesh.android.ui.components.timeLabel
+import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ChatSummary
+import org.mesh.ffi.ConnectionInfo
+
+/** Screen 2: chats list with the connection strip. */
+@Composable
+fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
+    val chats by rememberLoad(repo) { chats() }
+    val requests by rememberLoad(repo) { contacts().count { it.status == org.mesh.ffi.ContactStatus.REQUEST } }
+    val connection by repo.connection.collectAsState()
+    val net by repo.net.collectAsState()
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 20.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Chats", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                IconButton(onClick = { nav.navigate(Routes.ADD) }) {
+                    Icon(Icons.Outlined.QrCode2, contentDescription = "My QR code", tint = Mesh.Ink)
+                }
+            }
+            ConnectionStrip(connection, net) { nav.navigate(Routes.NETWORK) }
+            val pending = requests?.getOrNull() ?: 0
+            if (pending > 0) {
+                Row(
+                    Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(Mesh.AmberBg).clickable { nav.navigate(Routes.CONTACTS) }.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (pending == 1) "1 contact request" else "$pending contact requests",
+                        color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                    )
+                }
+            }
+            val list = chats?.getOrNull().orEmpty()
+            if (chats != null && list.isEmpty()) {
+                Empty(Modifier.weight(1f)) { nav.navigate(Routes.ADD) }
+            } else {
+                LazyColumn(Modifier.weight(1f)) {
+                    items(list, key = { it.contact.id }) { ChatRow(it) { nav.navigate(Routes.chat(it.contact.id)) } }
+                    item { Spacer(Modifier.height(96.dp)) }
+                }
+            }
+        }
+        FloatingActionButton(
+            onClick = { nav.navigate(Routes.ADD) },
+            containerColor = Mesh.Teal,
+            contentColor = Color.White,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).size(60.dp),
+        ) { Icon(Icons.Filled.Add, contentDescription = "Add contact", modifier = Modifier.size(26.dp)) }
+    }
+}
+
+@Composable
+fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
+    val (text, good) = when {
+        c == null -> "Starting…" to false
+        c.nodes == 0u -> "No community node yet · tap to add one" to false
+        net == NetKind.NONE -> "No internet connection" to false
+        !c.online -> "Offline" to false
+        c.nodesConnected == 0u -> "Connecting to ${if (c.nodes == 1u) "your node" else "${c.nodes} nodes"}…" to false
+        else -> {
+            val parts = buildList {
+                if (c.direct) add("direct")
+                if (c.relays > 0u) add("${c.relays} relay${if (c.relays == 1u) "" else "s"}")
+            }
+            (if (parts.isEmpty()) "Connected · via mailbox" else "Connected · ${parts.joinToString(" + ")}") to true
+        }
+    }
+    val netLabel = when (net) {
+        NetKind.WIFI -> "Wi-Fi"
+        NetKind.MOBILE -> "Mobile data"
+        NetKind.OTHER -> "Online"
+        NetKind.NONE -> ""
+    }
+    Row(
+        Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(if (good) Mesh.TealTint else Mesh.AmberBg).clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val fg = if (good) Mesh.TealDark else Mesh.AmberInk
+        Box(Modifier.size(8.dp).background(if (good) Mesh.Teal else Mesh.AmberInk, CircleShape))
+        Text(text, color = fg, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        if (netLabel.isNotEmpty()) Text(netLabel, color = fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun ChatRow(s: ChatSummary, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Avatar(s.contact.id, s.contact.displayName)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(s.contact.displayName, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                s.last?.let { Text(timeLabel(it.sentAtMs.toLong()), fontSize = 12.sp, color = Mesh.Muted2) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val preview = s.last?.let { m ->
+                    val body = m.text ?: "Media"
+                    when {
+                        !m.outgoing -> body
+                        m.status == org.mesh.ffi.MessageStatus.MAILBOX -> "You: waiting in their mailbox"
+                        else -> "You: $body"
+                    }
+                } ?: if (s.contact.verified) "Verified · say hello" else "Say hello"
+                Text(preview, fontSize = 14.sp, color = Mesh.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (s.unread > 0u) {
+                    Box(
+                        Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp).background(Mesh.Teal, CircleShape).padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("${s.unread}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Empty(modifier: Modifier, onAdd: () -> Unit) {
+    Column(
+        modifier.fillMaxWidth().padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+    ) {
+        Text("No chats yet", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "Meet a friend and scan each other's QR code to start chatting.",
+            textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+            "Add a contact", color = Mesh.Teal, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onAdd).padding(12.dp),
+        )
+    }
+}

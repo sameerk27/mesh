@@ -1,0 +1,163 @@
+package org.mesh.android.ui.screens
+
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.Notice
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.QrCode
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.MeshException
+
+/** Screen 4: my code, with a way into the scanner (screen 7). */
+@Composable
+fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val me by repo.me.collectAsState()
+    var paste by remember { mutableStateOf(false) }
+    // The card is made once per visit: each one carries fresh inbox IDs.
+    val card by produceState<Result<String>?>(null) { value = runCatching { repo.io { myCard() } } }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(start = 4.dp, end = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Add a contact", style = MaterialTheme.typography.headlineSmall)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Column(
+                Modifier.clip(RoundedCornerShape(24.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(24.dp)).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Box(Modifier.size(232.dp), contentAlignment = Alignment.Center) {
+                    val r = card
+                    when {
+                        r == null -> CircularProgressIndicator(color = Mesh.Teal)
+                        r.isSuccess -> QrCode(r.getOrThrow(), Modifier.size(232.dp), "Your contact QR code")
+                        else -> NoCard(r.exceptionOrNull()!!) { nav.navigate(Routes.NETWORK) }
+                    }
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(me?.displayName ?: "", fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                    Text("ID ${me?.shortId ?: ""}", fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Muted2)
+                }
+            }
+            Text(
+                "Ask your friend to scan this in person. Then scan theirs, and you can start chatting straight away.",
+                textAlign = TextAlign.Center, color = Mesh.Muted, fontSize = 14.sp, lineHeight = 21.sp,
+            )
+            Button(
+                onClick = { nav.navigate(Routes.scan(ScanMode.CONTACT)) },
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Mesh.Teal, contentColor = Color.White),
+            ) {
+                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
+                Text("  Scan their code", style = MaterialTheme.typography.labelLarge)
+            }
+            SecondaryButton("Share as text instead", onClick = {
+                card?.getOrNull()?.let {
+                    context.startActivity(
+                        Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it), null),
+                    )
+                }
+            })
+            TextButton(onClick = { paste = true }) { Text("Paste a code I was sent", color = Mesh.Teal, fontWeight = FontWeight.SemiBold) }
+            Notice(Mesh.AmberBg, Color(0xFF6A3605)) {
+                Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("Anyone with your code can message you, and you can block them later. Codes shared as text aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
+            }
+        }
+    }
+
+    if (paste) {
+        PasteDialog(onDismiss = { paste = false }) { code, setError ->
+            scope.launch {
+                runCatching { repo.io { addContact(code, false) } }
+                    .onSuccess { paste = false; repo.refresh(); nav.navigate(Routes.chat(it.id)) { popUpTo(Routes.CHATS) } }
+                    .onFailure { setError(it.userMessage()) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoCard(e: Throwable, onAddNode: () -> Unit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(e.userMessage(), textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp)
+        if (e is MeshException.NoNode) PrimaryButton("Add a node", onAddNode, height = 48.dp)
+    }
+}
+
+@Composable
+private fun PasteDialog(onDismiss: () -> Unit, onAdd: (String, (String) -> Unit) -> Unit) {
+    var text by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Paste a contact code") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(text, { text = it; error = null }, placeholder = { Text("MESH1:…") }, maxLines = 4)
+                error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onAdd(text.trim()) { error = it } }, enabled = text.isNotBlank()) { Text("Add") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}

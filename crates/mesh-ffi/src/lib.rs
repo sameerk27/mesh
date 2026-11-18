@@ -1,0 +1,633 @@
+//! UniFFI bindings for the Android app (PROTOCOL.md §10.1, BUILD_PLAN P4).
+//!
+//! [`MeshClient`] owns a Tokio runtime and one session: either an offline
+//! [`MeshCore`] (before an identity exists, or while stopped) or a running
+//! [`Agent`]. Quick database reads are plain functions; anything that touches
+//! the network or restarts the session is `async` and runs on the client's own
+//! runtime, so Kotlin `suspend` calls never block the caller's thread.
+//!
+//! Events go to the Kotlin [`EventListener`] from a runtime thread. Listeners
+//! must not block; hop to the main thread or a coroutine instead.
+
+uniffi::setup_scaffolding!();
+
+mod types;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MeshCore, Offline, Store};
+use mesh_net::{Multiaddr, peer_of};
+use tokio::runtime::Runtime;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+pub use types::*;
+
+/// Callbacks into Kotlin (§10.1). Called on a background thread.
+#[uniffi::export(with_foreign)]
+pub trait EventListener: Send + Sync {
+    /// A new incoming message from an accepted contact.
+    fn on_message(&self, message: MessageItem);
+    /// An outgoing message changed status.
+    fn on_status(&self, id: String, contact: i64, status: MessageStatus);
+    /// Someone sent us their card; show screen 8.
+    fn on_contact_request(&self, contact: i64, display_name: String);
+    /// Events were dropped (the listener fell behind) or the session
+    /// restarted: reload whatever is on screen.
+    fn on_resync(&self);
+}
+
+enum Session {
+    Offline(MeshCore),
+    Online(Agent),
+}
+
+impl Session {
+    fn core(&self) -> &MeshCore {
+        match self {
+            Self::Offline(c) => c,
+            Self::Online(a) => a.core(),
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Offline(c) => c.shutdown().await,
+            Self::Online(a) => a.shutdown().await,
+        }
+    }
+}
+
+/// State shared with tasks on the runtime. Never owns the runtime, so the
+/// last reference can drop on a runtime thread without panicking.
+struct Shared {
+    dir: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+    listener: Arc<dyn EventListener>,
+    session: RwLock<Option<Arc<Session>>>,
+    /// Serialises session restarts.
+    transition: tokio::sync::Mutex<()>,
+    forwarder: Mutex<Option<JoinHandle<()>>>,
+}
+
+const STARTING: &str = "Mesh is starting; try again in a moment";
+
+impl Shared {
+    fn session(&self) -> Result<Arc<Session>> {
+        self.session
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| MeshError::internal(STARTING))
+    }
+
+    fn open_store(&self) -> Result<Store> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| MeshError::Storage { msg: e.to_string() })?;
+        Store::open(self.dir.join("mesh.db"), &self.key).map_err(|e| CoreError::from(e).into())
+    }
+
+    fn install(&self, s: Session) {
+        let mut rx = s.core().subscribe();
+        let listener = self.listener.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => forward(listener.as_ref(), ev),
+                    Err(RecvError::Lagged(_)) => listener.on_resync(),
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        if let Some(old) = self.forwarder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(task) {
+            old.abort();
+        }
+        *self.session.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(s));
+    }
+
+    /// Replace the session: shut the current one down, reopen the store and
+    /// start networking if `online` and an identity exists. Runs on the runtime.
+    async fn restart(&self, online: bool) -> Result<()> {
+        let _guard = self.transition.lock().await;
+        let old = self.session.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(mut old) = old {
+            // In-flight calls hold clones for at most their own timeouts.
+            let s = loop {
+                match Arc::try_unwrap(old) {
+                    Ok(s) => break s,
+                    Err(still_shared) => {
+                        old = still_shared;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            };
+            s.shutdown().await;
+        }
+        let result = self.open_session(online).await;
+        let s = match result {
+            Ok(s) => s,
+            Err(e) => {
+                // Keep the app usable offline even if networking failed to start.
+                tracing::warn!(error = %e, "starting session failed; staying offline");
+                self.install(Session::Offline(MeshCore::open(self.open_store()?, Arc::new(Offline), Config::default())?));
+                self.listener.on_resync();
+                return Err(e);
+            }
+        };
+        self.install(s);
+        self.listener.on_resync();
+        Ok(())
+    }
+
+    async fn open_session(&self, online: bool) -> Result<Session> {
+        let store = self.open_store()?;
+        let has_identity = store.db().identity().map_err(CoreError::from)?.is_some();
+        if online && has_identity {
+            Ok(Session::Online(Agent::start(store, agent_config()).await?))
+        } else {
+            Ok(Session::Offline(MeshCore::open(store, Arc::new(Offline), Config::default())?))
+        }
+    }
+}
+
+fn agent_config() -> AgentConfig {
+    AgentConfig {
+        // The app is in the foreground while the agent runs (P4); poll
+        // mailboxes often so a phone that was off catches up quickly.
+        mailbox_poll: Duration::from_secs(20),
+        ..AgentConfig::default()
+    }
+}
+
+fn forward(l: &dyn EventListener, ev: Event) {
+    match ev {
+        Event::Message(m) => l.on_message(MessageItem::from(m.as_ref())),
+        Event::Status { id, contact, status } => l.on_status(hex(&id), contact, status.into()),
+        Event::ContactRequest { contact, display_name } => l.on_contact_request(contact, display_name),
+    }
+}
+
+/// Parse `MESHNODE1:<addr>,<addr>` (as printed by mesh-node) or one multiaddr.
+fn parse_node_code(code: &str) -> Result<Vec<String>> {
+    let code = code.trim();
+    let list = code.strip_prefix("MESHNODE1:").unwrap_or(code);
+    let mut out = Vec::new();
+    for a in list.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+        let m: Multiaddr = a.parse().map_err(|_| MeshError::invalid(format!("not a node address: {a}")))?;
+        if peer_of(&m).is_none() {
+            return Err(MeshError::invalid(format!("{a} must end in /p2p/<PeerId>")));
+        }
+        out.push(a.to_owned());
+    }
+    if out.is_empty() {
+        return Err(MeshError::invalid("no node address found"));
+    }
+    Ok(out)
+}
+
+/// A Mesh client for one data directory.
+#[derive(uniffi::Object)]
+pub struct MeshClient {
+    rt: Option<Runtime>,
+    shared: Arc<Shared>,
+}
+
+impl MeshClient {
+    fn rt(&self) -> &Runtime {
+        self.rt.as_ref().expect("runtime lives until drop")
+    }
+
+    /// Run `f` on the client's runtime and await it from any executor.
+    async fn run<T, F, Fut>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Shared>) -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        self.rt().spawn(f(self.shared.clone())).await.map_err(|e| MeshError::internal(e.to_string()))?
+    }
+
+    fn core<T>(&self, f: impl FnOnce(&MeshCore) -> mesh_core::Result<T>) -> Result<T> {
+        let s = self.shared.session()?;
+        Ok(f(s.core())?)
+    }
+}
+
+impl Drop for MeshClient {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+#[uniffi::export]
+impl MeshClient {
+    /// Open (or create) the encrypted store in `data_dir` with a 32-byte key.
+    /// Starts offline and returns quickly; call [`Self::start`] to connect.
+    #[uniffi::constructor]
+    pub fn open(data_dir: String, db_key: Vec<u8>, listener: Arc<dyn EventListener>) -> Result<Arc<Self>> {
+        let key: [u8; 32] = db_key.as_slice().try_into().map_err(|_| MeshError::invalid("db key must be 32 bytes"))?;
+        drop(Zeroizing::new(db_key));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("mesh")
+            .enable_all()
+            .build()
+            .map_err(|e| MeshError::internal(e.to_string()))?;
+        let shared = Arc::new(Shared {
+            dir: PathBuf::from(data_dir),
+            key: Zeroizing::new(key),
+            listener,
+            session: RwLock::new(None),
+            transition: tokio::sync::Mutex::new(()),
+            forwarder: Mutex::new(None),
+        });
+        {
+            let _ctx = rt.enter();
+            let s = MeshCore::open(shared.open_store()?, Arc::new(Offline), Config::default())?;
+            shared.install(Session::Offline(s));
+        }
+        Ok(Arc::new(Self { rt: Some(rt), shared }))
+    }
+
+    // ───────────── lifecycle ─────────────
+
+    /// Start networking if an identity exists. Safe to call repeatedly.
+    pub async fn start(&self) -> Result<()> {
+        if matches!(self.shared.session()?.as_ref(), Session::Online(_)) {
+            return Ok(());
+        }
+        self.run(|s| async move { s.restart(true).await }).await
+    }
+
+    /// Stop networking. Queued messages stay stored and go out on the next start.
+    pub async fn stop(&self) -> Result<()> {
+        self.run(|s| async move { s.restart(false).await }).await
+    }
+
+    /// Connectivity changed (ConnectivityManager): retry the outbox now and
+    /// republish our locator (§6.4 step 4).
+    pub fn on_network_changed(&self) -> Result<()> {
+        match self.shared.session()?.as_ref() {
+            Session::Online(a) => Ok(a.on_network_changed()?),
+            Session::Offline(c) => Ok(c.on_network_changed()?),
+        }
+    }
+
+    /// Check mailboxes now. Returns how many envelopes were processed.
+    pub async fn on_wake(&self) -> Result<u32> {
+        self.run(|s| async move {
+            match s.session()?.as_ref() {
+                Session::Online(a) => Ok(u32::try_from(a.sync_mailboxes().await?).unwrap_or(u32::MAX)),
+                Session::Offline(_) => Ok(0),
+            }
+        })
+        .await
+    }
+
+    /// State for the connection strip on the chats list.
+    pub async fn connection(&self) -> Result<ConnectionInfo> {
+        self.run(|s| async move {
+            let session = s.session()?;
+            let core = session.core();
+            let nodes: Vec<_> = core.nodes()?.into_iter().filter(|n| n.enabled).collect();
+            let outbox = core.outbox_len()?;
+            let mut info = ConnectionInfo {
+                online: false,
+                nodes: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
+                nodes_connected: 0,
+                relays: 0,
+                direct: false,
+                outbox,
+            };
+            if let Session::Online(a) = session.as_ref() {
+                info.online = true;
+                for n in &nodes {
+                    let Some(peer) = n.addr.parse::<Multiaddr>().ok().as_ref().and_then(peer_of) else { continue };
+                    if a.net().connections(peer).await.is_ok_and(|c| !c.is_empty()) {
+                        info.nodes_connected += 1;
+                    }
+                }
+                if let Ok(addrs) = a.net().addresses().await {
+                    info.relays = u32::try_from(addrs.relayed.len()).unwrap_or(u32::MAX);
+                    info.direct = !addrs.external.is_empty();
+                }
+            }
+            Ok(info)
+        })
+        .await
+    }
+
+    // ───────────── identity and nodes ─────────────
+
+    pub fn me(&self) -> Result<Option<MyIdentity>> {
+        self.core(|c| {
+            Ok(match (c.display_name(), c.identity_key()) {
+                (Some(display_name), Some(ik)) => Some(MyIdentity { display_name, short_id: short_id(&ik) }),
+                _ => None,
+            })
+        })
+    }
+
+    /// Create our identity (screen 1) and start networking.
+    pub async fn create_identity(&self, display_name: String) -> Result<MyIdentity> {
+        let name = display_name.trim().to_owned();
+        if name.is_empty() {
+            return Err(MeshError::invalid("enter a display name"));
+        }
+        self.core(|c| c.create_identity(&name))?;
+        // Networking failing to start is not fatal for onboarding.
+        if let Err(e) = self.run(|s| async move { s.restart(true).await }).await {
+            tracing::warn!(error = %e, "could not go online after creating the identity");
+        }
+        self.me()?.ok_or_else(|| MeshError::internal("identity was not saved"))
+    }
+
+    /// Add community nodes from a `MESHNODE1:` code or one multiaddr, then
+    /// reconnect so relays and mailboxes on them are used. Returns their IDs.
+    pub async fn add_node(&self, code: String) -> Result<Vec<i64>> {
+        let addrs = parse_node_code(&code)?;
+        let known: Vec<String> = self.core(|c| c.nodes())?.into_iter().map(|n| n.addr).collect();
+        let mut ids = Vec::new();
+        for a in addrs.iter().filter(|a| !known.contains(a)) {
+            ids.push(self.core(|c| c.add_node(a))?);
+        }
+        if !ids.is_empty() {
+            self.run(|s| async move { s.restart(true).await }).await?;
+        }
+        Ok(ids)
+    }
+
+    pub fn nodes(&self) -> Result<Vec<NodeItem>> {
+        self.core(|c| c.nodes()).map(|v| v.into_iter().map(|n| NodeItem { id: n.id, addr: n.addr, enabled: n.enabled }).collect())
+    }
+
+    pub async fn remove_node(&self, id: i64) -> Result<()> {
+        self.core(|c| c.remove_node(id))?;
+        self.run(|s| async move { s.restart(true).await }).await
+    }
+
+    /// Our `MESH1:` card for the QR code (screen 4). Registers its inboxes
+    /// with our mailbox nodes before returning when we are online.
+    pub async fn my_card(&self) -> Result<String> {
+        self.run(|s| async move {
+            let session = s.session()?;
+            let qr = session.core().my_contact_card_qr()?;
+            if let Session::Online(a) = session.as_ref() {
+                match tokio::time::timeout(Duration::from_secs(20), a.sync_mailboxes()).await {
+                    Ok(Err(e)) => tracing::warn!(error = %e, "mailbox sync after making a card failed"),
+                    Err(_) => tracing::warn!("mailbox sync after making a card timed out"),
+                    Ok(Ok(_)) => {}
+                }
+            }
+            Ok(qr)
+        })
+        .await
+    }
+
+    // ───────────── contacts ─────────────
+
+    /// Add a contact from a scanned `MESH1:` code (screen 7). Scanning in
+    /// person marks them verified (§4.3). Opens the session right away.
+    pub async fn add_contact(&self, code: String, scanned_in_person: bool) -> Result<ContactItem> {
+        let code = code.trim().to_owned();
+        if code.starts_with("MESHNODE1:") {
+            return Err(MeshError::invalid("that is a community node code; add it under Network"));
+        }
+        self.run(move |s| async move {
+            let session = s.session()?;
+            let id = match session.as_ref() {
+                Session::Online(a) => a.add_contact(&code).await?,
+                Session::Offline(c) => {
+                    let id = c.add_contact(&code)?;
+                    c.establish_session(id, None)?;
+                    id
+                }
+            };
+            let core = session.core();
+            if core.contact(id)?.state != mesh_core::ContactState::Accepted {
+                core.accept_contact(id)?;
+            }
+            if scanned_in_person {
+                core.set_verified(id, true)?;
+            }
+            Ok(ContactItem::from(&core.contact(id)?))
+        })
+        .await
+    }
+
+    pub fn contacts(&self) -> Result<Vec<ContactItem>> {
+        self.core(|c| c.contacts()).map(|v| v.iter().map(ContactItem::from).collect())
+    }
+
+    pub fn contact(&self, id: i64) -> Result<ContactItem> {
+        self.core(|c| c.contact(id)).map(|c| ContactItem::from(&c))
+    }
+
+    pub fn accept_contact(&self, id: i64) -> Result<()> {
+        self.core(|c| c.accept_contact(id))
+    }
+
+    /// Block (screen 12). Their inboxes are dropped at our nodes on the next sync.
+    pub fn block_contact(&self, id: i64) -> Result<()> {
+        self.core(|c| c.block_contact(id))
+    }
+
+    pub fn set_verified(&self, id: i64, verified: bool) -> Result<()> {
+        self.core(|c| c.set_verified(id, verified))
+    }
+
+    /// 60 digits (§4.3), for screen 5.
+    pub fn safety_number(&self, id: i64) -> Result<String> {
+        self.core(|c| c.safety_number(id))
+    }
+
+    /// How the last message to this contact travelled, if known this session.
+    pub fn last_path(&self, id: i64) -> Result<Option<DeliveryPath>> {
+        Ok(match self.shared.session()?.as_ref() {
+            Session::Online(a) => a.last_path(id).map(Into::into),
+            Session::Offline(_) => None,
+        })
+    }
+
+    // ───────────── messages ─────────────
+
+    /// Accepted contacts, newest conversation first (screen 2).
+    pub fn chats(&self) -> Result<Vec<ChatSummary>> {
+        self.core(|core| {
+            let mut out = Vec::new();
+            for c in core.contacts()?.iter().filter(|c| c.state == mesh_core::ContactState::Accepted) {
+                let msgs = core.messages(c.id)?;
+                let unread = msgs
+                    .iter()
+                    .filter(|m| !m.outgoing && m.status != mesh_core::DeliveryStatus::Read)
+                    .count();
+                out.push(ChatSummary {
+                    contact: ContactItem::from(c),
+                    last: msgs.last().map(MessageItem::from),
+                    unread: u32::try_from(unread).unwrap_or(u32::MAX),
+                });
+            }
+            out.sort_by_key(|s| std::cmp::Reverse(s.last.as_ref().map_or(s.contact.added_at * 1000, |m| m.sent_at_ms)));
+            Ok(out)
+        })
+    }
+
+    pub fn messages(&self, contact: i64) -> Result<Vec<MessageItem>> {
+        self.core(|c| c.messages(contact)).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    /// Queue a text message; it goes out in the background.
+    pub fn send_text(&self, contact: i64, text: String) -> Result<MessageItem> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(MeshError::invalid("message is empty"));
+        }
+        self.core(|c| {
+            let id = c.send_text(contact, text, None)?;
+            c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
+        })
+    }
+
+    /// Mark every incoming message in the conversation read and send a read receipt.
+    pub fn mark_read(&self, contact: i64) -> Result<()> {
+        self.core(|c| {
+            let last_in = c.messages(contact)?.into_iter().rev().find(|m| !m.outgoing);
+            match last_in {
+                Some(m) if m.status != mesh_core::DeliveryStatus::Read => c.mark_read(contact, m.id),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// Mark one message (and everything before it) read.
+    pub fn mark_read_up_to(&self, contact: i64, message_id: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.mark_read(contact, id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct Recorder {
+        log: StdMutex<Vec<String>>,
+    }
+
+    impl EventListener for Recorder {
+        fn on_message(&self, m: MessageItem) {
+            self.log.lock().unwrap().push(format!("msg {}", m.text.unwrap_or_default()));
+        }
+        fn on_status(&self, _: String, _: i64, s: MessageStatus) {
+            self.log.lock().unwrap().push(format!("status {s:?}"));
+        }
+        fn on_contact_request(&self, _: i64, name: String) {
+            self.log.lock().unwrap().push(format!("request {name}"));
+        }
+        fn on_resync(&self) {
+            self.log.lock().unwrap().push("resync".into());
+        }
+    }
+
+    fn key() -> Vec<u8> {
+        let mut k = vec![0u8; 32];
+        getrandom::fill(&mut k).unwrap();
+        k
+    }
+
+    fn block<T>(f: impl Future<Output = T>) -> T {
+        // Any executor works: the client runs its work on its own runtime.
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn rejects_a_bad_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = MeshClient::open(dir.path().display().to_string(), vec![1; 31], Arc::new(Recorder::default()));
+        assert!(matches!(r, Err(MeshError::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn node_codes_parse() {
+        let peer = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        let one = format!("/ip4/203.0.113.7/udp/4001/quic-v1/p2p/{peer}");
+        assert_eq!(parse_node_code(&one).unwrap(), vec![one.clone()]);
+        let two = format!("MESHNODE1:{one},/ip4/203.0.113.7/tcp/4001/p2p/{peer}");
+        assert_eq!(parse_node_code(&two).unwrap().len(), 2);
+        assert!(parse_node_code("/ip4/1.2.3.4/tcp/1").is_err());
+        assert!(parse_node_code("MESHNODE1:").is_err());
+        assert!(parse_node_code("hello").is_err());
+    }
+
+    /// Onboarding without a node: identity is created, the card asks for a
+    /// node, and the data survives reopening with the same key.
+    #[test]
+    fn onboarding_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let k = key();
+        let rec = Arc::new(Recorder::default());
+        let client = MeshClient::open(path.clone(), k.clone(), rec.clone()).unwrap();
+        assert_eq!(client.me().unwrap(), None);
+        assert!(client.chats().unwrap().is_empty());
+
+        let me = block(client.create_identity("  Alex ".into())).unwrap();
+        assert_eq!(me.display_name, "Alex");
+        assert!(matches!(block(client.my_card()), Err(MeshError::NoNode { .. })));
+        let info = block(client.connection()).unwrap();
+        assert_eq!(info.nodes, 0);
+        assert!(rec.log.lock().unwrap().contains(&"resync".to_string()));
+        block(client.stop()).unwrap();
+        drop(client);
+
+        let again = MeshClient::open(path.clone(), k, Arc::new(Recorder::default())).unwrap();
+        assert_eq!(again.me().unwrap(), Some(me));
+        drop(again);
+        // A different key must not open the store.
+        assert!(MeshClient::open(path, key(), Arc::new(Recorder::default())).is_err());
+    }
+
+    /// Two offline clients with a (fake, unreachable) node: cards swap, the
+    /// chat list fills, sending queues, and marking read is a no-op on our side.
+    #[test]
+    fn two_clients_swap_cards_and_queue_text() {
+        let node = "/ip4/127.0.0.1/udp/9/quic-v1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = MeshClient::open(da.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        let b = MeshClient::open(db.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        for (c, name) in [(&a, "Alice"), (&b, "Bob")] {
+            c.core(|core| core.create_identity(name)).unwrap();
+            c.core(|core| core.add_node(node)).unwrap();
+        }
+        // Stay offline: these are database paths only.
+        let card_b = block(b.my_card()).unwrap();
+        assert!(card_b.starts_with("MESH1:"));
+        let bob = block(a.add_contact(card_b, true)).unwrap();
+        assert_eq!(bob.display_name, "Bob");
+        assert!(bob.verified);
+        assert_eq!(bob.status, ContactStatus::Accepted);
+        assert!(matches!(block(a.add_contact(block(a.my_card()).unwrap(), true)), Err(MeshError::InvalidInput { .. })));
+
+        let sent = a.send_text(bob.id, "hello".into()).unwrap();
+        assert_eq!(sent.text.as_deref(), Some("hello"));
+        assert!(sent.outgoing);
+        assert!(a.send_text(bob.id, "   ".into()).is_err());
+        let chats = a.chats().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].last.as_ref().unwrap().id, sent.id);
+        assert_eq!(chats[0].unread, 0);
+        a.mark_read(bob.id).unwrap();
+        assert_eq!(a.safety_number(bob.id).unwrap().len(), 60 + 11);
+        assert_eq!(a.last_path(bob.id).unwrap(), None);
+        a.block_contact(bob.id).unwrap();
+        assert_eq!(a.contact(bob.id).unwrap().status, ContactStatus::Blocked);
+        assert!(a.chats().unwrap().is_empty());
+    }
+}

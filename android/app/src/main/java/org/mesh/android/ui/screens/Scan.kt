@@ -1,0 +1,287 @@
+package org.mesh.android.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.FlashlightOff
+import androidx.compose.material.icons.outlined.FlashlightOn
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.navigation.NavHostController
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.NotFoundException
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import java.util.concurrent.Executors
+import kotlinx.coroutines.launch
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.Avatar
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactItem
+
+/** What a scan is for. */
+enum class ScanMode {
+    /** Add a new contact (screen 7). */
+    CONTACT,
+    /** Verify an existing contact: their code must match (screen 5). */
+    VERIFY,
+    /** A community node's MESHNODE1 code (screen 6). */
+    NODE,
+}
+
+private sealed interface ScanResult {
+    data class Added(val contact: ContactItem) : ScanResult
+    data class Verified(val contact: ContactItem) : ScanResult
+    data class NodeAdded(val count: Int) : ScanResult
+    data class Failed(val message: String) : ScanResult
+}
+
+/** Screen 7: camera scanner with the result sheet. */
+@Composable
+fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, contactId: Long) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var granted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
+    LaunchedEffect(Unit) { if (!granted) ask.launch(Manifest.permission.CAMERA) }
+    var torch by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<ScanResult?>(null) }
+
+    fun handle(code: String) {
+        if (busy || result is ScanResult.Added || result is ScanResult.Verified || result is ScanResult.NodeAdded) return
+        val isNode = code.startsWith("MESHNODE1:") || code.startsWith("/ip")
+        if (!isNode && !code.startsWith("MESH1:")) return // someone else's QR code: keep looking
+        busy = true
+        scope.launch {
+            result = runCatching {
+                when {
+                    isNode -> ScanResult.NodeAdded(repo.client.addNode(code).size)
+                    mode == ScanMode.VERIFY -> {
+                        val c = repo.io { addContact(code, true) }
+                        if (c.id == contactId) ScanResult.Verified(c) else ScanResult.Failed("That code belongs to ${c.displayName}, not this contact. They were added as a new contact.")
+                    }
+                    else -> ScanResult.Added(repo.io { addContact(code, true) })
+                }
+            }.getOrElse { ScanResult.Failed(it.userMessage()) }
+            repo.refresh()
+            busy = false
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Mesh.ScanBg)) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.statusBarsPadding().padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.Filled.Close, contentDescription = "Close scanner", tint = Color.White) }
+                Text(
+                    when (mode) {
+                        ScanMode.NODE -> "Scan a node code"
+                        ScanMode.VERIFY -> "Scan their code to verify"
+                        ScanMode.CONTACT -> "Scan their code"
+                    },
+                    color = Color.White, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { torch = !torch }) {
+                    Icon(
+                        if (torch) Icons.Outlined.FlashlightOff else Icons.Outlined.FlashlightOn,
+                        contentDescription = if (torch) "Turn off torch" else "Turn on torch", tint = Color.White,
+                    )
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                if (granted) CameraPreview(torch, ::handle) else {
+                    Text(
+                        "Mesh needs the camera to read QR codes. Nothing is recorded or sent anywhere.",
+                        color = Color(0xFF9AA3A8), textAlign = TextAlign.Center, modifier = Modifier.padding(32.dp),
+                    )
+                }
+                Viewfinder(Modifier.size(248.dp))
+                if (busy) CircularProgressIndicator(color = Mesh.ScanAccent)
+            }
+            result?.let { ResultSheet(it, mode, nav) { result = null } }
+        }
+    }
+}
+
+@Composable
+private fun ResultSheet(r: ScanResult, mode: ScanMode, nav: NavHostController, onRetry: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Mesh.Surface)
+            .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        when (r) {
+            is ScanResult.Added, is ScanResult.Verified -> {
+                val c = if (r is ScanResult.Added) r.contact else (r as ScanResult.Verified).contact
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Avatar(c.id, c.displayName)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(c.displayName, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, color = Mesh.Ink)
+                        Text("ID ${c.shortId}", fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Muted)
+                    }
+                    Text(
+                        "Code read", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Mesh.TealTint).padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                Text(
+                    if (r is ScanResult.Verified) "Codes match. ${c.displayName} is now marked as verified."
+                    else "Scanned in person, so ${c.displayName} is marked as verified automatically. Show them your code next so they can add you too.",
+                    fontSize = 14.sp, lineHeight = 21.sp, color = Mesh.Ink2,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (mode == ScanMode.VERIFY) {
+                        PrimaryButton("Done", { nav.popBackStack() }, Modifier.weight(1f), height = 52.dp)
+                    } else {
+                        SecondaryButton("Show my code", { nav.navigate(Routes.ADD) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
+                        PrimaryButton("Start chatting", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f), height = 52.dp)
+                    }
+                }
+            }
+            is ScanResult.NodeAdded -> {
+                Text(
+                    if (r.count == 0) "You already have this node." else "Node added. Mesh is reconnecting through it.",
+                    fontSize = 15.sp, color = Mesh.Ink,
+                )
+                PrimaryButton("Done", { nav.popBackStack() }, height = 52.dp)
+            }
+            is ScanResult.Failed -> {
+                Text(r.message, fontSize = 15.sp, color = Mesh.Red)
+                SecondaryButton("Scan again", onRetry)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Viewfinder(modifier: Modifier) {
+    Canvas(modifier) {
+        val len = 44.dp.toPx()
+        val w = 4.dp.toPx()
+        val (x0, y0, x1, y1) = listOf(0f, 0f, size.width, size.height)
+        fun l(a: Offset, b: Offset) = drawLine(Mesh.ScanAccent, a, b, w, StrokeCap.Round)
+        l(Offset(x0, y0), Offset(x0 + len, y0)); l(Offset(x0, y0), Offset(x0, y0 + len))
+        l(Offset(x1, y0), Offset(x1 - len, y0)); l(Offset(x1, y0), Offset(x1, y0 + len))
+        l(Offset(x0, y1), Offset(x0 + len, y1)); l(Offset(x0, y1), Offset(x0, y1 - len))
+        l(Offset(x1, y1), Offset(x1 - len, y1)); l(Offset(x1, y1), Offset(x1, y1 - len))
+    }
+}
+
+@Composable
+private fun CameraPreview(torch: Boolean, onCode: (String) -> Unit) {
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    val latest by rememberUpdatedState(onCode)
+    val view = remember { PreviewView(context) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+
+    DisposableEffect(owner) {
+        val executor = Executors.newSingleThreadExecutor()
+        val main = ContextCompat.getMainExecutor(context)
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            val provider = future.get()
+            val preview = Preview.Builder().build().also { it.setSurfaceProvider(view.surfaceProvider) }
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { it.setAnalyzer(executor, QrAnalyzer { text -> main.execute { latest(text) } }) }
+            provider.unbindAll()
+            camera = runCatching {
+                provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            }.getOrNull()
+        }, main)
+        onDispose {
+            runCatching { future.get().unbindAll() }
+            executor.shutdown()
+        }
+    }
+    LaunchedEffect(torch, camera) { camera?.cameraControl?.enableTorch(torch) }
+    AndroidView({ view }, Modifier.fillMaxSize())
+}
+
+/** Decodes QR codes from the camera's luminance plane with ZXing. */
+private class QrAnalyzer(private val onText: (String) -> Unit) : ImageAnalysis.Analyzer {
+    private val reader = MultiFormatReader().apply {
+        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE), DecodeHintType.TRY_HARDER to true))
+    }
+    private var last: String? = null
+
+    override fun analyze(image: ImageProxy) {
+        try {
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            val data = ByteArray(buf.remaining()).also { buf.get(it) }
+            val source = PlanarYUVLuminanceSource(data, plane.rowStride, image.height, 0, 0, image.width, image.height, false)
+            val text = reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
+            if (text != last) {
+                last = text
+                onText(text)
+            }
+        } catch (_: NotFoundException) {
+            // No code in this frame.
+        } catch (_: Exception) {
+            // Checksum/format errors on partial codes: try the next frame.
+        } finally {
+            reader.reset()
+            image.close()
+        }
+    }
+}

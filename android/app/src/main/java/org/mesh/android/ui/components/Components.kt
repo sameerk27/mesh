@@ -1,0 +1,177 @@
+package org.mesh.android.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import org.mesh.ffi.MessageStatus
+import org.mesh.android.ui.theme.Mesh
+
+@Composable
+fun Avatar(id: Long, name: String, size: Dp = 48.dp) {
+    val (bg, fg) = Mesh.Avatars[Math.floorMod(id, Mesh.Avatars.size.toLong()).toInt()]
+    Box(
+        Modifier.size(size).clip(CircleShape).background(bg),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            name.trim().take(1).uppercase().ifEmpty { "?" },
+            color = fg,
+            fontFamily = Mesh.Display,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = (size.value * 0.38f).sp,
+        )
+    }
+}
+
+@Composable
+fun BackButton(label: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = label, tint = Mesh.Ink)
+    }
+}
+
+@Composable
+fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, height: Dp = 56.dp) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.fillMaxWidth().height(height),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Mesh.Teal, contentColor = Color.White),
+    ) { Text(text, style = MaterialTheme.typography.labelLarge) }
+}
+
+@Composable
+fun SecondaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    danger: Boolean = false,
+    height: Dp = 52.dp,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth().height(height),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.5.dp, if (danger) Mesh.RedLine else Mesh.Outline),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = if (danger) Mesh.Red else Mesh.Ink),
+    ) { Text(text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp) }
+}
+
+/** A tinted info strip (amber warning, teal success, grey note). */
+@Composable
+fun Notice(bg: Color, fg: Color, modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(bg).padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            androidx.compose.material3.LocalContentColor provides fg,
+        ) { content() }
+    }
+}
+
+/** Status ticks for an outgoing bubble (screens 3 and 11). */
+@Composable
+fun StatusIcon(status: MessageStatus, tint: Color, readTint: Color) {
+    val (icon, label) = when (status) {
+        MessageStatus.QUEUED -> Icons.Outlined.Schedule to "Queued"
+        MessageStatus.MAILBOX -> Icons.Outlined.Email to "In their mailbox"
+        MessageStatus.SENT -> Icons.Filled.Done to "Sent"
+        MessageStatus.DELIVERED -> Icons.Filled.DoneAll to "Delivered"
+        MessageStatus.READ -> Icons.Filled.DoneAll to "Read"
+        MessageStatus.FAILED -> Icons.Filled.ErrorOutline to "Failed"
+    }
+    val color = when (status) {
+        MessageStatus.READ -> readTint
+        MessageStatus.FAILED -> Mesh.Red
+        else -> tint
+    }
+    Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(15.dp))
+}
+
+/** A QR code drawn from [text] with ZXing; dark modules on white. */
+@Composable
+fun QrCode(text: String, modifier: Modifier = Modifier, description: String) {
+    val matrix = remember(text) {
+        QRCodeWriter().encode(
+            text, BarcodeFormat.QR_CODE, 0, 0,
+            mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 0),
+        )
+    }
+    Canvas(modifier.background(Color.White).semantics { contentDescription = description }) {
+        val n = matrix.width
+        val cell = size.minDimension / n
+        for (y in 0 until n) for (x in 0 until n) {
+            if (matrix[x, y]) drawRect(Mesh.Ink, Offset(x * cell, y * cell), Size(cell + 0.5f, cell + 0.5f))
+        }
+    }
+}
+
+fun timeLabel(ms: Long): String {
+    val now = java.util.Calendar.getInstance()
+    val then = java.util.Calendar.getInstance().apply { timeInMillis = ms }
+    val sameDay = now.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
+        now.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
+    val yesterday = (now.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, -1) }
+    val wasYesterday = yesterday.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
+        yesterday.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
+    val fmt = when {
+        sameDay -> "HH:mm"
+        wasYesterday -> return "Yesterday"
+        now.timeInMillis - ms < 6L * 24 * 3600 * 1000 -> "EEE"
+        else -> "d MMM"
+    }
+    return java.text.SimpleDateFormat(fmt, java.util.Locale.getDefault()).format(java.util.Date(ms))
+}
+
+fun dayLabel(ms: Long): String {
+    val t = timeLabel(ms)
+    return if (t.contains(':')) "Today" else when (t) {
+        "Yesterday" -> t
+        else -> java.text.SimpleDateFormat("EEEE d MMM", java.util.Locale.getDefault()).format(java.util.Date(ms))
+    }
+}

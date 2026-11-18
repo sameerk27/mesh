@@ -1,0 +1,148 @@
+package org.mesh.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.ui.screens.AddContactScreen
+import org.mesh.android.ui.screens.ChatsScreen
+import org.mesh.android.ui.screens.ContactInfoScreen
+import org.mesh.android.ui.screens.ContactsScreen
+import org.mesh.android.ui.screens.ConversationScreen
+import org.mesh.android.ui.screens.NetworkScreen
+import org.mesh.android.ui.screens.OnboardingScreen
+import org.mesh.android.ui.screens.RequestScreen
+import org.mesh.android.ui.screens.SafetyNumberScreen
+import org.mesh.android.ui.screens.ScanMode
+import org.mesh.android.ui.screens.ScanScreen
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.MeshClient
+
+object Routes {
+    const val ONBOARDING = "onboarding"
+    const val CHATS = "chats"
+    const val CONTACTS = "contacts"
+    const val NETWORK = "network"
+    const val ADD = "add"
+    fun chat(id: Long) = "chat/$id"
+    fun request(id: Long) = "request/$id"
+    fun contact(id: Long) = "contact/$id"
+    fun safety(id: Long) = "safety/$id"
+    fun scan(mode: ScanMode, contact: Long = 0) = "scan/${mode.name}/$contact"
+}
+
+/** Load something from the core and reload it on every core event. */
+@Composable
+fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend MeshClient.() -> T): State<Result<T>?> {
+    val version by repo.version.collectAsState()
+    return produceState<Result<T>?>(null, version, *keys) { value = runCatching { repo.io(block) } }
+}
+
+@Composable
+fun MeshNav(repo: MeshRepository) {
+    val nav = rememberNavController()
+    val start = if (repo.me.value == null) Routes.ONBOARDING else Routes.CHATS
+    val idArg = listOf(navArgument("id") { type = NavType.LongType })
+    NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
+        composable(Routes.ONBOARDING) {
+            OnboardingScreen(repo) {
+                nav.navigate(Routes.CHATS) { popUpTo(Routes.ONBOARDING) { inclusive = true } }
+            }
+        }
+        composable(Routes.CHATS) { TopLevel(nav, Routes.CHATS) { ChatsScreen(repo, nav) } }
+        composable(Routes.CONTACTS) { TopLevel(nav, Routes.CONTACTS) { ContactsScreen(repo, nav) } }
+        composable(Routes.NETWORK) { TopLevel(nav, Routes.NETWORK) { NetworkScreen(repo, nav) } }
+        composable(Routes.ADD) { AddContactScreen(repo, nav) }
+        composable("chat/{id}", idArg) { ConversationScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("request/{id}", idArg) { RequestScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable(
+            "scan/{mode}/{id}",
+            listOf(navArgument("mode") { type = NavType.StringType }, navArgument("id") { type = NavType.LongType }),
+        ) {
+            ScanScreen(repo, nav, ScanMode.valueOf(it.arguments!!.getString("mode")!!), it.arguments!!.getLong("id"))
+        }
+    }
+}
+
+/** Chats / Contacts / Network with the bottom navigation bar. */
+@Composable
+private fun TopLevel(nav: NavHostController, current: String, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) { content() }
+        HorizontalDivider(color = Mesh.Line)
+        Row(
+            Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(top = 10.dp, bottom = 12.dp),
+            horizontalArrangement = Arrangement.SpaceAround,
+        ) {
+            Tab(Icons.AutoMirrored.Outlined.Chat, "Chats", current == Routes.CHATS) { go(nav, Routes.CHATS) }
+            Tab(Icons.Outlined.PersonAdd, "Contacts", current == Routes.CONTACTS) { go(nav, Routes.CONTACTS) }
+            Tab(Icons.Outlined.Hub, "Network", current == Routes.NETWORK) { go(nav, Routes.NETWORK) }
+        }
+    }
+}
+
+private fun go(nav: NavHostController, route: String) {
+    nav.navigate(route) {
+        popUpTo(Routes.CHATS) { saveState = true }
+        launchSingleTop = true
+        restoreState = true
+    }
+}
+
+@Composable
+private fun Tab(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
+    val color = if (selected) Mesh.Teal else Mesh.Muted
+    Column(
+        Modifier.widthIn(min = 64.dp).clip(RoundedCornerShape(14.dp))
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier.clip(RoundedCornerShape(14.dp)).background(if (selected) Mesh.TealTint else Mesh.Surface)
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+        ) { Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(22.dp)) }
+        Text(
+            label, color = color, fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}

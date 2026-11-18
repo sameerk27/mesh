@@ -1,0 +1,215 @@
+package org.mesh.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.Notice
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.DeliveryPath
+
+/** Screen 5: safety number (§4.3). */
+@Composable
+fun SafetyNumberScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
+    val scope = rememberCoroutineScope()
+    val contact by rememberLoad(repo, id) { contact(id) }
+    val number by rememberLoad(repo, id) { safetyNumber(id) }
+    val path by rememberLoad(repo, id) { lastPath(id) }
+    val connection by repo.connection.collectAsState()
+    val c = contact?.getOrNull() ?: return
+    val groups = number?.getOrNull()?.split(' ').orEmpty()
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Safety number", style = MaterialTheme.typography.headlineSmall)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            if (c.verified) {
+                Notice(Mesh.TealTint, Mesh.TealDark) {
+                    Icon(Icons.Outlined.VerifiedUser, contentDescription = null, modifier = Modifier.size(22.dp))
+                    Text("Verified with ${c.displayName}", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
+            } else {
+                Notice(Mesh.AmberBg, Mesh.AmberInk) {
+                    Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(22.dp))
+                    Text("Not verified yet", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
+            }
+            Text(
+                "Compare these numbers with ${c.displayName}'s screen. If they match, nobody is intercepting your chat.",
+                fontSize = 15.sp, lineHeight = 22.sp, color = Mesh.Ink2,
+            )
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 18.dp, vertical = 22.dp).semantics { contentDescription = "Safety number ${groups.joinToString(" ")}" },
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                groups.chunked(4).forEach { row ->
+                    Row(Modifier.fillMaxWidth()) {
+                        row.forEach { g ->
+                            Text(g, fontFamily = Mesh.Mono, fontSize = 20.sp, letterSpacing = 1.sp, textAlign = TextAlign.Center, color = Mesh.Ink, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                PrimaryButton("Scan ${c.displayName}'s code to verify", { nav.navigate(Routes.scan(ScanMode.VERIFY, id)) })
+                SecondaryButton(if (c.verified) "Mark as not verified" else "Numbers match: mark as verified", {
+                    scope.launch { runCatching { repo.io { setVerified(id, !c.verified) } }; repo.refresh() }
+                })
+            }
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("HOW MESSAGES REACH ${c.displayName.uppercase()}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp)
+                val p = path?.getOrNull()
+                Route("Direct connection", p == DeliveryPath.DIRECT, if (p == DeliveryPath.DIRECT) "Last used" else "When both phones can reach each other")
+                Route("Through a relay node", p == DeliveryPath.RELAY, if (p == DeliveryPath.RELAY) "Last used" else "If a direct connection fails")
+                Route("Their mailbox", p == DeliveryPath.MAILBOX, if (p == DeliveryPath.MAILBOX) "Last used" else "While their phone is offline")
+                if (connection?.online != true) Text("You're offline right now.", fontSize = 13.sp, color = Mesh.Muted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Route(label: String, active: Boolean, state: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.size(10.dp).background(if (active) Mesh.Teal else Mesh.Outline, CircleShape))
+        Text(label, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Text(state, fontSize = 13.sp, color = Mesh.Muted)
+    }
+}
+
+/**
+ * A minimal screen 6: the community nodes this phone uses. Live stats and the
+ * full design arrive in P7; P4 needs a way to add the first node.
+ */
+@Composable
+fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
+    val scope = rememberCoroutineScope()
+    val nodes by rememberLoad(repo) { nodes() }
+    val connection by repo.connection.collectAsState()
+    var code by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun add() {
+        if (busy || code.isBlank()) return
+        busy = true
+        scope.launch {
+            message = runCatching { repo.client.addNode(code.trim()) }
+                .fold({ code = ""; (if (it.isEmpty()) "You already have that node." else "Node added. Reconnecting…") to false }, { it.userMessage() to true })
+            repo.refresh()
+            busy = false
+        }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        Text("Network", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 12.dp))
+        connection?.let { c ->
+            Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+                Stat("Status", if (c.online) "Online" else "Offline")
+                HorizontalDivider(color = Mesh.LineSoft)
+                Stat("Nodes connected", "${c.nodesConnected} of ${c.nodes}")
+                HorizontalDivider(color = Mesh.LineSoft)
+                Stat("Relay reservations", "${c.relays}")
+                HorizontalDivider(color = Mesh.LineSoft)
+                Stat("Reachable directly", if (c.direct) "Yes" else "Not confirmed")
+                HorizontalDivider(color = Mesh.LineSoft)
+                Stat("Waiting to send", "${c.outbox}")
+            }
+        }
+        Text(
+            "COMMUNITY NODES", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+            modifier = Modifier.padding(start = 20.dp, top = 24.dp, bottom = 8.dp),
+        )
+        val list = nodes?.getOrNull().orEmpty()
+        if (list.isEmpty()) {
+            Text(
+                "Mesh needs at least one community node. It holds your mailbox while your phone is off, and helps phones find each other. It only ever sees scrambled data.",
+                fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 20.dp),
+            )
+        }
+        list.forEach { n ->
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(n.addr, fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Ink2, modifier = Modifier.weight(1f), maxLines = 2)
+                IconButton(onClick = {
+                    scope.launch { runCatching { repo.client.removeNode(n.id) }; repo.refresh() }
+                }) { Icon(Icons.Outlined.Delete, contentDescription = "Remove node", tint = Mesh.Muted) }
+            }
+        }
+        Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedTextField(
+                value = code, onValueChange = { code = it; message = null },
+                label = { Text("Node code (MESHNODE1:… or /ip4/…/p2p/…)") },
+                modifier = Modifier.fillMaxWidth(), maxLines = 4, shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Mesh.Teal, unfocusedBorderColor = Mesh.Field, focusedContainerColor = Mesh.Surface, unfocusedContainerColor = Mesh.Surface),
+            )
+            message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
+            PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
+            SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
+        }
+    }
+}
+
+@Composable
+private fun Stat(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text(label, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        Text(value, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Ink2)
+    }
+}

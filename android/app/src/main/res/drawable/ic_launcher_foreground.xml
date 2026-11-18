@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Mesh mark from screen 1, centred in the 108dp adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="22" android:translateY="22">
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="3" android:strokeLineCap="round"
+            android:pathData="M29,17L15,43M35,17L49,43M18,48H46M32,18V32M15,45L29,38M49,45L35,38" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="3"
+            android:pathData="M32,6a6,6 0,1 1,0 12a6,6 0,1 1,0 -12zM12,42a6,6 0,1 1,0 12a6,6 0,1 1,0 -12zM52,42a6,6 0,1 1,0 12a6,6 0,1 1,0 -12z" />
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M32,32a4,4 0,1 1,0 8a4,4 0,1 1,0 -8z" />
+    </group>
+</vector>

@@ -1,0 +1,298 @@
+package org.mesh.android.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.WifiOff
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NetKind
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.Avatar
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.StatusIcon
+import org.mesh.android.ui.components.dayLabel
+import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactItem
+import org.mesh.ffi.DeliveryPath
+import org.mesh.ffi.MessageItem
+import org.mesh.ffi.MessageStatus
+
+/** Screens 3 and 11: a conversation, with the offline/queued banner. */
+@Composable
+fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: Long) {
+    val scope = rememberCoroutineScope()
+    val contact by rememberLoad(repo, contactId) { contact(contactId) }
+    val messages by rememberLoad(repo, contactId) { messages(contactId) }
+    val path by rememberLoad(repo, contactId) { lastPath(contactId) }
+    val connection by repo.connection.collectAsState()
+    val net by repo.net.collectAsState()
+    var draft by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    val list = messages?.getOrNull().orEmpty()
+    val c = contact?.getOrNull()
+    val listState = rememberLazyListState()
+
+    // Read receipts go out for whatever is on screen, and we follow new messages.
+    LaunchedEffect(list.size, list.lastOrNull()?.id) {
+        if (list.any { !it.outgoing && it.status != MessageStatus.READ }) {
+            runCatching { repo.io { markRead(contactId) } }
+        }
+        if (list.isNotEmpty()) listState.animateScrollToItem(0)
+    }
+
+    fun send() {
+        val text = draft.trim()
+        if (text.isEmpty()) return
+        draft = ""
+        scope.launch {
+            runCatching { repo.io { sendText(contactId, text) } }
+                .onSuccess { repo.refresh() }
+                .onFailure { error = it.userMessage(); draft = text }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().imePadding()) {
+        // Header
+        Row(
+            Modifier.fillMaxWidth().background(Mesh.Surface).statusBarsPadding().padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            BackButton("Back to chats") { nav.popBackStack() }
+            Avatar(contactId, c?.displayName ?: "", 40.dp)
+            Column(
+                Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).clickable { nav.navigate(Routes.contact(contactId)) }
+                    .padding(start = 6.dp, top = 2.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(c?.displayName ?: "", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Subtitle(c, path?.getOrNull())
+            }
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "Conversation options", tint = Mesh.Ink)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Safety number") }, onClick = { menu = false; nav.navigate(Routes.safety(contactId)) })
+                    DropdownMenuItem(text = { Text("Contact info") }, onClick = { menu = false; nav.navigate(Routes.contact(contactId)) })
+                }
+            }
+        }
+        HorizontalDivider(color = Mesh.Line)
+
+        val queued = list.count { it.outgoing && it.status == MessageStatus.QUEUED }
+        val offline = net == NetKind.NONE || connection?.online == false || connection?.nodesConnected == 0u
+        if (offline && queued > 0) {
+            Row(
+                Modifier.fillMaxWidth().background(Mesh.OfflineBar).padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Outlined.WifiOff, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Text(
+                    "You're offline · $queued message${if (queued == 1) "" else "s"} waiting to send",
+                    color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { repo.onNetworkChanged(net) }) {
+                    Text("Retry", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
+            state = listState,
+            reverseLayout = true,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (queued > 0) {
+                item(key = "queued-note") {
+                    Text(
+                        "Queued messages send automatically when you reconnect, either directly or through ${c?.displayName ?: "their"}'s mailbox.",
+                        fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 18.sp,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 8.dp),
+                    )
+                }
+            }
+            val reversed = list.asReversed()
+            items(reversed.size, key = { reversed[it].id }) { i ->
+                val m = reversed[i]
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val older = reversed.getOrNull(i + 1)
+                    if (older == null || dayLabel(older.sentAtMs.toLong()) != dayLabel(m.sentAtMs.toLong())) {
+                        Text(
+                            dayLabel(m.sentAtMs.toLong()), fontSize = 12.sp, color = Mesh.Muted2,
+                            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                    Bubble(m, c?.displayName ?: "")
+                }
+            }
+            if (messages != null && list.isEmpty()) {
+                item {
+                    Text(
+                        "Messages are end-to-end encrypted. Say hello.",
+                        color = Mesh.Muted, fontSize = 13.sp, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    )
+                }
+            }
+        }
+
+        error?.let {
+            Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        }
+        HorizontalDivider(color = Mesh.Line)
+        Row(
+            Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val blocked = c?.status == org.mesh.ffi.ContactStatus.BLOCKED
+            TextField(
+                value = draft,
+                onValueChange = { draft = it; error = null },
+                enabled = !blocked,
+                placeholder = { Text(if (blocked) "You blocked this contact" else if (offline) "Message (sends when online)" else "Message") },
+                modifier = Modifier.weight(1f).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
+                shape = RoundedCornerShape(22.dp),
+                maxLines = 5,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Mesh.Ground, unfocusedContainerColor = Mesh.Ground, disabledContainerColor = Mesh.Ground,
+                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
+                ),
+            )
+            IconButton(
+                onClick = ::send,
+                enabled = draft.isNotBlank() && !blocked,
+                modifier = Modifier.size(44.dp).clip(CircleShape).background(if (draft.isNotBlank()) Mesh.Teal else Mesh.Outline),
+            ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
+    if (c == null) return
+    val route = when (path) {
+        DeliveryPath.DIRECT -> "direct connection"
+        DeliveryPath.RELAY -> "via relay"
+        DeliveryPath.MAILBOX -> "via mailbox"
+        null -> null
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (c.verified) {
+            Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = Mesh.TealDark, modifier = Modifier.size(13.dp))
+        }
+        val text = listOfNotNull(if (c.verified) "Verified" else "Not verified", route).joinToString(" · ")
+        Text(text, fontSize = 12.sp, color = if (c.verified) Mesh.TealDark else Mesh.AmberInk)
+    }
+}
+
+@Composable
+private fun Bubble(m: MessageItem, name: String) {
+    val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
+    val queued = m.outgoing && m.status == MessageStatus.QUEUED
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (m.outgoing) Alignment.End else Alignment.Start) {
+        val shape = if (m.outgoing) RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp) else RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp)
+        val (bg, fg, meta) = when {
+            queued -> Triple(Mesh.QueuedBg, Mesh.Ink, Mesh.Muted)
+            m.outgoing -> Triple(Mesh.Teal, Color.White, Mesh.OnTealSoft)
+            else -> Triple(Mesh.Surface, Mesh.Ink, Mesh.Muted2)
+        }
+        val border = when {
+            queued -> BorderStroke(1.5.dp, Mesh.QueuedBorder)
+            !m.outgoing -> BorderStroke(1.dp, Mesh.Line)
+            else -> null
+        }
+        Column(
+            Modifier.widthIn(max = 300.dp).clip(shape).background(bg)
+                .then(if (border != null) Modifier.border(border, shape) else Modifier)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Text(m.text ?: "Photo or video (coming in a later version)", color = fg, fontSize = 15.sp, lineHeight = 21.sp)
+            Row(
+                Modifier.align(Alignment.End).padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val label = when {
+                    !m.outgoing -> time
+                    m.status == MessageStatus.QUEUED -> "Queued"
+                    m.status == MessageStatus.MAILBOX -> "$time · In $name's mailbox"
+                    m.status == MessageStatus.FAILED -> "$time · Not sent"
+                    else -> time
+                }
+                Text(label, fontSize = 11.sp, color = meta)
+                if (m.outgoing) StatusIcon(m.status, meta, if (queued) meta else Color.White)
+            }
+        }
+        if (m.outgoing && m.status == MessageStatus.FAILED) {
+            Row(
+                Modifier.padding(top = 2.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Mesh.Red, modifier = Modifier.size(14.dp))
+                Text("Couldn't reach $name or their mailbox in time", color = Mesh.Red, fontSize = 12.sp)
+            }
+        }
+    }
+}

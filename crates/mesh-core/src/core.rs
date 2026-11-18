@@ -434,6 +434,11 @@ impl MeshCore {
         self.inner.lock().me.as_ref().map(|m| m.ik.public())
     }
 
+    /// Our display name, if an identity exists.
+    pub fn display_name(&self) -> Option<String> {
+        self.inner.lock().me.as_ref().map(|m| m.display_name.clone())
+    }
+
     /// Add a community node (multiaddr) to put in our cards.
     pub fn add_node(&self, addr: &str) -> Result<i64> {
         Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)

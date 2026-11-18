@@ -1,0 +1,40 @@
+[package]
+name = "mesh-ffi"
+description = "UniFFI bindings over mesh-core for the Android app (PROTOCOL.md §10.1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+# cdylib: libmesh_ffi.so for Android (cargo-ndk); lib: tests and the bindgen bin.
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Only for generating the Kotlin bindings on the build host.
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+mesh-core.workspace = true
+mesh-net.workspace = true
+uniffi = "0.32.2"
+blake3.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+getrandom.workspace = true
+
+# Not `[lints] workspace = true`: the workspace forbids unsafe code, and the
+# UniFFI scaffolding macros expand to `unsafe extern "C"` functions. This
+# crate's own code still has no `unsafe`.
+[lints.clippy]
+all = { level = "warn", priority = -1 }

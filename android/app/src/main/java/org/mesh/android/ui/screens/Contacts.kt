@@ -1,0 +1,274 @@
+package org.mesh.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.Avatar
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.Notice
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactItem
+import org.mesh.ffi.ContactStatus
+
+/** Screen 9: contacts, with pending requests on top. */
+@Composable
+fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
+    val contacts by rememberLoad(repo) { contacts() }
+    val all = contacts?.getOrNull().orEmpty()
+    val requests = all.filter { it.status == ContactStatus.REQUEST }
+    val people = all.filter { it.status != ContactStatus.REQUEST }.sortedBy { it.displayName.lowercase() }
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize().statusBarsPadding()) {
+            item {
+                Text(
+                    "Contacts", style = MaterialTheme.typography.headlineMedium,
+                    modifier = Modifier.padding(start = 20.dp, end = 16.dp, top = 20.dp, bottom = 12.dp),
+                )
+            }
+            items(requests, key = { "r${it.id}" }) { r ->
+                Row(
+                    Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(Mesh.AmberBg).clickable { nav.navigate(Routes.request(r.id)) }.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(Modifier.size(36.dp).background(Mesh.AmberBadge, CircleShape), contentAlignment = Alignment.Center) {
+                        Text(r.displayName.take(1).uppercase(), color = Color(0xFF6A3605), fontWeight = FontWeight.Bold)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Contact request", color = Color(0xFF6A3605), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text("${r.displayName} · added you", color = Color(0xFF6A3605), fontSize = 13.sp)
+                    }
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Color(0xFF6A3605))
+                }
+            }
+            item {
+                Text(
+                    "${people.size} contact${if (people.size == 1) "" else "s"}".uppercase(),
+                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+                    modifier = Modifier.padding(start = 20.dp, top = 12.dp, bottom = 4.dp),
+                )
+            }
+            items(people, key = { it.id }) { p ->
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable { nav.navigate(Routes.contact(p.id)) }
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Avatar(p.id, p.displayName, 44.dp)
+                    Text(p.displayName, fontWeight = FontWeight.Medium, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    VerifiedLabel(p)
+                }
+            }
+            item { Spacer(Modifier.height(96.dp)) }
+        }
+        FloatingActionButton(
+            onClick = { nav.navigate(Routes.ADD) },
+            containerColor = Mesh.Teal, contentColor = Color.White, shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).size(60.dp),
+        ) { Icon(Icons.Filled.Add, contentDescription = "Add contact", modifier = Modifier.size(26.dp)) }
+    }
+}
+
+@Composable
+private fun VerifiedLabel(p: ContactItem) {
+    when {
+        p.status == ContactStatus.BLOCKED -> Text("Blocked", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Red)
+        p.verified -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = Mesh.TealDark, modifier = Modifier.size(14.dp))
+            Text("Verified", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.TealDark)
+        }
+        else -> Text("Not verified", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.AmberInk)
+    }
+}
+
+/** Screen 8: someone added us; nothing of theirs shows until we accept. */
+@Composable
+fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
+    val scope = rememberCoroutineScope()
+    val contact by rememberLoad(repo, id) { contact(id) }
+    val messages by rememberLoad(repo, id) { messages(id) }
+    var reveal by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val c = contact?.getOrNull() ?: return
+
+    fun act(block: suspend () -> Unit) = scope.launch {
+        runCatching { block() }.onFailure { error = it.userMessage() }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Contact request", style = MaterialTheme.typography.headlineSmall)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Avatar(c.id, c.displayName, 80.dp)
+                Text(c.displayName, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 22.sp)
+                Text("ID ${c.shortId}", fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Muted)
+                Row(
+                    Modifier.clip(RoundedCornerShape(10.dp)).background(Mesh.AmberBg).padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = Mesh.AmberInk, modifier = Modifier.size(14.dp))
+                    Text("Not verified · added you with your code", color = Mesh.AmberInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            val first = messages?.getOrNull()?.firstOrNull { !it.outgoing }
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(18.dp)).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("THEIR FIRST MESSAGE", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp)
+                when {
+                    first == null -> Text("No message yet.", fontSize = 15.sp, color = Mesh.Muted)
+                    reveal -> Text(first.text ?: "Photo or video", fontSize = 15.sp, color = Mesh.Ink)
+                    else -> {
+                        Text("Hidden until you accept. Opening it won't tell ${c.displayName} you've seen it.", fontSize = 15.sp, color = Mesh.Muted, lineHeight = 22.sp)
+                        TextButton(onClick = { reveal = true }) { Text("Show message", color = Mesh.Teal, fontWeight = FontWeight.SemiBold) }
+                    }
+                }
+            }
+            Notice(Mesh.LineSoft, Mesh.Ink2) {
+                Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("If you don't know ${c.displayName}, block them. They aren't told.", fontSize = 13.sp, lineHeight = 19.sp)
+            }
+            error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
+        }
+        Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            PrimaryButton("Accept", {
+                act {
+                    repo.io { acceptContact(id) }
+                    repo.refresh()
+                    nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) }
+                }
+            })
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SecondaryButton("Verify first", { nav.navigate(Routes.safety(id)) }, Modifier.weight(1f))
+                SecondaryButton("Block", {
+                    act { repo.io { blockContact(id) }; repo.refresh(); nav.popBackStack() }
+                }, Modifier.weight(1f), danger = true)
+            }
+        }
+    }
+}
+
+/** Screen 12: contact info and block. */
+@Composable
+fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
+    val scope = rememberCoroutineScope()
+    val contact by rememberLoad(repo, id) { contact(id) }
+    var confirm by remember { mutableStateOf(false) }
+    val c = contact?.getOrNull() ?: return
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState())) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp)) { BackButton("Back to conversation") { nav.popBackStack() } }
+        Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Avatar(c.id, c.displayName, 84.dp)
+            Text(c.displayName, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 24.sp, modifier = Modifier.padding(top = 4.dp))
+            Text("ID ${c.shortId}", fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Muted)
+            VerifiedLabel(c)
+        }
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { nav.navigate(Routes.safety(id)) }.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = Mesh.Ink2, modifier = Modifier.size(20.dp))
+                    Text("Safety number", fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Mesh.Muted)
+                }
+                HorizontalDivider(color = Mesh.LineSoft)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Text(
+                        "Messages with ${c.displayName} are end-to-end encrypted. Community nodes only ever hold scrambled envelopes.",
+                        fontSize = 13.sp, color = Mesh.Muted, lineHeight = 19.sp,
+                    )
+                }
+            }
+            if (c.status != ContactStatus.BLOCKED) {
+                SecondaryButton("Block ${c.displayName}", { confirm = true }, danger = true)
+                Text(
+                    "Blocking drops their inboxes on your mailbox nodes, so their messages are refused. They aren't told.",
+                    fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 17.sp, modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Text("You blocked ${c.displayName}.", color = Mesh.Red, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
+    if (confirm) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Block ${c.displayName}?") },
+            text = { Text("You won't get their messages any more. This can't be undone yet.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = false
+                    scope.launch { runCatching { repo.io { blockContact(id) } }; repo.refresh(); nav.popBackStack(Routes.CHATS, false) }
+                }) { Text("Block", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
