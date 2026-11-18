@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,7 +35,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,11 +51,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NetKind
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.BackButton
@@ -62,6 +68,7 @@ import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.DeliveryPath
+import org.mesh.ffi.NodeStatus
 
 /** Screen 5: safety number (§4.3). */
 @Composable
@@ -140,14 +147,23 @@ private fun Route(label: String, active: Boolean, state: String) {
 }
 
 /**
- * A minimal screen 6: the community nodes this phone uses. Live stats and the
- * full design arrive in P7; P4 needs a way to add the first node.
+ * Screen 6: how this phone is connected, the community nodes it uses with
+ * their live state, adding a node by code or QR, and auto-download rules.
  */
 @Composable
 fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
     val scope = rememberCoroutineScope()
-    val nodes by rememberLoad(repo) { nodes() }
+    val version by repo.version.collectAsState()
     val connection by repo.connection.collectAsState()
+    val net by repo.net.collectAsState()
+    // Live: poll while the screen is visible, and on every core event.
+    var nodes by remember { mutableStateOf<List<NodeStatus>?>(null) }
+    LaunchedEffect(version) {
+        while (true) {
+            nodes = runCatching { repo.io { nodeStatuses() } }.getOrNull() ?: nodes
+            delay(3_000)
+        }
+    }
     var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -174,6 +190,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
                 Stat("Status", if (c.online) "Online" else "Offline")
                 HorizontalDivider(color = Mesh.LineSoft)
+                Stat("Phone network", when (net) { NetKind.WIFI -> "Wi-Fi"; NetKind.MOBILE -> "Mobile data"; NetKind.OTHER -> "Connected"; NetKind.NONE -> "None" })
+                HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Nodes connected", "${c.nodesConnected} of ${c.nodes}")
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Relay reservations", "${c.relays}")
@@ -187,20 +205,33 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             "COMMUNITY NODES", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
             modifier = Modifier.padding(start = 20.dp, top = 24.dp, bottom = 8.dp),
         )
-        val list = nodes?.getOrNull().orEmpty()
+        val list = nodes.orEmpty()
         if (list.isEmpty()) {
             Text(
                 "Mesh needs at least one community node. It holds your mailbox while your phone is off, and helps phones find each other. It only ever sees scrambled data.",
                 fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 20.dp),
             )
         }
-        list.forEach { n ->
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(n.addr, fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Ink2, modifier = Modifier.weight(1f), maxLines = 2)
-                IconButton(onClick = {
-                    scope.launch { runCatching { repo.client.removeNode(n.id) }; repo.refresh() }
-                }) { Icon(Icons.Outlined.Delete, contentDescription = "Remove node", tint = Mesh.Muted) }
-            }
+        var removing by remember { mutableStateOf<NodeStatus?>(null) }
+        list.forEach { n -> NodeRow(n, online = connection?.online == true) { removing = n } }
+        removing?.let { n ->
+            AlertDialog(
+                onDismissRequest = { removing = null },
+                title = { Text("Remove this node?") },
+                text = {
+                    Text(
+                        if (n.inboxes > 0u) "${n.inboxes} of your contacts reach your mailbox through it. They will fall back to your other nodes, or to reaching you directly."
+                        else "Mesh will stop using it.",
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        removing = null
+                        scope.launch { runCatching { repo.client.removeNode(n.id) }; repo.refresh() }
+                    }) { Text("Remove", color = Mesh.Red) }
+                },
+                dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel", color = Mesh.Muted) } },
+            )
         }
         Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(
@@ -255,6 +286,41 @@ private fun RuleRow(label: String, value: AutoDownload, onChange: (AutoDownload)
             }
         }
     }
+}
+
+/** One community node and what it is doing for us right now. */
+@Composable
+private fun NodeRow(n: NodeStatus, online: Boolean, onRemove: () -> Unit) {
+    val (dot, state) = when {
+        !online -> Mesh.Outline to "Offline"
+        n.connected && n.relayed -> Mesh.Teal to "Connected through a relay"
+        n.connected -> Mesh.Teal to "Connected"
+        else -> Mesh.AmberInk to "Connecting…"
+    }
+    val roles = buildList {
+        if (n.mailbox) add("mailbox") else if (online) add("mailbox pending")
+        if (n.push) add("push")
+        if (n.inboxes > 0u) add("${n.inboxes} ${if (n.inboxes == 1u) "inbox" else "inboxes"}")
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(10.dp).background(dot, CircleShape))
+        Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(nodeHost(n.addr), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                (listOf(state) + roles).joinToString(" · "),
+                fontSize = 13.sp, color = Mesh.Muted,
+            )
+            Text(n.addr, fontFamily = Mesh.Mono, fontSize = 11.sp, color = Mesh.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconButton(onClick = onRemove) { Icon(Icons.Outlined.Delete, contentDescription = "Remove node", tint = Mesh.Muted) }
+    }
+}
+
+/** `/ip4/203.0.113.7/udp/4001/…` → `203.0.113.7`; `/dns4/node.example/…` → `node.example`. */
+private fun nodeHost(addr: String): String {
+    val parts = addr.split('/').filter { it.isNotEmpty() }
+    val i = parts.indexOfFirst { it in setOf("ip4", "ip6", "dns", "dns4", "dns6") }
+    return if (i >= 0 && i + 1 < parts.size) parts[i + 1] else addr.take(24)
 }
 
 @Composable

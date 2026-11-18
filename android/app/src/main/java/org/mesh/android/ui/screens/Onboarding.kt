@@ -118,8 +118,11 @@ fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit) {
             }
         } else {
             PrimaryButton("Create my identity", ::create, enabled = name.isNotBlank())
+            RestoreFromBackup(repo) {
+                MeshService.start(context)
+                onDone()
+            }
         }
-        // "Restore from backup" (screen 1) arrives with encrypted backups in P7.
     }
 }
 

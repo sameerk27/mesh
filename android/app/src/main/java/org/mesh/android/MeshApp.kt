@@ -32,6 +32,7 @@ class MeshApp : Application() {
         }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
+                repo.lock.onForeground()
                 repo.uiVisible = true
                 repo.notifier.clearHidden()
                 handler.removeCallbacks(stopLater)
@@ -40,6 +41,7 @@ class MeshApp : Application() {
             }
 
             override fun onStop(owner: LifecycleOwner) {
+                repo.lock.onBackground()
                 repo.uiVisible = false
                 // Grace period so a quick trip to another app (share sheet,
                 // camera permission) doesn't drop the connection.

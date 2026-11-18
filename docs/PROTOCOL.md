@@ -381,8 +381,18 @@ A random key per file means the same photo sent twice produces different chunk I
 - **SQLCipher** database through `rusqlite` with the `bundled-sqlcipher` feature. It holds contacts, sessions (vodozemac pickles), messages, the outbox, and chunk state.
 - The DB key is 32 random bytes, **wrapped by an Android Keystore AES-256-GCM key** (StrongBox when available) and stored in app-private storage. The Rust core never sees the Keystore key; Kotlin unwraps the DB key at startup and passes it across UniFFI.
 - Media chunks are stored still encrypted with their `file_key`. Decrypted files are written to app-private cache only when shown, or exported when the user saves them.
-- Optional app lock (biometric) gates unwrapping the DB key.
-- **Backups:** Android auto-backup is disabled for all of this. An encrypted export (passphrase → Argon2id) is a v2 feature.
+- Optional **app lock** (fingerprint, face or the device credential) covers the UI after a chosen time in the background, and sets `FLAG_SECURE` so chats stay out of recents and screenshots. It does **not** gate unwrapping the DB key: background wake-ups (§7.5) must decrypt and store messages while the phone is locked in a pocket, which a user-authentication-bound Keystore key would prevent. The DB key stays bound to this device's Keystore.
+- **Backups:** Android auto-backup is disabled for all of this. Instead the user can export an **encrypted backup** (P7):
+
+  ```text
+  "MESHBAK1" | m_kib u32 | t u32 | p u32 | salt[16] | nonce[24] | AEAD(K, nonce, aad = all before) of (backup_key[32] ‖ BLAKE3(db)[32]) | db
+  K   = Argon2id(passphrase, salt, m_kib, t, p)        defaults 64 MiB, 3 passes, 1 lane
+  db  = SQLCipher copy of the whole database (sqlcipher_export) keyed with the random backup_key
+  ```
+
+  Restore checks the hash before opening anything, refuses KDF parameters above 1 GiB / 16 passes / 8 lanes, then re-keys the copy under the new device's Keystore-wrapped key. It runs only on a fresh install. It drops the old phone's push endpoint and marks every mailbox account for re-registration. Media chunks are left out unless the user asks for them.
+
+  **Restoring rolls the Olm sessions back** to when the backup was made. Messages received afterwards still decrypt, since the receiving chain moves forward. But a message sent before hearing from a contact again reuses a sending-chain position that contact has already seen, and the contact can't decrypt it. Backups are therefore for moving phones (restore once, on the new phone, and stop using the old one), not for keeping two devices in sync. This is listed for the external review (§11, weakness 6).
 
 ---
 
@@ -448,6 +458,23 @@ From Android 14, every foreground service must declare a type. None of them fits
 3. Fallback-key first messages have weaker replay protection (§5.2).
 4. No post-quantum protection.
 5. The sealed-sender scheme and the rest of this design are **unreviewed**. Get an external review before calling this secure.
+6. A restored backup rolls Olm sessions back (§9). The first message to a contact after a restore may not decrypt until that contact writes first.
+7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
+
+### 11.1 Node abuse limits (P7)
+
+All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has a test in `mesh-node` or `mesh-net`.
+
+| Abuse | Limit |
+|---|---|
+| Minting accounts to multiply the storage quota | New accounts per source IP per hour [20]; node-wide disk budget for envelopes + chunks [16 GiB, `--storage-gib`] |
+| Flooding an inbox / probing for inbox IDs | Deposits per inbox per minute [120] and per IP per minute [600]; unknown IDs count too |
+| Draining one-time keys | Claims per inbox per hour [10] and per IP per hour [120] |
+| Hammering signed operations | Signed requests per account per minute [1,200] |
+| Memory growth from random keys | Inbox IDs must be 32 bytes before any table sees them; each rate-limit table holds at most 100,000 keys between sweeps |
+| Connection floods | libp2p connection limits on nodes: 8,192 established inbound, 512 pending, 32 per peer; 512 direct inbound per IP (loose, for carrier NAT); 64 concurrent streams per protocol per connection |
+| Oversized frames | 1 MiB per frame, checked before allocation (§6.2) |
+| Replayed / stale signatures | ±5 min timestamp window; signature covers node, op and body hash (§7.3) |
 
 ---
 

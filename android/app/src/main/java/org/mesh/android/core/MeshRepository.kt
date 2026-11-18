@@ -73,6 +73,9 @@ class MeshRepository(context: Context) : EventListener {
     val settings = AppSettings(context)
     val notifier = Notifier(context, settings)
 
+    /** App lock (screen 14). */
+    val lock = AppLock(context)
+
     /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
     @Volatile var uiVisible = false
 
@@ -148,6 +151,38 @@ class MeshRepository(context: Context) : EventListener {
         Wake.schedulePeriodic(app)
         refresh()
         return me
+    }
+
+    /**
+     * Write an encrypted backup (screen 14) to a file the user picked. The
+     * core writes into the app cache first; the copy is deleted afterwards.
+     */
+    suspend fun exportBackup(dest: Uri, passphrase: String, media: Boolean) = withContext(Dispatchers.IO) {
+        val tmp = File(app.cacheDir, "backup-${System.nanoTime()}.meshbackup")
+        try {
+            client.exportBackup(tmp.absolutePath, passphrase, media)
+            val out = app.contentResolver.openOutputStream(dest, "wt") ?: error("could not write to the chosen file")
+            out.use { o -> tmp.inputStream().use { it.copyTo(o) } }
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Restore a backup on a fresh install (screen 1), then go online as that identity. */
+    suspend fun restoreBackup(src: Uri, passphrase: String): MyIdentity = withContext(Dispatchers.IO) {
+        val tmp = File(app.cacheDir, "restore-${System.nanoTime()}.meshbackup")
+        try {
+            val input = app.contentResolver.openInputStream(src) ?: error("could not read the chosen file")
+            input.use { i -> tmp.outputStream().use { i.copyTo(it) } }
+            val me = client.restoreBackup(tmp.absolutePath, passphrase)
+            _me.value = me
+            Wake.schedulePeriodic(app)
+            Push.refresh(app) // this phone's own endpoint, if push is set up
+            refresh()
+            me
+        } finally {
+            tmp.delete()
+        }
     }
 
     /**

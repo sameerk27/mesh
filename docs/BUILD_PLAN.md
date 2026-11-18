@@ -121,7 +121,7 @@ Sizes: S = 1–2 days, M = 3–5 days, L = 1–2 weeks (one developer).
 
 **Done when:** with the app swiped away, a message shows a notification within 60 seconds through UnifiedPush (ntfy).
 
-### P7 · Hardening (M6) · L
+### P7 · Hardening (M6) · L — see [P7_DEMO.md](P7_DEMO.md)
 | Task | Size |
 |---|---|
 | App lock (BiometricPrompt) + auto-lock timer (screen 14) | S |

@@ -57,7 +57,7 @@ import org.mesh.android.ui.theme.Mesh
 
 /**
  * Screen 13 (staying reachable: push, always connected, periodic check) and
- * screen 14 (notifications). App lock and backup join screen 14 in P7.
+ * screen 14 (notifications, app lock, encrypted backup).
  */
 @Composable
 fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
@@ -171,6 +171,12 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
                 hide,
             ) { repo.settings.setHidePreviews(it) }
         }
+
+        // ───── Screen 14: privacy and backup (P7) ─────
+        Heading("PRIVACY")
+        Card { AppLockSettings(repo) }
+        Heading("BACKUP")
+        Card { BackupSettings(repo) }
     }
 }
 
