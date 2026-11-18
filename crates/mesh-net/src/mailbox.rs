@@ -17,6 +17,9 @@ pub fn mailbox_op_parts(op: &mailbox_request::Op) -> (&'static str, Vec<u8>) {
         Op::List(m) => ("list", m.encode_to_vec()),
         Op::Fetch(m) => ("fetch", m.encode_to_vec()),
         Op::Delete(m) => ("delete", m.encode_to_vec()),
+        Op::PutChunk(m) => ("put_chunk", m.encode_to_vec()),
+        Op::GetChunk(m) => ("get_chunk", m.encode_to_vec()),
+        Op::DeleteChunks(m) => ("delete_chunks", m.encode_to_vec()),
     }
 }
 

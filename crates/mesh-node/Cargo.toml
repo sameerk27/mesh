@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 mesh-proto.workspace = true
 mesh-net.workspace = true
+mesh-crypto.workspace = true
 libp2p.workspace = true
 rusqlite.workspace = true
 getrandom.workspace = true
@@ -19,7 +20,6 @@ clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 
 [dev-dependencies]
-mesh-crypto.workspace = true
 tempfile.workspace = true
 
 [lints]

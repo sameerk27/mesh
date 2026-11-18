@@ -10,7 +10,8 @@ use std::time::Duration;
 use libp2p::PeerId;
 use mesh_net::mailbox::{verify_keys, verify_mailbox};
 use mesh_proto::{
-    Envelope, KeyUpdate, KeysRequest, KeysResponse, MailboxItem, MailboxRequest, MailboxResponse, MbxStatus, Message,
+    Envelope, KeyUpdate, KeysRequest, KeysResponse, MailboxItem, MailboxRequest, MailboxResponse, MbxPutChunk, MbxStatus,
+    Message,
     PROTOCOL_VERSION, SignedOneTimeKey, keys_request, mailbox_request,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -32,6 +33,12 @@ pub struct Quotas {
     pub deposits_per_ip_per_min: u32,
     /// Key claims per inbox per hour (stops one contact draining the bundle).
     pub claims_per_inbox_per_hour: u32,
+    /// Media chunk storage per account (§7.3: 512 MiB).
+    pub max_chunk_bytes: u64,
+    /// How long uploaded chunks are kept (§7.3: 7 days).
+    pub chunk_ttl: Duration,
+    /// Chunk uploads per source IP per minute (a 25 MB video is ~400 chunks).
+    pub chunk_puts_per_ip_per_min: u32,
 }
 
 impl Default for Quotas {
@@ -47,6 +54,9 @@ impl Default for Quotas {
             deposits_per_inbox_per_min: 120,
             deposits_per_ip_per_min: 600,
             claims_per_inbox_per_hour: 10,
+            max_chunk_bytes: 512 * 1024 * 1024,
+            chunk_ttl: Duration::from_secs(7 * 86_400),
+            chunk_puts_per_ip_per_min: 3000,
         }
     }
 }
@@ -80,6 +90,17 @@ CREATE TABLE IF NOT EXISTS one_time_keys (
     signature       BLOB    NOT NULL,
     UNIQUE (mok, key)
 );
+-- §8.3 chunk store: ciphertext chunks uploaded into one of an account's inboxes.
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id        BLOB    PRIMARY KEY,       -- BLAKE3(data)
+    mok             BLOB    NOT NULL REFERENCES accounts(mok) ON DELETE CASCADE,
+    inbox_id        BLOB    NOT NULL REFERENCES inboxes(inbox_id) ON DELETE CASCADE,
+    data            BLOB    NOT NULL,
+    size            INTEGER NOT NULL,
+    stored_at       INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS chunks_by_mok ON chunks(mok);
+CREATE INDEX IF NOT EXISTS chunks_by_age ON chunks(stored_at);
 CREATE TABLE IF NOT EXISTS fallback_keys (
     mok             BLOB    PRIMARY KEY REFERENCES accounts(mok) ON DELETE CASCADE,
     key_update      BLOB    NOT NULL
@@ -124,6 +145,7 @@ pub struct Service {
     per_inbox: Windows<Vec<u8>>,
     per_ip: Windows<IpAddr>,
     claims: Windows<Vec<u8>>,
+    chunk_puts: Windows<IpAddr>,
 }
 
 fn resp(status: MbxStatus, error: &str) -> MailboxResponse {
@@ -159,6 +181,7 @@ impl Service {
             per_inbox: Windows::default(),
             per_ip: Windows::default(),
             claims: Windows::default(),
+            chunk_puts: Windows::default(),
         })
     }
 
@@ -189,6 +212,9 @@ impl Service {
         let Some(op) = req.op.as_ref() else { return Ok(resp(MbxStatus::MbxBadRequest, "no op")) };
         if let Op::Deposit(d) = op {
             return self.deposit(&d.inbox_id, &d.envelope, ip, now);
+        }
+        if let Op::PutChunk(c) = op {
+            return self.put_chunk(c, ip, now);
         }
         let Some(mok) = verify_mailbox(&req, &self.node, now) else {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad signature or clock"));
@@ -291,7 +317,25 @@ impl Service {
                 tx.commit()?;
                 ok()
             }
-            Op::Register(_) | Op::Deposit(_) => unreachable!("handled above"),
+            Op::GetChunk(g) => {
+                let chunk: Option<Vec<u8>> = self
+                    .conn
+                    .query_row("SELECT data FROM chunks WHERE chunk_id = ?1 AND mok = ?2", params![g.chunk_id, mok], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                // Not stored (yet): OK with no bytes, so the client retries later.
+                MailboxResponse { status: MbxStatus::MbxOk as i32, chunk: chunk.unwrap_or_default(), ..Default::default() }
+            }
+            Op::DeleteChunks(d) => {
+                let tx = self.conn.transaction()?;
+                for id in d.chunk_ids.iter().take(self.quotas.list_limit as usize) {
+                    tx.execute("DELETE FROM chunks WHERE chunk_id = ?1 AND mok = ?2", params![id, mok])?;
+                }
+                tx.commit()?;
+                ok()
+            }
+            Op::Register(_) | Op::Deposit(_) | Op::PutChunk(_) => unreachable!("handled above"),
         })
     }
 
@@ -323,6 +367,44 @@ impl Service {
         self.conn.execute(
             "INSERT INTO envelopes (mok, inbox_id, data, size, deposited_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![mok, inbox_id, envelope, envelope.len() as i64, now],
+        )?;
+        Ok(ok())
+    }
+
+    /// §8.3: store one ciphertext chunk for an inbox, authorised by its deposit token.
+    fn put_chunk(&mut self, c: &MbxPutChunk, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<MailboxResponse> {
+        if c.data.len() > mesh_crypto::CHUNK_SIZE + 16 {
+            return Ok(resp(MbxStatus::MbxQuota, "chunk too large"));
+        }
+        if c.chunk_id.len() != 32 || mesh_crypto::chunk_id(&c.data).as_slice() != c.chunk_id.as_slice() {
+            return Ok(resp(MbxStatus::MbxBadRequest, "chunk id is not BLAKE3(data)"));
+        }
+        if !mesh_crypto::verify_chunk_deposit_token(&c.inbox_id, &c.chunk_id, &c.token) {
+            return Ok(resp(MbxStatus::MbxUnauthorized, "bad deposit token"));
+        }
+        if let Some(ip) = ip
+            && !self.chunk_puts.hit(ip, now, 60, self.quotas.chunk_puts_per_ip_per_min) {
+                return Ok(resp(MbxStatus::MbxRateLimited, "too many chunk uploads from this address"));
+            }
+        let Some(mok) = self.inbox_owner(&c.inbox_id)? else {
+            return Ok(resp(MbxStatus::MbxNoSuchInbox, "no such inbox"));
+        };
+        let owner: Option<Vec<u8>> =
+            self.conn.query_row("SELECT mok FROM chunks WHERE chunk_id = ?1", [&c.chunk_id], |r| r.get(0)).optional()?;
+        match owner {
+            // A resumed upload may send a chunk twice.
+            Some(o) if o == mok => return Ok(ok()),
+            Some(_) => return Ok(resp(MbxStatus::MbxBadRequest, "chunk id taken")),
+            None => {}
+        }
+        let used: u64 =
+            self.conn.query_row("SELECT coalesce(sum(size), 0) FROM chunks WHERE mok = ?1", [&mok], |r| r.get(0))?;
+        if used + c.data.len() as u64 > self.quotas.max_chunk_bytes {
+            return Ok(resp(MbxStatus::MbxQuota, "chunk store full"));
+        }
+        self.conn.execute(
+            "INSERT INTO chunks (chunk_id, mok, inbox_id, data, size, stored_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![c.chunk_id, mok, c.inbox_id, c.data, c.data.len() as i64, now],
         )?;
         Ok(ok())
     }
@@ -408,13 +490,16 @@ impl Service {
         }
     }
 
-    /// Drop envelopes past their TTL and stale rate-limit windows.
+    /// Drop envelopes and chunks past their TTL, and stale rate-limit windows.
     pub fn expire(&mut self, now: u64) -> rusqlite::Result<usize> {
         let cutoff = now.saturating_sub(self.quotas.envelope_ttl.as_secs());
+        let chunk_cutoff = now.saturating_sub(self.quotas.chunk_ttl.as_secs());
         self.per_inbox.prune(now, 60);
         self.per_ip.prune(now, 60);
         self.claims.prune(now, 3600);
-        self.conn.execute("DELETE FROM envelopes WHERE deposited_at < ?1", [cutoff as i64])
+        self.chunk_puts.prune(now, 60);
+        let n = self.conn.execute("DELETE FROM envelopes WHERE deposited_at < ?1", [cutoff as i64])?;
+        Ok(n + self.conn.execute("DELETE FROM chunks WHERE stored_at < ?1", [chunk_cutoff as i64])?)
     }
 }
 
@@ -425,7 +510,8 @@ mod tests {
     use mesh_crypto::{IdentityKey, MailboxKey, sign_key_update, sign_one_time_key, verify_one_time_key};
     use mesh_net::mailbox::{signed_keys_request, signed_mailbox_request};
     use mesh_proto::{
-        KeysClaim, KeysUpload, MbxCreateInbox, MbxDelete, MbxDeleteInbox, MbxDeposit, MbxFetch, MbxList, MbxRegister,
+        KeysClaim, KeysUpload, MbxCreateInbox, MbxDelete, MbxDeleteChunks, MbxDeleteInbox, MbxDeposit, MbxFetch,
+        MbxGetChunk, MbxList, MbxPutChunk, MbxRegister,
     };
     use mailbox_request::Op;
 
@@ -552,6 +638,102 @@ mod tests {
         let ids: Vec<u64> = call(&mut s, &node, &mok, Op::List(MbxList::default())).items.iter().map(|i| i.id).collect();
         let f = call(&mut s, &node, &mok, Op::Fetch(MbxFetch { ids }));
         assert_eq!((f.items.len(), f.more), (1, true));
+    }
+
+    fn put(s: &mut Service, inbox: &[u8], data: &[u8], ip: &str) -> MbxStatus {
+        let id = mesh_crypto::chunk_id(data);
+        let op = MbxPutChunk {
+            inbox_id: inbox.to_vec(),
+            chunk_id: id.to_vec(),
+            data: data.to_vec(),
+            token: mesh_crypto::chunk_deposit_token(inbox, &id).to_vec(),
+        };
+        s.mailbox(MailboxRequest { auth: None, op: Some(Op::PutChunk(op)) }, Some(ip.parse().unwrap()), NOW).status()
+    }
+
+    fn get(s: &mut Service, node: &PeerId, mok: &MailboxKey, data: &[u8]) -> MailboxResponse {
+        let id = mesh_crypto::chunk_id(data).to_vec();
+        call(s, node, mok, Op::GetChunk(MbxGetChunk { chunk_id: id }))
+    }
+
+    #[test]
+    fn chunk_store_put_get_delete() {
+        let (mut s, node, mok) = setup();
+        let data = vec![7u8; 1000];
+        assert_eq!(put(&mut s, &[1; 32], &data, "10.0.0.1"), MbxStatus::MbxNoSuchInbox);
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        assert_eq!(put(&mut s, &[1; 32], &data, "10.0.0.1"), MbxStatus::MbxOk);
+        // Idempotent: a resumed upload may send a chunk twice.
+        assert_eq!(put(&mut s, &[1; 32], &data, "10.0.0.1"), MbxStatus::MbxOk);
+        let r = get(&mut s, &node, &mok, &data);
+        assert_eq!((r.status(), r.chunk.clone()), (MbxStatus::MbxOk, data.clone()));
+        // Missing chunk: OK with no bytes.
+        let r = get(&mut s, &node, &mok, b"other");
+        assert_eq!((r.status(), r.chunk.is_empty()), (MbxStatus::MbxOk, true));
+        // Another account can't read or delete it.
+        let eve = MailboxKey::generate();
+        call(&mut s, &node, &eve, Op::Register(MbxRegister::default()));
+        assert!(get(&mut s, &node, &eve, &data).chunk.is_empty());
+        let ids = vec![mesh_crypto::chunk_id(&data).to_vec()];
+        call(&mut s, &node, &eve, Op::DeleteChunks(MbxDeleteChunks { chunk_ids: ids.clone() }));
+        assert_eq!(get(&mut s, &node, &mok, &data).chunk, data);
+        // Unsigned reads are refused.
+        let unsigned = MailboxRequest { auth: None, op: Some(Op::GetChunk(MbxGetChunk { chunk_id: ids[0].clone() })) };
+        assert_eq!(s.mailbox(unsigned, None, NOW).status(), MbxStatus::MbxUnauthorized);
+        call(&mut s, &node, &mok, Op::DeleteChunks(MbxDeleteChunks { chunk_ids: ids }));
+        assert!(get(&mut s, &node, &mok, &data).chunk.is_empty());
+        // Deleting the inbox (blocking) drops its chunks too.
+        assert_eq!(put(&mut s, &[1; 32], &data, "10.0.0.1"), MbxStatus::MbxOk);
+        call(&mut s, &node, &mok, Op::DeleteInbox(MbxDeleteInbox { inbox_id: vec![1; 32] }));
+        assert!(get(&mut s, &node, &mok, &data).chunk.is_empty());
+    }
+
+    #[test]
+    fn chunk_put_checks_token_hash_size_and_quota() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { max_chunk_bytes: 2500, chunk_puts_per_ip_per_min: 6, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let mok = MailboxKey::generate();
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        let data = vec![3u8; 1000];
+        let id = mesh_crypto::chunk_id(&data).to_vec();
+        let req = |op: MbxPutChunk| MailboxRequest { auth: None, op: Some(Op::PutChunk(op)) };
+        let good = MbxPutChunk {
+            inbox_id: vec![1; 32],
+            chunk_id: id.clone(),
+            data: data.clone(),
+            token: mesh_crypto::chunk_deposit_token(&[1; 32], &id).to_vec(),
+        };
+        // A token for another chunk is refused.
+        let mut bad = good.clone();
+        bad.token = mesh_crypto::chunk_deposit_token(&[1; 32], &[0; 32]).to_vec();
+        assert_eq!(s.mailbox(req(bad), None, NOW).status(), MbxStatus::MbxUnauthorized);
+        // Data that doesn't hash to the id is refused.
+        let mut bad = good.clone();
+        bad.data[0] ^= 1;
+        assert_eq!(s.mailbox(req(bad), None, NOW).status(), MbxStatus::MbxBadRequest);
+        // Too large for one chunk.
+        let big = vec![0u8; mesh_crypto::CHUNK_SIZE + 17];
+        assert_eq!(put(&mut s, &[1; 32], &big, "10.0.0.2"), MbxStatus::MbxQuota);
+        // Quota: two of 1000 bytes fit, a third doesn't.
+        assert_eq!(s.mailbox(req(good), None, NOW).status(), MbxStatus::MbxOk);
+        assert_eq!(put(&mut s, &[1; 32], &[4u8; 1000], "10.0.0.3"), MbxStatus::MbxOk);
+        assert_eq!(put(&mut s, &[1; 32], &[5u8; 1000], "10.0.0.3"), MbxStatus::MbxQuota);
+        // Per-IP rate limit: 6 per minute.
+        for i in 0..6u8 {
+            put(&mut s, &[1; 32], &[i; 10], "10.0.0.9");
+        }
+        assert_eq!(put(&mut s, &[1; 32], &[42u8; 10], "10.0.0.9"), MbxStatus::MbxRateLimited);
+    }
+
+    #[test]
+    fn chunks_expire_after_their_ttl() {
+        let (mut s, node, mok) = setup();
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        assert_eq!(put(&mut s, &[1; 32], b"chunk", "10.0.0.1"), MbxStatus::MbxOk);
+        assert_eq!(s.expire(NOW + 6 * 86_400).unwrap(), 0);
+        assert_eq!(s.expire(NOW + 8 * 86_400).unwrap(), 1);
+        assert!(get(&mut s, &node, &mok, b"chunk").chunk.is_empty());
     }
 
     #[test]

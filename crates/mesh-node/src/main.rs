@@ -40,6 +40,12 @@ struct Args {
     /// Days an undelivered envelope is kept (§7.3).
     #[arg(long, default_value_t = 30)]
     ttl_days: u64,
+    /// Media chunk storage per account, in MiB (§7.3).
+    #[arg(long, default_value_t = 512)]
+    chunk_quota_mib: u64,
+    /// Days uploaded media chunks are kept (§7.3).
+    #[arg(long, default_value_t = 7)]
+    chunk_ttl_days: u64,
 }
 
 #[tokio::main]
@@ -63,6 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let quotas = Quotas {
         max_account_bytes: args.quota_mib * 1024 * 1024,
         envelope_ttl: Duration::from_secs(args.ttl_days * 86_400),
+        max_chunk_bytes: args.chunk_quota_mib * 1024 * 1024,
+        chunk_ttl: Duration::from_secs(args.chunk_ttl_days * 86_400),
         ..Quotas::default()
     };
     let node = mesh_node::start(NodeConfig { data_dir: args.data_dir, net, mailbox: !args.no_mailbox, quotas })?;

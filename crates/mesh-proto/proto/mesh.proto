@@ -180,6 +180,9 @@ message MailboxRequest {
     MbxList list = 14;
     MbxFetch fetch = 15;
     MbxDelete delete = 16;
+    MbxPutChunk put_chunk = 17;
+    MbxGetChunk get_chunk = 18;
+    MbxDeleteChunks delete_chunks = 19;
   }
 }
 
@@ -205,6 +208,22 @@ message MbxFetch {
 }
 message MbxDelete {
   repeated uint64 ids = 1;
+}
+
+// §8.3 chunk store. PutChunk needs no MOK: the deposit token
+// HMAC-SHA256(inbox_id, "mesh/chunk" || chunk_id) proves the uploader holds
+// the inbox ID. GetChunk and DeleteChunks are MOK-signed by the inbox owner.
+message MbxPutChunk {
+  bytes inbox_id = 1;
+  bytes chunk_id = 2;                 // BLAKE3(data); the node checks it
+  bytes data = 3;                     // ciphertext chunk, ≤ 64 KiB + tag
+  bytes token = 4;
+}
+message MbxGetChunk {
+  bytes chunk_id = 1;
+}
+message MbxDeleteChunks {
+  repeated bytes chunk_ids = 1;
 }
 
 enum MbxStatus {
@@ -233,6 +252,7 @@ message MailboxResponse {
   string error = 2;
   repeated MailboxItem items = 3;     // List and Fetch
   bool more = 4;                      // List was cut at the limit
+  bytes chunk = 5;                    // GetChunk
 }
 
 // ───────────── §7.4 /mesh/keys ─────────────

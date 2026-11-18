@@ -31,8 +31,8 @@ pub use locator::{
     locator_record_key, open_locator, seal_locator, sign_locator, verify_locator,
 };
 pub use mailbox::{
-    MAILBOX_CONTEXT, MAILBOX_SKEW_SECS, ONE_TIME_KEY_CONTEXT, sign_mailbox_request, sign_one_time_key,
-    verify_mailbox_request, verify_one_time_key,
+    MAILBOX_CONTEXT, MAILBOX_SKEW_SECS, ONE_TIME_KEY_CONTEXT, chunk_deposit_token, sign_mailbox_request,
+    sign_one_time_key, verify_chunk_deposit_token, verify_mailbox_request, verify_one_time_key,
 };
 pub use media::{
     CHUNK_SIZE, EncryptedMedia, chunk_count, chunk_id, decrypt_chunk, decrypt_media,

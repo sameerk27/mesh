@@ -6,7 +6,9 @@
 //! Binding the node's PeerId stops a request being replayed at another node;
 //! the timestamp window limits replay at the same node.
 
+use hmac::{Hmac, KeyInit, Mac};
 use mesh_proto::{MailboxAuth, SignedOneTimeKey};
+use sha2::Sha256;
 
 use crate::identity::{IdentityKey, MailboxKey, verify};
 use crate::util::array;
@@ -64,6 +66,24 @@ pub fn verify_one_time_key(ik_public: &[u8], otk: &SignedOneTimeKey) -> Result<[
     Ok(key)
 }
 
+/// Deposit token for a `PutChunk` into an inbox (§8.3):
+/// `HMAC-SHA256(inbox_id, "mesh/chunk" || chunk_id)`. Anyone who holds the
+/// inbox ID can compute it; it ties each upload to one chunk and one inbox.
+pub fn chunk_deposit_token(inbox_id: &[u8], chunk_id: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(inbox_id).expect("HMAC takes any key length");
+    mac.update(b"mesh/chunk");
+    mac.update(chunk_id);
+    mac.finalize().into_bytes().into()
+}
+
+/// Node side: check a deposit token in constant time.
+pub fn verify_chunk_deposit_token(inbox_id: &[u8], chunk_id: &[u8], token: &[u8]) -> bool {
+    let mut mac = Hmac::<Sha256>::new_from_slice(inbox_id).expect("HMAC takes any key length");
+    mac.update(b"mesh/chunk");
+    mac.update(chunk_id);
+    mac.verify_slice(token).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +131,15 @@ mod tests {
         let mut bad = otk;
         bad.key.push(0);
         assert!(verify_one_time_key(&ik.public(), &bad).is_err());
+    }
+
+    #[test]
+    fn chunk_deposit_token_binds_inbox_and_chunk() {
+        let t = chunk_deposit_token(&[1; 32], &[2; 32]);
+        assert!(verify_chunk_deposit_token(&[1; 32], &[2; 32], &t));
+        assert!(!verify_chunk_deposit_token(&[9; 32], &[2; 32], &t));
+        assert!(!verify_chunk_deposit_token(&[1; 32], &[3; 32], &t));
+        assert!(!verify_chunk_deposit_token(&[1; 32], &[2; 32], &t[..31]));
+        assert_ne!(t, chunk_deposit_token(&[1; 32], &[3; 32]));
     }
 }
