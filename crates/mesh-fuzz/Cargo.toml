@@ -1,0 +1,15 @@
+[package]
+name = "mesh-fuzz"
+description = "Fuzz target bodies for Mesh decoders and the envelope receive path (BUILD_PLAN P7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mesh-proto.workspace = true
+mesh-crypto.workspace = true
+
+[lints]
+workspace = true

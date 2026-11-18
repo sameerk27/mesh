@@ -1,0 +1,75 @@
+# cargo-fuzz crate (libFuzzer, nightly). Outside the workspace on purpose:
+# stable `cargo test --workspace` never builds libFuzzer. The target bodies
+# live in crates/mesh-fuzz, which CI also runs on stable (tests/smoke.rs).
+[package]
+name = "mesh-fuzz-targets"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mesh-fuzz = { path = "../crates/mesh-fuzz" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "proto_decode"
+path = "fuzz_targets/proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_open"
+path = "fuzz_targets/envelope_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "olm_decrypt"
+path = "fuzz_targets/olm_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payload_unpad"
+path = "fuzz_targets/payload_unpad.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contact_card_qr"
+path = "fuzz_targets/contact_card_qr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "locator_open"
+path = "fuzz_targets/locator_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "media_chunk"
+path = "fuzz_targets/media_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_auth"
+path = "fuzz_targets/mailbox_auth.rs"
+test = false
+doc = false
+bench = false
+
