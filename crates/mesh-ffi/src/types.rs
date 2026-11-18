@@ -1,6 +1,8 @@
 //! Records and enums that cross the FFI boundary, and their conversions.
 
-use mesh_core::{ContactRow, ContactState, CoreError, DeliveryStatus, MessageBody, MessageId, MessageView, Path};
+use mesh_core::{
+    ContactRow, ContactState, CoreError, DeliveryStatus, MediaStatus, MessageBody, MessageId, MessageView, Path, TransferState,
+};
 
 /// Errors Kotlin sees. `msg` is a human-readable English reason.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -39,13 +41,16 @@ impl From<CoreError> for MeshError {
             CoreError::NoIdentity => Self::NoIdentity { msg },
             CoreError::NoMailboxNode => Self::NoNode { msg },
             CoreError::NoSuchContact => Self::NotFound { msg },
-            CoreError::Store(_) => Self::Storage { msg },
+            CoreError::Store(_) | CoreError::Io(_) => Self::Storage { msg },
+            CoreError::NotMedia => Self::NotFound { msg },
             CoreError::Net(_) => Self::Network { msg },
             CoreError::Config(_) => Self::Internal { msg },
             CoreError::ContactNotAccepted
             | CoreError::ContactBlocked
             | CoreError::OwnCard
             | CoreError::NameTooLong
+            | CoreError::MediaTooLarge
+            | CoreError::MediaIncomplete
             | CoreError::Rejected(_)
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },
@@ -141,15 +146,58 @@ impl From<&ContactRow> for ContactItem {
     }
 }
 
+/// One direction of a media transfer (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TransferStatus {
+    /// Download: not asked for yet (tap to download). Upload: not needed.
+    Idle,
+    /// Moving, or waiting to retry.
+    Pending,
+    Done,
+    Failed,
+}
+
+impl From<TransferState> for TransferStatus {
+    fn from(s: TransferState) -> Self {
+        match s {
+            TransferState::Idle => Self::Idle,
+            TransferState::Pending => Self::Pending,
+            TransferState::Done => Self::Done,
+            TransferState::Failed => Self::Failed,
+        }
+    }
+}
+
+/// A photo, video or file message (screens 3, 10).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MediaItem {
+    pub mime: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u32,
+    /// ≤ 8 KiB WebP; may be empty.
+    pub thumbnail: Vec<u8>,
+    /// Incoming: tap-to-download state. Outgoing: always `Done`.
+    pub download: TransferStatus,
+    /// Outgoing: copy to the recipient's mailbox, when one was needed.
+    pub upload: TransferStatus,
+    /// Bytes on this device (download progress).
+    pub have_bytes: u64,
+    /// Bytes in the recipient's mailbox (upload progress).
+    pub uploaded_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MessageItem {
     /// 32 lowercase hex characters.
     pub id: String,
     pub contact: i64,
     pub outgoing: bool,
-    /// `None` for media (P5).
+    /// `None` for media.
     pub text: Option<String>,
     pub is_media: bool,
+    pub media: Option<MediaItem>,
     pub sent_at_ms: u64,
     pub received_at_ms: Option<u64>,
     pub status: MessageStatus,
@@ -157,16 +205,38 @@ pub struct MessageItem {
 
 impl From<&MessageView> for MessageItem {
     fn from(m: &MessageView) -> Self {
-        let (text, is_media) = match &m.body {
-            MessageBody::Text(t) => (Some(t.clone()), false),
-            MessageBody::Media(_) => (None, true),
+        let (text, media) = match &m.body {
+            MessageBody::Text(t) => (Some(t.clone()), None),
+            MessageBody::Media(x) => {
+                let st = m.media.unwrap_or(MediaStatus {
+                    download: TransferState::Idle,
+                    upload: TransferState::Idle,
+                    have_bytes: 0,
+                    uploaded_bytes: 0,
+                    total_bytes: x.plaintext_size,
+                });
+                let item = MediaItem {
+                    mime: x.mime.clone(),
+                    size: x.plaintext_size,
+                    width: x.width,
+                    height: x.height,
+                    duration_ms: x.duration_ms,
+                    thumbnail: x.thumbnail.clone(),
+                    download: st.download.into(),
+                    upload: st.upload.into(),
+                    have_bytes: st.have_bytes,
+                    uploaded_bytes: st.uploaded_bytes,
+                };
+                (None, Some(item))
+            }
         };
         Self {
             id: hex(&m.id),
             contact: m.contact,
             outgoing: m.outgoing,
             text,
-            is_media,
+            is_media: media.is_some(),
+            media,
             sent_at_ms: m.sent_at_ms,
             received_at_ms: m.received_at_ms,
             status: m.status.into(),

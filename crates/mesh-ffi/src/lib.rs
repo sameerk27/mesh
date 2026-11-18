@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MeshCore, Offline, Store};
+use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, Offline, Store};
 use mesh_net::{Multiaddr, peer_of};
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::error::RecvError;
@@ -36,6 +36,9 @@ pub trait EventListener: Send + Sync {
     fn on_status(&self, id: String, contact: i64, status: MessageStatus);
     /// Someone sent us their card; show screen 8.
     fn on_contact_request(&self, contact: i64, display_name: String);
+    /// Media bytes moved (§10.1). Throttled to a few per second; sent once
+    /// more when a transfer finishes or fails (then reload the message).
+    fn on_transfer_progress(&self, id: String, contact: i64, done: u64, total: u64);
     /// Events were dropped (the listener fell behind) or the session
     /// restarted: reload whatever is on screen.
     fn on_resync(&self);
@@ -167,6 +170,7 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::Message(m) => l.on_message(MessageItem::from(m.as_ref())),
         Event::Status { id, contact, status } => l.on_status(hex(&id), contact, status.into()),
         Event::ContactRequest { contact, display_name } => l.on_contact_request(contact, display_name),
+        Event::Transfer { id, contact, done, total } => l.on_transfer_progress(hex(&id), contact, done, total),
     }
 }
 
@@ -493,6 +497,56 @@ impl MeshClient {
         })
     }
 
+    /// Send a prepared photo, video or file (§8.1 is done in Kotlin: EXIF
+    /// stripped, scaled and re-encoded). The file is encrypted into the store
+    /// right away, so the caller may delete it afterwards. `thumbnail` is a
+    /// ≤ 8 KiB WebP shown before the download finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media(
+        &self,
+        contact: i64,
+        path: String,
+        mime: String,
+        width: u32,
+        height: u32,
+        duration_ms: u32,
+        thumbnail: Vec<u8>,
+    ) -> Result<MessageItem> {
+        self.run(move |s| async move {
+            let session = s.session()?;
+            // Encrypting 50 MB is CPU work: keep it off the async workers.
+            tokio::task::spawn_blocking(move || {
+                let core = session.core();
+                let meta = MediaMeta { width, height, duration_ms, thumbnail };
+                let id = core.send_media(contact, std::path::Path::new(&path), &mime, meta)?;
+                let m = core.message(&id)?.ok_or(CoreError::Rejected("message vanished"))?;
+                Ok(MessageItem::from(&m))
+            })
+            .await
+            .map_err(|e| MeshError::internal(e.to_string()))?
+        })
+        .await
+    }
+
+    /// Start (or retry) downloading an incoming media message.
+    pub fn download_media(&self, message_id: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.request_download(&id))
+    }
+
+    /// Decrypt a downloaded (or sent) media message to `dest_path`: the app's
+    /// cache dir to show it, or a user-chosen file to save it (§9).
+    pub async fn export_media(&self, message_id: String, dest_path: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.run(move |s| async move {
+            let session = s.session()?;
+            tokio::task::spawn_blocking(move || Ok(session.core().export_media(&id, std::path::Path::new(&dest_path))?))
+                .await
+                .map_err(|e| MeshError::internal(e.to_string()))?
+        })
+        .await
+    }
+
     /// Mark every incoming message in the conversation read and send a read receipt.
     pub fn mark_read(&self, contact: i64) -> Result<()> {
         self.core(|c| {
@@ -530,6 +584,9 @@ mod tests {
         }
         fn on_contact_request(&self, _: i64, name: String) {
             self.log.lock().unwrap().push(format!("request {name}"));
+        }
+        fn on_transfer_progress(&self, _: String, _: i64, done: u64, total: u64) {
+            self.log.lock().unwrap().push(format!("transfer {done}/{total}"));
         }
         fn on_resync(&self) {
             self.log.lock().unwrap().push("resync".into());
@@ -624,6 +681,23 @@ mod tests {
         assert_eq!(chats[0].last.as_ref().unwrap().id, sent.id);
         assert_eq!(chats[0].unread, 0);
         a.mark_read(bob.id).unwrap();
+
+        // Media: encrypted into the store at once, so the source can go.
+        let src = da.path().join("pic.webp");
+        std::fs::write(&src, vec![7u8; 100_000]).unwrap();
+        let pic = block(a.send_media(bob.id, src.display().to_string(), "image/webp".into(), 4, 3, 0, vec![1, 2])).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        let m = pic.media.clone().unwrap();
+        assert!(pic.is_media && pic.text.is_none());
+        assert_eq!((m.mime.as_str(), m.size, m.width, m.thumbnail.len()), ("image/webp", 100_000, 4, 2));
+        assert_eq!((m.download, m.upload, m.have_bytes), (TransferStatus::Done, TransferStatus::Idle, 100_000));
+        let out = da.path().join("export.webp");
+        block(a.export_media(pic.id.clone(), out.display().to_string())).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 100_000]);
+        assert!(a.download_media(pic.id.clone()).is_ok(), "outgoing: nothing to do");
+        assert!(matches!(a.download_media("00".repeat(16)), Err(MeshError::NotFound { .. })));
+        let missing = block(a.send_media(bob.id, "/no/such/file".into(), "image/webp".into(), 0, 0, 0, vec![]));
+        assert!(matches!(missing, Err(MeshError::Storage { .. })));
         assert_eq!(a.safety_number(bob.id).unwrap().len(), 60 + 11);
         assert_eq!(a.last_path(bob.id).unwrap(), None);
         a.block_contact(bob.id).unwrap();

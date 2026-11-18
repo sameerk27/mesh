@@ -109,8 +109,10 @@ async fn run_job(s: &Shared, job: Job) {
     let total = job.manifest.plaintext_size;
     let res = match outcome {
         Outcome::Done => {
+            // State first: a listener reacting to the event must see it.
+            let r = set(TransferState::Done);
             s.core.emit_transfer(id, job.row.contact_id, total, total);
-            set(TransferState::Done)
+            r
         }
         Outcome::Retry { progressed, error } if progressed || job.row.attempts + 1 < MAX_ATTEMPTS => {
             let attempts = if progressed { 1 } else { job.row.attempts + 1 };
@@ -121,6 +123,7 @@ async fn run_job(s: &Shared, job: Job) {
         Outcome::Retry { error, .. } | Outcome::Failed(error) => {
             tracing::info!(error = %error, download, "giving up on media transfer");
             let r = set(TransferState::Failed);
+            // Reported as done < total, so the UI shows it as stopped.
             let have = s.core.chunk_progress(&id).map(|p| p.have).unwrap_or(0);
             s.core.emit_transfer(id, job.row.contact_id, u64::from(have) * mesh_crypto::CHUNK_SIZE as u64, total);
             r

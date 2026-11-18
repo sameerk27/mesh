@@ -5,9 +5,13 @@
 //! mesh-cli --data alice nodes add /ip4/203.0.113.7/udp/4001/quic-v1/p2p/12D3…
 //! mesh-cli --data alice card            # prints MESH1:…
 //! mesh-cli --data bob add 'MESH1:…'
-//! mesh-cli --data alice listen          # type "<contact>: <text>" to send
+//! mesh-cli --data alice listen          # type "<contact>: <text>" to send,
+//!                                       # or "/file <contact> <path>"
 //! mesh-cli --data bob send Alice "hi"   # add --force-relay / --force-mailbox
+//! mesh-cli --data bob send-file Alice clip.mp4
 //! ```
+//!
+//! Received media is downloaded at once and saved to `<data>/downloads/`.
 //!
 //! The database key is kept in `<data>/db.key` in plain text. That is fine
 //! for a test client and wrong for anything else (§9).
@@ -18,7 +22,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use mesh_core::{
-    Agent, AgentConfig, Config, ContactId, ContactState, DeliveryStatus, Event, MeshCore, MessageBody, Offline, Store,
+    Agent, AgentConfig, Config, ContactId, ContactState, DeliveryStatus, Event, MediaMeta, MeshCore, MessageBody,
+    MessageId, Offline, Store, TransferState,
 };
 use mesh_net::{Multiaddr, NetConfig, peer_of};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -65,7 +70,21 @@ enum Cmd {
         #[arg(long, default_value_t = 60)]
         wait: u64,
     },
-    /// Stay online: print incoming messages; type "<contact>: <text>" to send.
+    /// Send a file (photo, video, anything up to 64 MiB) and stay online while
+    /// it moves: until it is in the recipient's mailbox, or for --wait seconds
+    /// so they can fetch it directly.
+    SendFile {
+        contact: String,
+        path: PathBuf,
+        /// MIME type; guessed from the extension if omitted.
+        #[arg(long)]
+        mime: Option<String>,
+        /// Seconds to stay online serving the file.
+        #[arg(long, default_value_t = 600)]
+        wait: u64,
+    },
+    /// Stay online: print incoming messages; type "<contact>: <text>" to send,
+    /// or "/file <contact> <path>" to send a file.
     Listen,
     /// List or change community nodes.
     Nodes {
@@ -122,6 +141,8 @@ async fn online(cli: &Cli) -> Res<Agent> {
         force_mailbox: cli.force_mailbox,
         publish_listen_addrs: cli.lan,
         mailbox_poll: Duration::from_secs(15),
+        // A test client: fetch every file that arrives.
+        core: Config { auto_download: true, ..Config::default() },
         ..AgentConfig::default()
     };
     let agent = Agent::start(open_store(&cli.data)?, cfg).await?;
@@ -148,14 +169,79 @@ fn contact_name(core: &MeshCore, id: ContactId) -> String {
     core.contact(id).map(|c| c.display_name).unwrap_or_else(|_| format!("#{id}"))
 }
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn mime_for(path: &FsPath) -> &'static str {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "txt" => "text/plain",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn ext_for(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "text/plain" => "txt",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
+/// Save a finished incoming download to `<data>/downloads/` and say where.
+fn save_download(core: &MeshCore, data: &FsPath, id: &MessageId) {
+    let Ok(Some(m)) = core.message(id) else { return };
+    let MessageBody::Media(manifest) = &m.body else { return };
+    if m.outgoing || m.media.is_none_or(|s| s.download != TransferState::Done) {
+        return;
+    }
+    let dir = data.join("downloads");
+    let path = dir.join(format!("{}.{}", hex(id), ext_for(&manifest.mime)));
+    let res = std::fs::create_dir_all(&dir).map_err(mesh_core::CoreError::from).and_then(|()| core.export_media(id, &path));
+    match res {
+        Ok(()) => println!("[{}] saved {}", contact_name(core, m.contact), path.display()),
+        Err(e) => eprintln!("could not save {}: {e}", hex(id)),
+    }
+}
+
+fn send_file(core: &MeshCore, contact: ContactId, path: &FsPath, mime: Option<&str>) -> Res<MessageId> {
+    let mime = mime.unwrap_or_else(|| mime_for(path));
+    let size = std::fs::metadata(path)?.len();
+    println!("Encrypting {} ({}, {mime})…", path.display(), mb(size));
+    Ok(core.send_media(contact, path, mime, MediaMeta::default())?)
+}
+
 fn print_event(core: &MeshCore, ev: &Event) {
     match ev {
-        Event::Message(m) => {
-            if let MessageBody::Text(t) = &m.body {
-                println!("[{}] {t}", contact_name(core, m.contact));
-            } else {
-                println!("[{}] <media>", contact_name(core, m.contact));
+        Event::Message(m) => match &m.body {
+            MessageBody::Text(t) => println!("[{}] {t}", contact_name(core, m.contact)),
+            MessageBody::Media(x) => {
+                println!("[{}] <{}, {}> downloading…", contact_name(core, m.contact), x.mime, mb(x.plaintext_size));
             }
+        },
+        Event::Transfer { done, total, .. } => {
+            let pct = if *total == 0 { 100 } else { done * 100 / total };
+            println!("  transfer {pct:>3}% ({} of {})", mb(*done), mb(*total));
         }
         Event::Status { contact, status, .. } if *status != DeliveryStatus::Queued => {
             println!("  ({} → {status:?})", contact_name(core, *contact));
@@ -252,20 +338,74 @@ async fn main() -> Res {
             }
             agent.shutdown().await;
         }
+        Cmd::SendFile { contact, path, mime, wait } => {
+            let agent = online(&cli).await?;
+            let mut events = agent.core().subscribe();
+            agent.sync_mailboxes().await?;
+            let id = find_contact(agent.core(), contact)?;
+            let msg = send_file(agent.core(), id, path, mime.as_deref())?;
+            println!("Queued. Staying online up to {wait} s so {} can fetch it; Ctrl-C to stop.", contact_name(agent.core(), id));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(*wait);
+            loop {
+                let st = agent.core().media_status(&msg)?;
+                if st.upload == TransferState::Done {
+                    println!("In {}'s mailbox; they will get it from there.", contact_name(agent.core(), id));
+                    break;
+                }
+                if st.upload == TransferState::Failed {
+                    println!("Their mailbox refused it; they can only fetch it directly while you are online.");
+                }
+                tokio::select! {
+                    ev = events.recv() => match ev {
+                        Ok(ev) => print_event(agent.core(), &ev),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    },
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            }
+            if let Some(path) = agent.last_path(id) {
+                println!("Manifest sent via {path:?}");
+            }
+            agent.shutdown().await;
+        }
         Cmd::Listen => {
             let agent = online(&cli).await?;
             let mut events = agent.core().subscribe();
             agent.sync_mailboxes().await?;
-            println!("Online as {}. Type \"<contact>: <text>\" to send, Ctrl-C to quit.", agent.peer_id());
+            println!(
+                "Online as {}. Type \"<contact>: <text>\" or \"/file <contact> <path>\" to send, Ctrl-C to quit.",
+                agent.peer_id()
+            );
             let mut stdin = BufReader::new(tokio::io::stdin()).lines();
             loop {
                 tokio::select! {
                     ev = events.recv() => match ev {
-                        Ok(ev) => print_event(agent.core(), &ev),
+                        Ok(ev) => {
+                            print_event(agent.core(), &ev);
+                            if let Event::Transfer { id, done, total, .. } = &ev
+                                && done == total
+                            {
+                                save_download(agent.core(), &cli.data, id);
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => eprintln!("({n} events skipped)"),
                         Err(_) => break,
                     },
                     line = stdin.next_line() => match line? {
+                        Some(line) if line.starts_with("/file ") => {
+                            let mut parts = line["/file ".len()..].trim().splitn(2, ' ');
+                            let (Some(who), Some(path)) = (parts.next(), parts.next()) else {
+                                eprintln!("format: /file <contact> <path>");
+                                continue;
+                            };
+                            let sent = find_contact(agent.core(), who)
+                                .and_then(|id| send_file(agent.core(), id, FsPath::new(path.trim()), None));
+                            if let Err(e) = sent {
+                                eprintln!("{e}");
+                            }
+                        }
                         Some(line) => {
                             let Some((who, text)) = line.split_once(':') else {
                                 eprintln!("format: <contact>: <text>");
