@@ -1,6 +1,7 @@
 package org.mesh.android.core
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +23,12 @@ import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 import org.mesh.ffi.MyIdentity
+import org.mesh.ffi.TransferStatus
+
+/** Bytes moved so far for one media message. */
+data class TransferProgress(val done: Long, val total: Long) {
+    val fraction: Float get() = if (total <= 0) 1f else (done.toFloat() / total).coerceIn(0f, 1f)
+}
 
 /** What kind of network the phone is on, for the connection strip. */
 enum class NetKind { NONE, WIFI, MOBILE, OTHER }
@@ -32,6 +39,7 @@ enum class NetKind { NONE, WIFI, MOBILE, OTHER }
  */
 class MeshRepository(context: Context) : EventListener {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val app: Context = context.applicationContext
 
     // Declared before `client`: the core may call back as soon as it opens.
     private val _version = MutableStateFlow(0L)
@@ -56,7 +64,59 @@ class MeshRepository(context: Context) : EventListener {
 
     private var poller: Job? = null
 
+    /** Auto-download rules (screen 6). */
+    val mediaRules = MediaRulesStore(context)
+
+    private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
+    /** Live progress of media transfers, by message ID. */
+    val transfers: StateFlow<Map<String, TransferProgress>> = _transfers.asStateFlow()
+
+    @Volatile private var lastTransferRefresh = 0L
+
+    init {
+        MediaPrep.cleanUp(context)
+    }
+
     fun refresh() = _version.update { it + 1 }
+
+    /**
+     * Prepare (§8.1) and send a picked photo, video or file. The prepared
+     * copy is deleted once the core has encrypted it into its store.
+     */
+    suspend fun sendMedia(contact: Long, uri: Uri, kind: MediaKind, original: Boolean): MessageItem {
+        val p = MediaPrep.prepare(app, uri, kind, original)
+        try {
+            return client.sendMedia(
+                contact, p.file.absolutePath, p.mime,
+                p.width.toUInt(), p.height.toUInt(), p.durationMs.toUInt(), p.thumbnail,
+            ).also { refresh() }
+        } finally {
+            p.file.delete()
+        }
+    }
+
+    /** Download whatever the user's rules allow on the current network. */
+    fun autoDownload(messages: List<MessageItem>) {
+        val rules = mediaRules.rules.value
+        val net = _net.value
+        messages.filter { m ->
+            val media = m.media
+            !m.outgoing && media != null && media.download == TransferStatus.IDLE && rules.allows(media, net)
+        }.forEach { m -> runCatching { client.downloadMedia(m.id) } }
+    }
+
+    /** Decrypt a media message into the app-private cache to show it (§9). */
+    suspend fun openMedia(id: String, ext: String): File = withContext(Dispatchers.IO) {
+        val dir = File(app.cacheDir, "media").apply { mkdirs() }
+        val file = File(dir, "$id.$ext")
+        if (!file.exists()) client.exportMedia(id, file.absolutePath)
+        file
+    }
+
+    /** Forget decrypted copies once the viewer closes. */
+    fun closeMedia(file: File) {
+        file.delete()
+    }
 
     suspend fun <T> io(block: suspend MeshClient.() -> T): T = withContext(Dispatchers.IO) { client.block() }
 
@@ -102,7 +162,22 @@ class MeshRepository(context: Context) : EventListener {
 
     // ───── EventListener: background thread, never block ─────
 
-    override fun onMessage(message: MessageItem) = refresh()
+    override fun onMessage(message: MessageItem) {
+        if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
+        refresh()
+    }
+
+    override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) {
+        val finished = done >= total
+        _transfers.update { m -> if (finished) m - id else m + (id to TransferProgress(done.toLong(), total.toLong())) }
+        // Reload the conversation when a transfer ends (state changed), and
+        // at most once a second otherwise (a failed transfer ends with done < total).
+        val now = System.currentTimeMillis()
+        if (finished || now - lastTransferRefresh > 1_000) {
+            lastTransferRefresh = now
+            refresh()
+        }
+    }
 
     override fun onStatus(id: String, contact: Long, status: MessageStatus) = refresh()
 
@@ -127,5 +202,6 @@ fun Throwable.userMessage(): String = when (this) {
     is MeshException.Network -> "Network problem: $msg"
     is MeshException.Storage -> "Storage problem: $msg"
     is MeshException.Internal -> msg
+    is MediaTooLargeException -> message ?: "That file is too large."
     else -> message ?: toString()
 }

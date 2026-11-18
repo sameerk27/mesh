@@ -45,6 +45,7 @@ import org.mesh.android.ui.screens.ChatsScreen
 import org.mesh.android.ui.screens.ContactInfoScreen
 import org.mesh.android.ui.screens.ContactsScreen
 import org.mesh.android.ui.screens.ConversationScreen
+import org.mesh.android.ui.screens.MediaViewerScreen
 import org.mesh.android.ui.screens.NetworkScreen
 import org.mesh.android.ui.screens.OnboardingScreen
 import org.mesh.android.ui.screens.RequestScreen
@@ -65,6 +66,7 @@ object Routes {
     fun contact(id: Long) = "contact/$id"
     fun safety(id: Long) = "safety/$id"
     fun scan(mode: ScanMode, contact: Long = 0) = "scan/${mode.name}/$contact"
+    fun media(contact: Long, message: String) = "media/$contact/$message"
 }
 
 /** Load something from the core and reload it on every core event. */
@@ -93,6 +95,12 @@ fun MeshNav(repo: MeshRepository) {
         composable("request/{id}", idArg) { RequestScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable(
+            "media/{id}/{msg}",
+            listOf(navArgument("id") { type = NavType.LongType }, navArgument("msg") { type = NavType.StringType }),
+        ) {
+            MediaViewerScreen(repo, nav, it.arguments!!.getLong("id"), it.arguments!!.getString("msg")!!)
+        }
         composable(
             "scan/{mode}/{id}",
             listOf(navArgument("mode") { type = NavType.StringType }, navArgument("id") { type = NavType.LongType }),

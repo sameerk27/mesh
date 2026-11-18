@@ -153,7 +153,14 @@ private fun ChatRow(s: ChatSummary, onClick: () -> Unit) {
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val preview = s.last?.let { m ->
-                    val body = m.text ?: "Media"
+                    val body = m.text ?: m.media?.mime.let { mime ->
+                        when {
+                            mime == null -> "Media"
+                            mime.startsWith("image/") -> "Photo"
+                            mime.startsWith("video/") -> "Video"
+                            else -> "File"
+                        }
+                    }
                     when {
                         !m.outgoing -> body
                         m.status == org.mesh.ffi.MessageStatus.MAILBOX -> "You: waiting in their mailbox"

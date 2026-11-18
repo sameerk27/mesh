@@ -57,8 +57,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.launch
+import androidx.compose.material3.CircularProgressIndicator
+import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
@@ -84,6 +87,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     var draft by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<PendingMedia?>(null) }
+    var preparing by remember { mutableStateOf<MediaKind?>(null) }
+    val transfers by repo.transfers.collectAsState()
+    val rules by repo.mediaRules.rules.collectAsState()
     val list = messages?.getOrNull().orEmpty()
     val c = contact?.getOrNull()
     val listState = rememberLazyListState()
@@ -94,6 +101,20 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             runCatching { repo.io { markRead(contactId) } }
         }
         if (list.isNotEmpty()) listState.animateScrollToItem(0)
+    }
+    // Media the rules allow on this network (e.g. videos once back on Wi-Fi).
+    LaunchedEffect(list.size, net, rules) {
+        repo.io { repo.autoDownload(list) }
+    }
+
+    fun sendMedia(p: PendingMedia, original: Boolean) {
+        pending = null
+        preparing = p.kind
+        scope.launch {
+            runCatching { repo.sendMedia(contactId, p.uri, p.kind, original) }
+                .onFailure { error = it.userMessage() }
+            preparing = null
+        }
     }
 
     fun send() {
@@ -181,7 +202,11 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                             textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         )
                     }
-                    Bubble(m, c?.displayName ?: "")
+                    Bubble(
+                        m, c?.displayName ?: "", transfers[m.id],
+                        onOpen = { nav.navigate(Routes.media(contactId, m.id)) },
+                        onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
+                    )
                 }
             }
             if (messages != null && list.isEmpty()) {
@@ -198,6 +223,26 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         error?.let {
             Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
         }
+        preparing?.let { kind ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(color = Mesh.Teal, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                Text(
+                    when (kind) {
+                        MediaKind.VIDEO -> "Converting video…"
+                        MediaKind.IMAGE -> "Preparing photo…"
+                        MediaKind.FILE -> "Encrypting file…"
+                    },
+                    fontSize = 13.sp, color = Mesh.Muted,
+                )
+            }
+        }
+        pending?.let { p ->
+            SendMediaDialog(p, c?.displayName ?: "", onSend = { sendMedia(p, it) }, onDismiss = { pending = null })
+        }
         HorizontalDivider(color = Mesh.Line)
         Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
@@ -205,6 +250,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val blocked = c?.status == org.mesh.ffi.ContactStatus.BLOCKED
+            AttachButton(enabled = !blocked && preparing == null) { pending = it; error = null }
             TextField(
                 value = draft,
                 onValueChange = { draft = it; error = null },
@@ -247,7 +293,7 @@ private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
 }
 
 @Composable
-private fun Bubble(m: MessageItem, name: String) {
+private fun Bubble(m: MessageItem, name: String, progress: TransferProgress?, onOpen: () -> Unit, onDownload: () -> Unit) {
     val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (m.outgoing) Alignment.End else Alignment.Start) {
@@ -267,7 +313,11 @@ private fun Bubble(m: MessageItem, name: String) {
                 .then(if (border != null) Modifier.border(border, shape) else Modifier)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            Text(m.text ?: "Photo or video (coming in a later version)", color = fg, fontSize = 15.sp, lineHeight = 21.sp)
+            if (m.media != null) {
+                MediaContent(m, progress, fg, onOpen, onDownload)
+            } else {
+                Text(m.text ?: "", color = fg, fontSize = 15.sp, lineHeight = 21.sp)
+            }
             Row(
                 Modifier.align(Alignment.End).padding(top = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,

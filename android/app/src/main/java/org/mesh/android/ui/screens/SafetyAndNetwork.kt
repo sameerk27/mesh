@@ -2,6 +2,10 @@ package org.mesh.android.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import org.mesh.android.core.AutoDownload
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -202,6 +206,47 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
             PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
             SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
+        }
+        AutoDownloadRules(repo)
+    }
+}
+
+/** Screen 6: when photos, videos and files download without a tap (§8.3 step 4). */
+@Composable
+private fun AutoDownloadRules(repo: MeshRepository) {
+    val rules by repo.mediaRules.rules.collectAsState()
+    Text(
+        "AUTO-DOWNLOAD", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+        modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 8.dp),
+    )
+    Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+        RuleRow("Photos", rules.images) { repo.mediaRules.set(rules.copy(images = it)) }
+        HorizontalDivider(color = Mesh.LineSoft)
+        RuleRow("Videos", rules.videos) { repo.mediaRules.set(rules.copy(videos = it)) }
+        HorizontalDivider(color = Mesh.LineSoft)
+        RuleRow("Files", rules.files) { repo.mediaRules.set(rules.copy(files = it)) }
+    }
+    Text(
+        "Anything else waits until you tap it.",
+        fontSize = 13.sp, color = Mesh.Muted, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+    )
+}
+
+@Composable
+private fun RuleRow(label: String, value: AutoDownload, onChange: (AutoDownload) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().clickable { open = true }.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, fontSize = 15.sp, modifier = Modifier.weight(1f))
+            Text(value.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Mesh.TealDark)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            AutoDownload.entries.forEach { option ->
+                DropdownMenuItem(text = { Text(option.label) }, onClick = { open = false; onChange(option) })
+            }
         }
     }
 }
