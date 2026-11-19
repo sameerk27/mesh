@@ -172,7 +172,7 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
         if (busy || code.isBlank()) return
         busy = true
         scope.launch {
-            message = runCatching { repo.client.addNode(code.trim()) }
+            message = runCatching { repo.io { addNode(code.trim()) } }
                 .fold({ code = ""; (if (it.isEmpty()) "You already have that node." else "Node added. Reconnecting…") to false }, { it.userMessage() to true })
             repo.refresh()
             busy = false
@@ -188,7 +188,15 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
         }
         connection?.let { c ->
             Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
-                Stat("Status", if (c.online) "Online" else "Offline")
+                // "Online" means a node is actually reachable, as on the Chats strip,
+                // not just that the networking engine is running.
+                Stat("Status", when {
+                    !c.online -> "Offline"
+                    c.nodes == 0u -> "No node yet"
+                    net == NetKind.NONE -> "No internet"
+                    c.nodesConnected == 0u -> "Connecting…"
+                    else -> "Online"
+                })
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Phone network", when (net) { NetKind.WIFI -> "Wi-Fi"; NetKind.MOBILE -> "Mobile data"; NetKind.OTHER -> "Connected"; NetKind.NONE -> "None" })
                 HorizontalDivider(color = Mesh.LineSoft)
@@ -227,7 +235,7 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 confirmButton = {
                     TextButton(onClick = {
                         removing = null
-                        scope.launch { runCatching { repo.client.removeNode(n.id) }; repo.refresh() }
+                        scope.launch { runCatching { repo.io { removeNode(n.id) } }; repo.refresh() }
                     }) { Text("Remove", color = Mesh.Red) }
                 },
                 dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel", color = Mesh.Muted) } },

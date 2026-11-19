@@ -110,8 +110,10 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                 Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
                 Text("  Scan their code", style = MaterialTheme.typography.labelLarge)
             }
-            SecondaryButton("Share as text instead", onClick = {
+            // Without a card (no node yet, or still loading) there is nothing to share.
+            SecondaryButton("Share as text instead", enabled = card?.isSuccess == true, onClick = {
                 card?.getOrNull()?.let {
+                    repo.lock.leavingOnPurpose()
                     context.startActivity(
                         Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it), null),
                     )

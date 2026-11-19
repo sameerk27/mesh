@@ -84,6 +84,10 @@ struct Shared {
 
 const STARTING: &str = "Mesh is starting; try again in a moment";
 
+/// How long a restart lets in-flight calls finish on the old session
+/// before taking it out of service.
+const RESTART_WAIT: Duration = Duration::from_secs(5);
+
 impl Shared {
     fn session(&self) -> Result<Arc<Session>> {
         self.session
@@ -127,7 +131,22 @@ impl Shared {
     async fn restart_with(&self, online: bool, between: Option<Box<dyn FnOnce() -> Result<()> + Send>>) -> Result<()> {
         let _guard = self.transition.lock().await;
         tracing::info!(online, "session restart");
-        let old = self.session.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        // Leave the old session in the slot while calls are still using it,
+        // so the UI keeps working instead of answering "Mesh is starting"
+        // for the whole wait. Take it once we hold the only reference (or
+        // after a bound, then wait for the stragglers below as before).
+        let waiting = tokio::time::Instant::now();
+        let old = loop {
+            {
+                let mut slot = self.session.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match slot.as_ref() {
+                    None => break None,
+                    Some(s) if Arc::strong_count(s) == 1 || waiting.elapsed() >= RESTART_WAIT => break slot.take(),
+                    Some(_) => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         if let Some(mut old) = old {
             // In-flight calls hold clones for at most their own timeouts.
             let started = tokio::time::Instant::now();
@@ -224,6 +243,17 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::Status { id, contact, status } => l.on_status(hex(&id), contact, status.into()),
         Event::ContactRequest { contact, display_name } => l.on_contact_request(contact, display_name),
         Event::Transfer { id, contact, done, total } => l.on_transfer_progress(hex(&id), contact, done, total),
+    }
+}
+
+/// A contact code that fails to decode or verify is a bad code, not a crypto
+/// fault: say so in words a person can act on instead of "malformed input: base45".
+fn bad_contact_code(e: CoreError) -> MeshError {
+    match e {
+        CoreError::Crypto(_) | CoreError::Decode(_) => {
+            MeshError::invalid("that isn't a valid Mesh contact code; check it was copied in full, or ask them to send it again")
+        }
+        e => e.into(),
     }
 }
 
@@ -557,7 +587,7 @@ impl MeshClient {
 
     // ───────────── contacts ─────────────
 
-    /// Add a contact from a scanned `MESH1:` code (screen 7). Scanning in
+    /// Add a contact from a scanned or pasted `MESH1:` code (screen 7). Scanning in
     /// person marks them verified (§4.3). Opens the session right away.
     pub async fn add_contact(&self, code: String, scanned_in_person: bool) -> Result<ContactItem> {
         let code = code.trim().to_owned();
@@ -567,9 +597,9 @@ impl MeshClient {
         self.run(move |s| async move {
             let session = s.session()?;
             let id = match session.as_ref() {
-                Session::Online(a) => a.add_contact(&code).await?,
+                Session::Online(a) => a.add_contact(&code).await.map_err(bad_contact_code)?,
                 Session::Offline(c) => {
-                    let id = c.add_contact(&code)?;
+                    let id = c.add_contact(&code).map_err(bad_contact_code)?;
                     c.establish_session(id, None)?;
                     id
                 }
@@ -854,6 +884,11 @@ mod tests {
         assert!(bob.verified);
         assert_eq!(bob.status, ContactStatus::Accepted);
         assert!(matches!(block(a.add_contact(block(a.my_card()).unwrap(), true)), Err(MeshError::InvalidInput { .. })));
+        // A garbled code gets a plain-language error, not the decoder's.
+        match block(a.add_contact("MESH1:notarealcode".into(), false)) {
+            Err(MeshError::InvalidInput { msg }) => assert!(msg.contains("valid Mesh contact code"), "{msg}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
 
         let sent = a.send_text(bob.id, "hello".into()).unwrap();
         assert_eq!(sent.text.as_deref(), Some("hello"));

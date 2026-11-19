@@ -79,6 +79,15 @@ class MeshService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Android 15+: a `dataSync` service gets 6 hours a day. If it isn't
+     * stopped within seconds of this call the system crashes the app.
+     * Wake-ups and the next app open bring the core back.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
+    }
+
     private fun promote() {
         val always = repo.settings.alwaysOn.value
         val type = when {

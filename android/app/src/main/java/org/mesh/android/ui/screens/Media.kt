@@ -81,6 +81,7 @@ import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
@@ -221,6 +222,8 @@ data class PendingMedia(val uri: Uri, val kind: MediaKind)
 @Composable
 fun AttachButton(enabled: Boolean, onPicked: (PendingMedia) -> Unit) {
     val context = LocalContext.current
+    // Coming back from the picker must not trigger the app lock.
+    val lock = (context.applicationContext as org.mesh.android.MeshApp).repo.lock
     var menu by remember { mutableStateOf(false) }
     val visual = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) onPicked(PendingMedia(uri, MediaPrep.kindOf(context, uri)))
@@ -235,9 +238,14 @@ fun AttachButton(enabled: Boolean, onPicked: (PendingMedia) -> Unit) {
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text("Photo or video") }, onClick = {
                 menu = false
+                lock.leavingOnPurpose()
                 visual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
             })
-            DropdownMenuItem(text = { Text("File") }, onClick = { menu = false; document.launch(arrayOf("*/*")) })
+            DropdownMenuItem(text = { Text("File") }, onClick = {
+                menu = false
+                lock.leavingOnPurpose()
+                document.launch(arrayOf("*/*"))
+            })
         }
     }
 }
@@ -324,6 +332,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
         }
     }
     DisposableEffect(Unit) { onDispose { file?.let(repo::closeMedia) } }
+    DarkSystemBars()
 
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(media?.mime ?: "application/octet-stream")) { uri ->
         val f = file
@@ -358,7 +367,10 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White) }
             Box(Modifier.weight(1f))
             if (file != null && media != null) {
-                IconButton(onClick = { save.launch("mesh-${messageId.take(8)}.${extensionFor(media.mime)}") }) {
+                IconButton(onClick = {
+                    repo.lock.leavingOnPurpose()
+                    save.launch("mesh-${messageId.take(8)}.${extensionFor(media.mime)}")
+                }) {
                     Icon(Icons.Outlined.SaveAlt, contentDescription = "Save a copy", tint = Color.White)
                 }
             }

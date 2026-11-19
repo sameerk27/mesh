@@ -69,6 +69,7 @@ import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
+import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.theme.Mesh
@@ -105,15 +106,20 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<ScanResult?>(null) }
 
+    DarkSystemBars()
+
+    // Every frame with a code lands here; while a result is showing (even a
+    // failure) wait for the user. "Scan again" clears it and the next frame
+    // reads the same code afresh.
     fun handle(code: String) {
-        if (busy || result is ScanResult.Added || result is ScanResult.Verified || result is ScanResult.NodeAdded) return
+        if (busy || result != null) return
         val isNode = code.startsWith("MESHNODE1:") || code.startsWith("/ip")
         if (!isNode && !code.startsWith("MESH1:")) return // someone else's QR code: keep looking
         busy = true
         scope.launch {
             result = runCatching {
                 when {
-                    isNode -> ScanResult.NodeAdded(repo.client.addNode(code).size)
+                    isNode -> ScanResult.NodeAdded(repo.io { addNode(code) }.size)
                     mode == ScanMode.VERIFY -> {
                         val c = repo.io { addContact(code, true) }
                         if (c.id == contactId) ScanResult.Verified(c) else ScanResult.Failed("That code belongs to ${c.displayName}, not this contact. They were added as a new contact.")
@@ -262,19 +268,15 @@ private class QrAnalyzer(private val onText: (String) -> Unit) : ImageAnalysis.A
     private val reader = MultiFormatReader().apply {
         setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE), DecodeHintType.TRY_HARDER to true))
     }
-    private var last: String? = null
-
     override fun analyze(image: ImageProxy) {
         try {
             val plane = image.planes[0]
             val buf = plane.buffer
             val data = ByteArray(buf.remaining()).also { buf.get(it) }
             val source = PlanarYUVLuminanceSource(data, plane.rowStride, image.height, 0, 0, image.width, image.height, false)
-            val text = reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-            if (text != last) {
-                last = text
-                onText(text)
-            }
+            // No de-duplication here: the screen ignores codes while it is
+            // busy or showing a result, so "Scan again" can read the same code.
+            onText(reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text)
         } catch (_: NotFoundException) {
             // No code in this frame.
         } catch (_: Exception) {

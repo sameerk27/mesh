@@ -98,7 +98,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     // Read receipts go out for whatever is on screen, and we follow new messages.
     LaunchedEffect(list.size, list.lastOrNull()?.id) {
         if (list.any { !it.outgoing && it.status != MessageStatus.READ }) {
-            runCatching { repo.io { markRead(contactId) } }
+            // markRead emits no core event: refresh so the chats list drops its unread badge.
+            runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }
         if (list.isNotEmpty()) listState.animateScrollToItem(0)
     }

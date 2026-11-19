@@ -143,7 +143,25 @@ class MeshRepository(context: Context) : EventListener {
         file.delete()
     }
 
-    suspend fun <T> io(block: suspend MeshClient.() -> T): T = withContext(Dispatchers.IO) { client.block() }
+    /**
+     * Run a core call off the main thread. While the core swaps sessions
+     * (going online, adding a node) calls briefly fail with "Mesh is
+     * starting"; wait that out instead of showing an empty screen or error.
+     */
+    suspend fun <T> io(block: suspend MeshClient.() -> T): T = withContext(Dispatchers.IO) {
+        var waited = 0L
+        while (true) {
+            try {
+                return@withContext client.block()
+            } catch (e: MeshException.Internal) {
+                if (!e.isStarting() || waited >= STARTING_WAIT_MS) throw e
+                delay(100)
+                waited += 100
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable") // while (true) only leaves through return or throw
+    }
 
     suspend fun createIdentity(name: String): MyIdentity {
         val me = client.createIdentity(name)
@@ -324,8 +342,12 @@ class MeshRepository(context: Context) : EventListener {
 
     companion object {
         private const val TAG = "Mesh"
+        private const val STARTING_WAIT_MS = 15_000L
     }
 }
+
+/** The core is between sessions (see `STARTING` in mesh-ffi): retry shortly. */
+fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is starting")
 
 /** A sentence to show the user for any failure from the core. */
 fun Throwable.userMessage(): String = when (this) {

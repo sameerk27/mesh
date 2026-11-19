@@ -155,6 +155,7 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
                             repo.settings.askedNotifications = true
                             ask.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
+                            repo.lock.leavingOnPurpose()
                             context.startActivity(
                                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),

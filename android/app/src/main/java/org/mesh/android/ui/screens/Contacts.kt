@@ -96,7 +96,23 @@ fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Color(0xFF6A3605))
                 }
             }
-            item {
+            if (contacts != null && all.isEmpty()) item {
+                Column(
+                    Modifier.fillParentMaxHeight(0.75f).fillMaxWidth().padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                ) {
+                    Text("No contacts yet", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Meet a friend and scan each other's QR code. They'll show up here.",
+                        textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "Add a contact", color = Mesh.Teal, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { nav.navigate(Routes.ADD) }.padding(12.dp),
+                    )
+                }
+            } else item {
                 Text(
                     "${people.size} contact${if (people.size == 1) "" else "s"}".uppercase(),
                     fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,

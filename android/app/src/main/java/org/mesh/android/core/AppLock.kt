@@ -78,6 +78,15 @@ class AppLock(context: Context) {
         if (_enabled.value && at > 0 && SystemClock.elapsedRealtime() - at >= _timeout.value) _locked.value = true
     }
 
+    /**
+     * The activity is in front again. A trip marked with [leavingOnPurpose]
+     * that never sent Mesh to the background (a translucent chooser or
+     * dialog) must not excuse the next real departure.
+     */
+    fun resumed() {
+        away = false
+    }
+
     fun unlocked() {
         away = false
         _locked.value = false

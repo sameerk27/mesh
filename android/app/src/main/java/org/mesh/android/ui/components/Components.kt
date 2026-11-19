@@ -27,7 +27,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import android.app.Activity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +51,22 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import org.mesh.ffi.MessageStatus
 import org.mesh.android.ui.theme.Mesh
+
+/** Light status and navigation bar icons while a dark screen (scanner, viewer) is shown. */
+@Composable
+fun DarkSystemBars() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = (view.context as? Activity)?.window
+        val bars = window?.let { WindowCompat.getInsetsController(it, view) }
+        bars?.isAppearanceLightStatusBars = false
+        bars?.isAppearanceLightNavigationBars = false
+        onDispose {
+            bars?.isAppearanceLightStatusBars = true
+            bars?.isAppearanceLightNavigationBars = true
+        }
+    }
+}
 
 @Composable
 fun Avatar(id: Long, name: String, size: Dp = 48.dp) {
@@ -90,12 +110,14 @@ fun SecondaryButton(
     modifier: Modifier = Modifier,
     danger: Boolean = false,
     height: Dp = 52.dp,
+    enabled: Boolean = true,
 ) {
     OutlinedButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier.fillMaxWidth().height(height),
         shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.5.dp, if (danger) Mesh.RedLine else Mesh.Outline),
+        border = BorderStroke(1.5.dp, (if (danger) Mesh.RedLine else Mesh.Outline).copy(alpha = if (enabled) 1f else 0.4f)),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = if (danger) Mesh.Red else Mesh.Ink),
     ) { Text(text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp) }
 }
