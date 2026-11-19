@@ -424,6 +424,22 @@ Phone mailboxes come and go, so client behaviour changes in four places:
 - An unreachable phone node gives the network mailbox space only, not relay capacity. Relay capacity still comes from publicly reachable nodes, whether phones on IPv6 or UPnP, or servers.
 - Android may kill a helper node at any time. Both modes have to tolerate a hard stop: SQLite with WAL, and no in-memory-only state that matters.
 
+#### 7.6.9 Wire details (P8)
+
+These fill in what §7.6.4–7.6.6 leave open. Field numbers are in `mesh.proto`.
+
+- **`MBX_FRIENDS_ONLY` (10).** A `friends`-scoped node answers Register without a valid, allowlisted `FriendProof` with this status. It also answers every later signed op of an account whose IK has left the allowlist; the account's mail stays until it expires.
+- **When a client sends a `FriendProof`.** A proof reveals the IK, so the client sends it only to its own paired node, always, and to a node it took from a contact's card, only after that node answered `MBX_FRIENDS_ONLY`. Nodes added by hand or shipped with the app never get one.
+- **`/mesh/admin/1.0.0`.** `AdminRequest { admin_key, timestamp_ms, signature, pair_mac, op }`, where `signature = Ed25519(IK, "mesh/admin/v1" || lp(node_peer_id) || lp(op) || u64_be(timestamp_ms) || BLAKE3(body))` and `lp(x) = u32_be(len(x)) || x`. `Pair` also carries `pair_mac = HMAC-SHA256(pair_secret, "mesh/admin/v1" || same message)`. The node keeps the last `timestamp_ms` of every admin on disk and accepts only strictly larger ones (and only within ±5 min), so a captured request can't be replayed, even after a restart. Ops: `Pair`, `Allowlist` (replaces the sending admin's entries: `{identity_key, device_key}`, at most 5,000), `Stats`, `Scope`, `Unpair` (removes the sender and its entries), `AddAdmin`. Every OK answer carries `NodeStats`. With no admin left, the node makes a new pair secret.
+- **The `FriendProof` message.** `Ed25519(IK, "mesh/mbx/friend/v1" || lp(node_peer_id) || MOK_pub || u64_be(timestamp))`.
+- **Allowlist.** Admins are always allowed. A helper phone's own allowlist is the owner plus every accepted contact (IK and the DK from their card), refreshed every minute and on every accept or block. Paired nodes get the same list from the owner on pairing, on every contact change, and every 30 minutes.
+- **Reachability.** `Public` means the swarm has a confirmed external address that isn't a relay circuit: AutoNAT v2 confirms public IPv6 and identify-observed addresses, and `libp2p-upnp` confirms a mapping only when the router's own WAN address is global (a router behind carrier NAT reports "non-routable"). `Unreachable` once UPnP fails, or after 90 s with nothing confirmed. It can go back to `Public` at any time. On each change, Kademlia switches mode and the relay gate opens or closes.
+- **Relay gate.** A reservation rate limiter on the relay server: it refuses every reservation while the node isn't public, and in `friends` scope any peer whose PeerId isn't an allowlisted DK.
+- **Intermittent deposits.** An outbox entry whose only accepted deposit went to an intermittent mailbox stays in the outbox as *held*: its status shows "in their mailbox", it is retried over the direct paths only (§6.4 backoff), and it no longer blocks the envelopes behind it. A receipt, a direct ACK or the 30-day limit removes it.
+- **The helper in its owner's cards.** A running helper node joins its owner's node list as "own" with availability 2, so the owner's cards list it and contacts can take it. The owner registers there with a proof, like at a paired node.
+- **Taking a contact's node.** Adding a contact whose card lists mailboxes with a non-zero `availability` adds those nodes to our list (kind "contact") while we have fewer than 3 enabled nodes. Mailbox choice (§7.6.6) then ranks always-on nodes first and the rest by uptime: the share of recent mailbox syncs that reached the node, counts halved past 64.
+- **Not yet.** `MailboxUpdate` is not sent: cards already handed out keep their old mailboxes. A paired node serves all accepted contacts; choosing a subset is not built.
+
 ---
 
 ## 8. Media
@@ -572,6 +588,10 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 | Connection floods | libp2p connection limits on nodes: 8,192 established inbound, 512 pending, 32 per peer; 512 direct inbound per IP (loose, for carrier NAT); 64 concurrent streams per protocol per connection |
 | Oversized frames | 1 MiB per frame, checked before allocation (§6.2) |
 | Replayed / stale signatures | ±5 min timestamp window; signature covers node, op and body hash (§7.3) |
+| Registering on someone's phone node (P8) | `friends` scope: a fresh `FriendProof` for an allowlisted IK, bound to the node and the MOK |
+| Holding a phone's relay (P8) | Reservations only while public, and in `friends` scope only for allowlisted DKs |
+| Replaying admin requests (P8) | Strictly increasing per-admin `timestamp_ms`, kept on disk; single-use pair secret |
+| Filling a helper phone (P8) | 50 accounts, 32 MiB each, 512 MiB in all, 14-day TTL (§7.6.2) |
 
 ---
 

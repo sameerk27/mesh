@@ -136,7 +136,7 @@ Sizes: S = 1–2 days, M = 3–5 days, L = 1–2 weeks (one developer).
 
 **Done when:** fuzzers run for 24 hours with no crash, and all items in the threat model (§11) are checked off or listed as accepted.
 
-### P8 · Phone nodes (M7) · L — see [PROTOCOL.md §7.6](PROTOCOL.md)
+### P8 · Phone nodes (M7) · L — see [PROTOCOL.md §7.6](PROTOCOL.md) and [P8_DEMO.md](P8_DEMO.md)
 Goal: the network keeps working when nobody runs a server. Decide D5–D7 first.
 
 | Task | Crate / area | Size |
