@@ -264,13 +264,16 @@ enum ReplyReady {
     Keys(ResponseChannel<KeysResponse>, KeysResponse),
 }
 
+/// Records collected so far for a DHT get, and where to send them when it ends.
+type PendingGet = (Vec<Vec<u8>>, oneshot::Sender<Result<Vec<Vec<u8>>>>);
+
 struct Driver {
     swarm: Swarm<Behaviour>,
     events: mpsc::Sender<NetEvent>,
     pending: HashMap<(Kind, OutboundRequestId), oneshot::Sender<Result<Inbound>>>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<()>>>,
     puts: HashMap<kad::QueryId, oneshot::Sender<Result<()>>>,
-    gets: HashMap<kad::QueryId, (Vec<Vec<u8>>, oneshot::Sender<Result<Vec<Vec<u8>>>>)>,
+    gets: HashMap<kad::QueryId, PendingGet>,
     replies: FuturesUnordered<BoxFuture<'static, Option<ReplyReady>>>,
     conns: HashMap<PeerId, HashMap<ConnectionId, ConnInfo>>,
     relay_listeners: HashSet<libp2p::core::transport::ListenerId>,
@@ -365,7 +368,7 @@ impl Driver {
             }
             Command::Addresses { reply } => {
                 let _ = reply.send(Addresses {
-                    listen: self.swarm.listeners().cloned().filter(|a| !is_relayed(a)).collect(),
+                    listen: self.swarm.listeners().filter(|&a| !is_relayed(a)).cloned().collect(),
                     external: self.swarm.external_addresses().cloned().collect(),
                     relayed: self.reservations.values().cloned().collect(),
                 });
@@ -430,10 +433,10 @@ impl Driver {
             }
             SwarmEvent::NewListenAddr { listener_id, address } => {
                 tracing::info!(%address, "listening");
-                if self.relay_listeners.contains(&listener_id) {
-                    if let Some(relay) = relay_of_circuit(&address) {
-                        self.reservations.insert(relay, address);
-                    }
+                if self.relay_listeners.contains(&listener_id)
+                    && let Some(relay) = relay_of_circuit(&address)
+                {
+                    self.reservations.insert(relay, address);
                 }
                 self.emit(NetEvent::AddressesChanged);
             }
@@ -542,21 +545,21 @@ impl Driver {
                 }
             }
             kad::QueryResult::GetRecord(r) => {
-                if let Ok(kad::GetRecordOk::FoundRecord(rec)) = &r {
-                    if let Some((found, _)) = self.gets.get_mut(&id) {
-                        found.push(rec.record.value.clone());
-                    }
+                if let Ok(kad::GetRecordOk::FoundRecord(rec)) = &r
+                    && let Some((found, _)) = self.gets.get_mut(&id)
+                {
+                    found.push(rec.record.value.clone());
                 }
-                if step.last {
-                    if let Some((found, tx)) = self.gets.remove(&id) {
-                        // NotFound is an empty answer, not an error.
-                        let _ = tx.send(match r {
-                            Err(e) if found.is_empty() && !matches!(e, kad::GetRecordError::NotFound { .. }) => {
-                                Err(NetError::Dht(e.to_string()))
-                            }
-                            _ => Ok(found),
-                        });
-                    }
+                if step.last
+                    && let Some((found, tx)) = self.gets.remove(&id)
+                {
+                    // NotFound is an empty answer, not an error.
+                    let _ = tx.send(match r {
+                        Err(e) if found.is_empty() && !matches!(e, kad::GetRecordError::NotFound { .. }) => {
+                            Err(NetError::Dht(e.to_string()))
+                        }
+                        _ => Ok(found),
+                    });
                 }
             }
             _ => {}

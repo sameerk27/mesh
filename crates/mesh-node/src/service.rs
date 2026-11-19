@@ -304,10 +304,10 @@ impl Service {
             Ok(_) => return Ok(resp(MbxStatus::MbxBadRequest, "unsupported envelope version")),
             Err(_) => return Ok(resp(MbxStatus::MbxBadRequest, "not an envelope")),
         }
-        if let Some(ip) = ip {
-            if !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min) {
-                return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits from this address"));
-            }
+        if let Some(ip) = ip
+            && !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min)
+        {
+            return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits from this address"));
         }
         // Rate-limit unknown IDs too, so probing for inboxes is slow.
         if !self.per_inbox.hit(inbox_id.to_vec(), now, 60, self.quotas.deposits_per_inbox_per_min) {
@@ -588,7 +588,12 @@ mod tests {
         let keys: Vec<[u8; 32]> = (1..=60u8).map(|i| [i; 32]).collect();
         let r = s.keys(signed_keys_request(&mok, &node, upload(keys), NOW), NOW);
         assert_eq!((r.status(), r.remaining), (MbxStatus::MbxOk, 50), "capped at 50");
-        let forged = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
+        // A valid signature from a key that never registered is refused as unregistered.
+        let stranger = signed_keys_request(&MailboxKey::generate(), &node, upload(vec![]), NOW);
+        assert_eq!(s.keys(stranger, NOW).status(), MbxStatus::MbxNotRegistered);
+        // The registered MOK's signature over a different body is a forgery.
+        let mut forged = signed_keys_request(&mok, &node, upload(vec![]), NOW);
+        forged.op = Some(upload(vec![[2; 32]]));
         assert_eq!(s.keys(forged, NOW).status(), MbxStatus::MbxUnauthorized);
 
         let claim = |inbox: [u8; 32]| KeysRequest {
