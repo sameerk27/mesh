@@ -37,7 +37,8 @@ Words in **MUST / SHOULD / MAY** follow RFC 2119.
 | **Contact card** | Signed bundle shared by QR code: IK public key, a prekey, a locator secret, and mailbox details. |
 | **Session** | An Olm (Double Ratchet) session between two identities. |
 | **Envelope** | The outer, network-visible unit: an encrypted session message plus routing data. |
-| **Community node** | A server running `mesh-node`. It can act as DHT bootstrap, relay, and mailbox. |
+| **Community node** | Anything running `mesh-node`: a server, or a phone in helper or dedicated mode (§7.6). It can act as DHT bootstrap, relay, and mailbox. |
+| **Phone node** | `mesh-node` embedded in the Android app (§7.6). |
 | **Mailbox** | A store-and-forward inbox on a community node that holds envelopes for an offline user. |
 | **Locator record** | An encrypted DHT record saying where a user's device can be reached right now. |
 
@@ -329,6 +330,99 @@ Android stops background apps from listening on the network, so the app uses thr
 3. **Periodic WorkManager** job every 15 minutes as a fallback. This is the minimum interval Android allows, and it is not guaranteed under Doze.
 
 FCM is not used. A user who wants to rely on Google can choose a UnifiedPush distributor that uses FCM, such as the FCM gateway option in ntfy.
+
+### 7.6 Phone nodes (P8, draft for review)
+
+**Why.** A network that only works when someone rents a Linux server ends up depending on whoever pays for the servers, which in practice means one company. Goal 2 (§1) only holds if ordinary users can carry the node roles. So `mesh-node` also runs **inside the Android app**, in two modes. Project-run nodes stay in the default list, but only as a fallback (§7.6.7).
+
+#### 7.6.1 Modes
+
+| Mode | Where | Runs when | Roles | Who may use it |
+|---|---|---|---|---|
+| **Off** | any phone | — | none (plain client) | — |
+| **Helper** | the user's everyday phone | Only while **charging and on unmetered Wi-Fi** | Mailbox always; DHT server and relay only while reachable (§7.6.3) | The owner's contacts (`friends` scope) |
+| **Dedicated** | a spare phone left plugged in at home | Always, starting at boot | All roles of §7.1, push sender optional | `friends` (default) or `open` |
+
+A dedicated node is a separate install of the same APK. At first launch the user picks **"Use this phone as a node"** instead of creating an identity. That phone never holds an IK or any chats.
+
+Requiring charging is a deliberate choice. A phone on the charger is not in Doze, so it can keep sockets open without wake-lock tricks, and it isn't using its own battery. Requiring unmetered Wi-Fi keeps other people's traffic off the owner's data plan.
+
+#### 7.6.2 Node key and process
+
+- An embedded node uses **its own node key** (`node.key` in a separate directory), never the phone's DK. If the node's PeerId were the DK, everyone using the node could link the owner's chat traffic to the node's address. This matches the reason for DK ≠ IK in §4.1.
+- It runs as a second libp2p swarm on the core's existing Tokio runtime and listens on its own port (default 4001, falling back to a random port). It keeps `mailbox.db` in app-private storage. That file holds only sealed envelopes and chunks, so it sits outside SQLCipher, like on a server.
+- Phone defaults in `Quotas`: **helper**: 512 MiB total, 32 MiB per account, 14-day TTL, at most 50 accounts. **Dedicated**: total chosen at setup (default 4 GiB), other limits as for servers. All §11.1 limits apply unchanged.
+
+#### 7.6.3 Reachability
+
+A node is only fully useful if others can dial it, and most phones can't be dialled. The node tries these in order and reports the result as its **reachability**:
+
+1. **Public IPv6.** Use it if AutoNAT v2 confirms inbound connections work. Many home routers firewall inbound IPv6, so this check is required.
+2. **Port mapping on the home router** with UPnP-IGD, NAT-PMP or PCP (the `libp2p-upnp` behaviour), then confirm with AutoNAT.
+3. **Unreachable.** The node keeps a relay reservation on another node and serves **mailbox only**, through that circuit.
+
+| Reachability | Mailbox | DHT (Kademlia) | Relay server |
+|---|---|---|---|
+| Public (1 or 2) | yes | **server mode** | yes, `friends`-scoped (§7.6.4) |
+| Unreachable (3) | yes, through a relay circuit; media chunks are capped by §6.5, so larger media goes to the recipient's other mailboxes | client mode | no |
+
+Kademlia switches between client and server mode whenever reachability changes (`Behaviour::set_mode`). Phones that come and go are normal for the DHT: records are already replicated (`kad_replication`) and re-published every 6 hours (§6.3).
+
+#### 7.6.4 Scopes: `friends` and `open`
+
+`open` is today's behaviour: anyone can register, limited only by §11.1.
+
+`friends` limits *registration and relay reservations*, not deposits:
+
+- **Register** MUST carry a `FriendProof`. The node accepts it only if `identity_key` is on its **allowlist**:
+  ```protobuf
+  message FriendProof {                // in MbxRegister, field 2
+    bytes  identity_key = 1;           // registering user's IK
+    uint64 timestamp = 2;              // ±5 min, as in §7.3
+    bytes  signature = 3;              // Ed25519(IK, "mesh/mbx/friend/v1" || node_peer_id || MOK_pub || timestamp)
+  }
+  ```
+  A friend's node therefore learns the registering user's IK, which a stranger's node never does (§7.2). That's acceptable here because the operator is already their contact.
+- **Deposit stays unauthenticated.** Knowing the inbox ID is still the capability, so sealed sender (§5.4) is unchanged and the node still doesn't learn who writes to its users.
+- **Relay reservations** are accepted only from DKs of allowlisted contacts. Anyone may open a circuit *to* a reserved peer, because that's how strangers who hold a friend's card reach them.
+- **Allowlist source.** In helper mode it's the owner's contacts (all of them, or those the owner ticks), read straight from the core. In dedicated mode the paired owner pushes it (§7.6.5).
+
+#### 7.6.5 Setup and pairing (dedicated mode)
+
+1. The spare phone shows a **pairing QR**: `MESHNODE2:` + Base45 of `NodePairing { repeated string addrs; bytes node_peer_id; bytes pair_secret /* 32 B */; }`. Older apps can't read `MESHNODE2:`. The screen also shows the `MESHNODE1:` code, so they can add the node in `open` scope.
+2. The owner scans the QR on their everyday phone. The node is added to their node list (§7.1), and the owner's IK becomes the node's **admin** over `/mesh/admin/1.0.0` (request-response). The first request is authenticated with `HMAC(pair_secret, …)`, and every later request is signed by the admin IK. The pair secret is single-use.
+3. The admin can:
+   - push the allowlist, signed by IK
+   - read stats: reachability, accounts, storage used, uptime
+   - switch the scope
+   - unpair
+   Several admins (for example a family) are allowed. Each new admin is added by an existing one.
+4. The node phone asks for the battery-optimisation exemption, starts at boot (`RECEIVE_BOOT_COMPLETED`), and uses the `specialUse` foreground service type (§10.2).
+
+Helper mode has no pairing. It's one switch in Settings → **Help the network**, which explains what the phone will share (§11).
+
+#### 7.6.6 Choosing and using mailboxes
+
+Phone mailboxes come and go, so client behaviour changes in three places:
+
+- **Availability hint.** Add `uint32 availability = 3` to `MailboxRef`, with values 0 = unknown, 1 = always-on (server or dedicated), 2 = intermittent (helper). Old clients ignore the field.
+- **Picking mailboxes.** A user keeps 1–3 mailboxes (§4.2). The app SHOULD include at least one always-on mailbox if it knows of one. It fills the rest with friends' nodes ranked by observed uptime, and announces changes with `MailboxUpdate`.
+- **Sending** (changes §6.4 step 3). Senders try always-on mailboxes before intermittent ones. If the only accepted deposit went to an intermittent mailbox, the sender **keeps retrying direct delivery** with the §6.4 backoff until a `Receipt` arrives. The receiver de-duplicates by `message_id` (§5.3), so a second copy is harmless.
+- **Receiving.** The phone polls **every** mailbox it registered with, not just the first.
+
+#### 7.6.7 Bootstrapping without project nodes
+
+- Every `MailboxRef.node_addrs` in a contact's card adds a **bootstrap candidate**. Two people who swap QR codes in person, where one of them has a reachable phone node, can then talk with no project infrastructure at all.
+- The app caches the addresses of nodes it reached successfully in the `nodes` table and tries them before the shipped defaults.
+- mDNS (§6.1) still connects phones on the same network directly.
+- The shipped default nodes stay as a last resort. They're needed for a first contact made remotely (a `mesh:` link) when neither side has a reachable node. The project's job is to make them **replaceable**, not to remove them.
+
+#### 7.6.8 Limits we accept
+
+- A phone node exposes the owner's **home IP** to everyone who uses it, including strangers depositing to the owner's contacts. The setup screen says so.
+- Helper mailboxes disappear when the owner unplugs. Messages deposited there wait until the owner charges again, which is why §7.6.6 keeps direct retries going.
+- An unreachable phone node gives the network mailbox space only, not relay capacity. Relay capacity still comes from publicly reachable nodes, whether phones on IPv6 or UPnP, or servers.
+- Android may kill a helper node at any time. Both modes have to tolerate a hard stop: SQLite with WAL, and no in-memory-only state that matters.
 
 ---
 
