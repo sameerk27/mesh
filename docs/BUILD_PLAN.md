@@ -11,6 +11,9 @@ Rule: each phase ends with a demo that runs. Don't start the next phase until th
 | D2 | Distribution | F-Droid/APK first, Google Play later |
 | D3 | Who hosts the first 2 nodes | Two small VPSs, 1 vCPU / 1 GB each |
 | D4 | Minimum Android version | API 26 (Android 8.0) |
+| D5 | Helper mode: suggested at onboarding, or Settings only (P8) | Suggested once at onboarding, off until accepted |
+| D6 | Helper phones relay traffic, or hold mail only (P8) | Relay only when reachable, `friends` scope |
+| D7 | Default scope of a dedicated node (P8) | `friends` |
 
 ## 1. Toolchain (one-time setup)
 
@@ -133,6 +136,30 @@ Sizes: S = 1–2 days, M = 3–5 days, L = 1–2 weeks (one developer).
 
 **Done when:** fuzzers run for 24 hours with no crash, and all items in the threat model (§11) are checked off or listed as accepted.
 
+### P8 · Phone nodes (M7) · L — see [PROTOCOL.md §7.6](PROTOCOL.md)
+Goal: the network keeps working when nobody runs a server. Decide D5–D7 first.
+
+| Task | Crate / area | Size |
+|---|---|---|
+| Protobuf: `FriendProof` in `MbxRegister`, `MailboxRef.availability`, `NodePairing`, `/mesh/admin` request and response | mesh-proto | S |
+| Reachability: `libp2p-upnp` port mapping, AutoNAT-confirmed status, Kademlia `set_mode` client ↔ server on each change | mesh-net | M |
+| Relay reservations limited to an allowlist of PeerIds | mesh-net | S |
+| `friends` / `open` scope: check `FriendProof` against the allowlist on Register | mesh-node | S |
+| `/mesh/admin/1.0.0`: pair once with `pair_secret`, then IK-signed allowlist push, stats, scope, unpair | mesh-node | M |
+| Embeddable node: start and stop on an existing runtime, own `node.key`, phone quota profiles, survives being killed (WAL) | mesh-node | S |
+| Mailbox choice by availability and uptime; direct retries continue after an intermittent-only deposit; poll every mailbox | mesh-core | M |
+| Bootstrap from contacts' `node_addrs` and from cached reachable nodes before the shipped defaults | mesh-core | S |
+| FFI: `start_node(mode)`, `stop_node`, `node_info` (reachability, accounts, storage), pairing QR, `pair_node(code)` | mesh-ffi | S |
+| Helper mode: Settings → **Help the network**; WorkManager (charging + unmetered) starts the service, which stops when either condition ends | android | M |
+| Dedicated mode: "Use this phone as a node" at first launch, status screen with pairing QR, start at boot, battery-optimisation prompt, `specialUse` service | android | M |
+| Pair a node by scanning `MESHNODE2:`; choose which contacts it serves; show the node in the Network screen (6) | android | S |
+| Abuse tests for the new paths: unlisted IK registers, stale `FriendProof`, unlisted relay reservation, admin replay | mesh-node, mesh-net | S |
+
+**Done when:**
+1. With **no VPS node** in either app, two phones on mobile data from different carriers add each other by QR and chat. The only node is a spare phone in dedicated mode on home Wi-Fi with UPnP. All three paths work: direct, relayed through the spare phone, and its mailbox.
+2. Helper mode: Bob's phone is charging on Wi-Fi with helper mode on, and Alice uses it as a mailbox. Carol messages Alice while Alice is off; the message is held on Bob's phone and arrives when Alice comes back. If Bob unplugs first, the message arrives once Bob plugs in again or Carol's direct retry reaches Alice.
+3. On a router without UPnP, the spare phone reports itself as unreachable, keeps serving mail through a relay, and stops offering relay or DHT server mode.
+
 ## 4. Timeline (one full-time developer)
 
 | Phase | Weeks | Total |
@@ -144,8 +171,9 @@ Sizes: S = 1–2 days, M = 3–5 days, L = 1–2 weeks (one developer).
 | P5 | 2.5 | 11.5 |
 | P6 | 1.5 | 13 |
 | P7 | 2 | 15 |
+| P8 | 3 | 18 |
 
-Expect about 15 weeks to a beta. P3 is the riskiest phase (NAT traversal), so allow +2 weeks of buffer there.
+Expect about 15 weeks to a beta, and 18 weeks to one that works without project servers. P3 is the riskiest phase (NAT traversal), so allow +2 weeks of buffer there.
 
 ## 5. Risks
 
@@ -156,6 +184,8 @@ Expect about 15 weeks to a beta. P3 is the riskiest phase (NAT traversal), so al
 | vodozemac API changes | Pin the version and keep the wrapper thin |
 | Battery drain | Always-on mode is opt-in; profile with Battery Historian in P6 |
 | Google Play rejects `specialUse` | Ship on F-Droid first; Play gets the UnifiedPush-only build |
+| Few home routers allow UPnP, and IPv6 inbound is firewalled (P8) | Unreachable phone nodes still serve mail through a relay; measure reachability rates in the P8 demo; project nodes stay as the fallback |
+| Phone node exposes the owner's home IP (P8) | Explained on the setup screen; `friends` scope by default keeps the audience small |
 
 ## 6. Working method to save tokens and time with Claude
 

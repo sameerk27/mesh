@@ -403,7 +403,7 @@ Helper mode has no pairing. It's one switch in Settings → **Help the network**
 
 #### 7.6.6 Choosing and using mailboxes
 
-Phone mailboxes come and go, so client behaviour changes in three places:
+Phone mailboxes come and go, so client behaviour changes in four places:
 
 - **Availability hint.** Add `uint32 availability = 3` to `MailboxRef`, with values 0 = unknown, 1 = always-on (server or dedicated), 2 = intermittent (helper). Old clients ignore the field.
 - **Picking mailboxes.** A user keeps 1–3 mailboxes (§4.2). The app SHOULD include at least one always-on mailbox if it knows of one. It fills the rest with friends' nodes ranked by observed uptime, and announces changes with `MailboxUpdate`.
@@ -538,6 +538,8 @@ From Android 14, every foreground service must declare a type. None of them fits
 |---|---|---|
 | **Passive network observer** (ISP, Wi-Fi) | That you use Mesh (libp2p traffic to known nodes), timing and volume | Content, who you talk to (unless they also watch the peer) |
 | **Community node operator** (relay or mailbox) | Your IP, inbox count, when mail arrives, envelope size buckets, and that two peers are connected through its relay (their PeerIds) | Content, sender identity of mailbox deposits, your IK |
+| **Friend's phone node** (`friends` scope, §7.6.4) | Everything a community node operator learns, **plus your IK** (from `FriendProof`) | Content, who deposits to you |
+| **Everyone using your phone node** | Your home IP and when your node is online (§7.6.8) | Your DK or IK (the node has its own key, §7.6.2) |
 | **DHT participants** | Your PeerId and IP (when you query), random record keys | Who you are, who your contacts are, locator contents |
 | **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates | Your other contacts |
 | **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates | Read your past messages |
@@ -554,6 +556,7 @@ From Android 14, every foreground service must declare a type. None of them fits
 5. The sealed-sender scheme and the rest of this design are **unreviewed**. Get an external review before calling this secure.
 6. A restored backup rolls Olm sessions back (§9). The first message to a contact after a restore may not decrypt until that contact writes first.
 7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
+8. Running a phone node publishes your home IP to its users, and a `friends`-scope node learns its users' IKs (§7.6.4, §7.6.8).
 
 ### 11.1 Node abuse limits (P7)
 
@@ -601,6 +604,7 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 | M4 | Media | Images and video go through direct and mailbox paths, with resume after a network switch |
 | M5 | Wake-up | UnifiedPush and WorkManager deliver within a minute when the app is closed |
 | M6 | Hardening | Keystore wrapping, threat model review, fuzzing of protobuf parsers, external crypto review |
+| M7 | Phone nodes | Two phones on different carriers chat through a spare phone at home acting as the only node (§7.6) |
 
 ---
 
@@ -612,3 +616,4 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 4. **Contact discovery:** is QR/link-only acceptable, or do you want optional username lookup? A username lookup would need a registry, which reintroduces a central point.
 5. **Video caps:** are 3 minutes and 50 MB direct / 25 MB via mailbox right for your users?
 6. **Relay-only mode by default?** It's more private (contacts don't learn your IP) but slower and costs node bandwidth.
+7. **Phone nodes (§7.6):** should helper mode be suggested during onboarding, or stay hidden in Settings? Should helper phones relay at all, or only hold mail? Should a dedicated node default to `friends` or to `open`?
