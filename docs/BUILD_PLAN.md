@@ -14,6 +14,13 @@ Rule: each phase ends with a demo that runs. Don't start the next phase until th
 | D5 | Helper mode: suggested at onboarding, or Settings only (P8) | Suggested once at onboarding, off until accepted |
 | D6 | Helper phones relay traffic, or hold mail only (P8) | Relay only when reachable, `friends` scope |
 | D7 | Default scope of a dedicated node (P8) | `friends` |
+| D8 | Group crypto: Megolm (vodozemac, already used) or MLS (`openmls`) (P9) | Megolm over pairwise Olm (§5.5.1) |
+| D9 | Largest group (P9) | 50 members: fan-out costs N−1 envelopes per message, and the roster must fit in one 64 KiB payload |
+| D10 | Can group members who aren't contacts find each other's IP for direct delivery? (P9) | No: no locator secret in group cards; they reach each other through mailboxes |
+| D11 | Who may add members (P9) | Admins only; any member may leave |
+| D12 | Do new members see messages from before they joined? (P9) | No |
+| D13 | Group media through mailboxes (P9) | Upload once to the sender's own mailbox, read by token (small `mesh-node` change); per-member upload up to 5 MB only when no node supports it |
+| D14 | Read receipts in groups (P9) | Delivered and read receipts, sent only to the author; a Settings switch turns read receipts off |
 
 ## 1. Toolchain (one-time setup)
 
@@ -160,6 +167,31 @@ Goal: the network keeps working when nobody runs a server. Decide D5–D7 first.
 2. Helper mode: Bob's phone is charging on Wi-Fi with helper mode on, and Alice uses it as a mailbox. Carol messages Alice while Alice is off; the message is held on Bob's phone and arrives when Alice comes back. If Bob unplugs first, the message arrives once Bob plugs in again or Carol's direct retry reaches Alice.
 3. On a router without UPnP, the spare phone reports itself as unreachable, keeps serving mail through a relay, and stops offering relay or DHT server mode.
 
+### P9 · Group chat (M8) · L — see [PROTOCOL.md §5.5](PROTOCOL.md)
+Goal: chats with up to 50 people, no server and no new crypto library. D8–D14: defaults accepted on 2026-11-20. Start only after P8 is committed: migration v6 follows P8's v5, and P8 also changes `Nav.kt`, `Settings.kt` and the core.
+
+| Task | Crate / area | Size |
+|---|---|---|
+| Protobuf: `ContactCard.features`, `Payload.group` and bodies 19–24, `Receipt.group_id`, `GroupCiphertext`, `MbxGetChunk` token fields, `MailboxResponse.features` | mesh-proto | S |
+| Megolm wrapper: outbound and inbound sessions, export at current index, pickling, replay check by index | mesh-crypto | S |
+| Group card sign and verify (`mesh/gcard/v1`); commit hash and signature (`mesh/gcommit/v1`); state hash | mesh-crypto | S |
+| Group state machine: apply and validate commits, member-only-self rule, fork rule (smaller hash wins) with 16-state rollback, gaps and `GroupSync` | mesh-core | L |
+| Migration v6: groups, members, states, commits, group inboxes, Megolm tables, pending, receipts, group-peer contact state, `group_id` columns | mesh-store | M |
+| Invite, join, leave, remove, roles, rename; group peers as contacts state 3; accept pre-keys from rostered IKs | mesh-core | M |
+| Send: Megolm once, seal per member, outbox fan-out to group inboxes; lazy rotation (removal, 100 messages, 7 days); `GroupKey` before the first message | mesh-core | M |
+| Receive: Inner type 2, pending until the key arrives, `GroupKeyRequest`, out-of-sync detection | mesh-core | M |
+| Receipts to the author only; per-member status; aggregate status | mesh-core | S |
+| Group media: upload once to the sender's group inbox, token read on the node, per-member fallback ≤ 5 MB | mesh-core, mesh-node | M |
+| FFI: group calls, `GroupView`, `GroupMemberView`, `MemberReceiptView`, `on_group_invite`, `on_group_changed`, `MessageView.group` | mesh-ffi | S |
+| Android: groups in Chats, New group, group mode in Conversation (names, system lines, info sheet), Group info, Group invite | android | L |
+| Tests: fork convergence, removed member can't decrypt, key-before-message reordering, split-view detection, token-read limits | mesh-core, mesh-node | M |
+
+**Done when:**
+1. A fake-transport test with 5 cores: everyone sends 200 messages in one group with shuffled delivery, no losses and no duplicates. Two admins commit on the same epoch and every core ends on the same `state_hash`.
+2. Three phones on mobile data: Alice has Bob and Carol as contacts, but Bob and Carol aren't each other's contacts. Alice makes a group with both. All three chat, Carol's messages reach Bob through his mailbox while Bob is switched off, and an image reaches Bob from Carol's mailbox after Carol has gone offline.
+3. Alice removes Carol. Carol's app shows that she was removed, and envelopes for the group captured on Carol's mailbox after that point don't decrypt with Carol's stored sessions (checked with `mesh-cli`).
+4. A contact on an older build, without the groups bit, isn't offered in the member picker.
+
 ## 4. Timeline (one full-time developer)
 
 | Phase | Weeks | Total |
@@ -172,8 +204,9 @@ Goal: the network keeps working when nobody runs a server. Decide D5–D7 first.
 | P6 | 1.5 | 13 |
 | P7 | 2 | 15 |
 | P8 | 3 | 18 |
+| P9 | 3.5 | 21.5 |
 
-Expect about 15 weeks to a beta, and 18 weeks to one that works without project servers. P3 is the riskiest phase (NAT traversal), so allow +2 weeks of buffer there.
+Expect about 15 weeks to a beta, 18 weeks to one that works without project servers, and about 21.5 weeks with group chat. P3 is the riskiest phase (NAT traversal), so allow +2 weeks of buffer there.
 
 ## 5. Risks
 
@@ -186,6 +219,8 @@ Expect about 15 weeks to a beta, and 18 weeks to one that works without project 
 | Google Play rejects `specialUse` | Ship on F-Droid first; Play gets the UnifiedPush-only build |
 | Few home routers allow UPnP, and IPv6 inbound is firewalled (P8) | Unreachable phone nodes still serve mail through a relay; measure reachability rates in the P8 demo; project nodes stay as the fallback |
 | Phone node exposes the owner's home IP (P8) | Explained on the setup screen; `friends` scope by default keeps the audience small |
+| Concurrent group commits fork and confuse users (P9) | Deterministic fork rule plus a convergence test with shuffled delivery; most groups have one admin |
+| Group fan-out drains battery and mailbox quota (P9) | 50-member cap, receipts to the author only, media uploaded once (D13) |
 
 ## 6. Working method to save tokens and time with Claude
 

@@ -2,7 +2,7 @@
 
 **Status:** Draft v0.1, for review. Nothing here is implemented yet.
 **Date:** 2026-11-17
-**Scope:** 1:1 messaging (text, images, video) between Android phones over the internet with no central server. Group chat and local BLE mesh come later (§13).
+**Scope:** 1:1 messaging (text, images, video) between Android phones over the internet with no central server. Group chat is drafted in §5.5 (P9); local BLE mesh comes later (§13).
 
 Words in **MUST / SHOULD / MAY** follow RFC 2119.
 
@@ -22,7 +22,7 @@ Words in **MUST / SHOULD / MAY** follow RFC 2119.
 ### Non-goals (v1)
 
 - Anonymity against a global network observer. Use Tor or a VPN if you need that; §11 lists what leaks.
-- Group chats, multi-device sync, voice and video calls.
+- Multi-device sync, voice and video calls. (Group chats were a v1 non-goal; they are now drafted for P9 in §5.5.)
 - iOS. The Rust core is portable, but v1 targets Android only.
 - Hiding the fact that someone uses Mesh.
 
@@ -196,12 +196,303 @@ message Envelope {
 ```protobuf
 message Inner {
   bytes sender_identity_key = 1;
-  uint32 olm_message_type = 2;     // 0 = pre-key, 1 = normal
+  uint32 olm_message_type = 2;     // 0 = pre-key, 1 = normal, 2 = Megolm group message (§5.5.6)
   bytes olm_ciphertext = 3;
 }
 ```
 
 The result is that a mailbox or relay sees only *an inbox ID, a size bucket, and a time*. It never learns who sent the envelope, and it can't link two envelopes from the same sender to each other through their content.
+
+### 5.5 Group chats (P9, draft for review)
+
+**Why.** Groups are the most-asked-for feature after media, and §13 left the choice of Megolm or MLS open. This section picks one and fits groups onto what already exists: pairwise Olm sessions, sealed envelopes, the outbox, mailboxes and the chunk store. Decisions D8–D14 in BUILD_PLAN.md are settled: the defaults were accepted on 2026-11-20.
+
+#### 5.5.1 Crypto: Megolm over pairwise Olm
+
+| | Megolm (vodozemac) | MLS (`openmls`) |
+|---|---|---|
+| New dependency | None: `vodozemac::megolm` is already in the tree, and was in the 2022 audit | `openmls` plus its crypto provider and storage traits |
+| Needs ordered commits | No. Each sender's key goes out over Olm whenever it changes | **Yes.** Every member must process commits in one agreed order. That normally needs a delivery service, which we don't have; with members offline for days, forks are routine |
+| Offline members | Fine: a key share is just one more Olm message in their mailbox | A member who misses a commit can't decrypt anything later until it catches up |
+| Forward secrecy | Per sender session: receivers can't go back before the index they were given | Per epoch, stronger |
+| Post-compromise security | Only when the sender rotates (§5.5.5) | Built in, on every commit |
+| Cost per message | One Megolm encryption, then N−1 sealed envelopes (fan-out) | One encryption, but still N−1 deposits here, because mailboxes are per user |
+| Group size | Fan-out cost grows with N; fine to about 50 | Scales to thousands, which we can't deliver anyway |
+
+**Choice: Megolm**, each member holding one outbound session and sharing its key with every other member over the existing pairwise Olm sessions (the "sender keys" design of Signal and Matrix). MLS's main win, post-compromise security, depends on an ordering service that a serverless design doesn't have, and its other win, scaling, doesn't help when every message is fanned out per mailbox anyway. Revisit MLS when there's multi-device (§13) or a group size above 50 (D9).
+
+#### 5.5.2 Group identity and roster
+
+- A group is a random 16-byte **`group_id`** chosen by its creator.
+- Its **state** is: `group_id`, `epoch` (u64, starts at 0), `name` (≤ 64 bytes), an optional avatar (a `MediaManifest`), the members, and `parent_hash`. Each member is `{identity_key, role, card, joined_epoch}`. Roles are **admin** and **member**; the creator starts as the only admin.
+- Every member is reached through a **group card**: a normal `ContactCard` with an **empty `locator_secret`** and **one fresh inbox ID per group** on each of the member's mailboxes, signed for that group:
+  `SignedGroupCard.signature = Ed25519(IK, "mesh/gcard/v1" || group_id || card)`.
+  Binding the card to `group_id` stops an admin from replaying a member's card into another group. One inbox per group (not per member) keeps a group card the same for everyone, and leaving the group simply deletes that inbox (§7.2).
+- **State hash.** `state_hash = BLAKE3("mesh/gstate/v1" || group_id || u64_be(epoch) || lp(name) || lp(avatar) || u32_be(n) || for each member in IK order: IK || u8(role) || BLAKE3(card) || u64_be(joined_epoch) || parent_hash)`, with `lp` as in §7.6.9. It's defined on these fields, not on protobuf bytes, so every client computes the same value.
+- **Members who aren't contacts.** Two members may never have scanned each other's QR codes. Each holds the other only as a **group peer**: a contacts row with a new state 3 that the Contacts screen doesn't list and the P8 allowlist doesn't include. They get an Olm session from the group card (fallback key, or a one-time key claimed with the group inbox ID, §7.4), so the whole 1:1 pipeline is reused. An incoming pre-key message from an IK that is in one of our rosters is accepted as that group peer without a contact request. A group peer who later swaps QR codes in person becomes a normal contact (state 1) in place.
+- **Without a locator secret**, non-contacts can't find each other's IP (D10). Traffic between them goes through mailboxes, or directly only over a connection that already exists (§6.4 step 1, e.g. on the same LAN through mDNS). Contacts use the full §6.4 path as now.
+- Members' group cards say whether they support groups: `ContactCard.features` (new field 11), bit 0 = groups. The app only offers contacts with that bit in the member picker.
+
+#### 5.5.3 Membership changes (commits)
+
+Every change is a **`GroupCommit`** from epoch `e` to `e+1`, signed by its author and fanned out over pairwise Olm to every member of both the old and the new state (so a removed member learns it was removed).
+
+```
+commit_hash = BLAKE3(GroupCommit with signature empty)
+signature   = Ed25519(author IK, "mesh/gcommit/v1" || commit_hash)
+```
+
+A receiver applies a commit only if all of these hold:
+1. `epoch` = its current epoch + 1, and `parent_hash` = its current `state_hash`. A commit from further ahead waits (up to 64 per group) while the receiver asks the author for the missing ones with `GroupSync`.
+2. The author is a member at the parent epoch.
+3. An **admin** may make any change. A **member** may only change its own entry: leave, or replace its own card (new mailboxes, DK or fallback key).
+4. Every added card verifies under its IK and names this `group_id`; the group stays within the size cap (D9); at least one admin remains. The last admin can only leave in a commit that also promotes someone.
+5. The `state_hash` in the commit equals the hash of the state after applying it.
+
+Changes: `add` (a member with its signed group card), `remove`, `set_role`, `name`, `avatar`, `update_card`.
+
+**Concurrent commits.** There is no server to order them, so two admins (or an admin and a leaving member) may both commit on epoch `e`. Rule: **the commit with the smaller `commit_hash` wins.** A client that applied the loser rolls back to `e` (it keeps the last 16 states), applies the winner, and drops anything built on the loser. If the loser was its own commit, it re-issues whatever changes are still valid as `e+1`. Rollback never un-rotates a Megolm session (§5.5.5): rotating too often is harmless. A client more than 16 epochs off fetches a snapshot with `GroupSync` from an admin.
+
+**Split views.** A malicious admin could send different commits to different members. Every group message carries the sender's `(epoch, state_hash)` (`GroupRef`, §5.5.6). A receiver at the same epoch with a different hash, or at a higher epoch than the sender for more than an hour, sends the sender a `GroupSync`; if the conflict stays after syncing, the app shows "this group is out of sync" with the admin whose commit differs. No silent winner.
+
+#### 5.5.4 Create, invite, join, leave, remove
+
+1. **Create.** The creator makes epoch 0 holding only itself as admin, and a group inbox on each of its mailboxes.
+2. **Invite** (admins only, D11). The admin sends each invitee, over their pairwise Olm session, a `GroupInvite` holding a `GroupSnapshot` (the full current state). An admin can only invite its own contacts, because it needs an Olm session with them. The invitee checks the snapshot's `state_hash` and every card signature.
+3. The invitee's app shows the invite like a contact request (§4.2): group name, who invited them, and **every member's name**, since joining shows its IK, name and mailboxes to all of them. Nothing is created until the user accepts. Joining never happens automatically.
+4. **Accept.** The invitee makes its group inboxes and group card and returns a `GroupJoin { accept, card }` to the inviting admin. Declining sends `accept = false` with no card.
+5. **Add.** The admin commits `add`. Every member that applies it starts an Olm session with the new member if it has none, and sends it the **current** key of its outbound Megolm session (§5.5.5). The new member can therefore read from that point on, not earlier (D12).
+6. **Leave.** A member commits its own removal, fans it out, deletes its group inboxes once the commit has gone out, and drops its Megolm sessions for the group. History stays on the phone unless the user deletes it.
+7. **Remove.** An admin commits `remove`. Every member that applies it stops sending to the removed member, marks its own outbound session for rotation, and from then on **drops** group messages from that IK. Messages it sent before the removal but that arrive afterwards are lost for that receiver. Accepting them would let a removed member keep posting with backdated epochs.
+8. Group commits and invites are system lines in the conversation ("Alice added Bob", "Carol left"), so a member added by a rogue admin is always visible.
+
+#### 5.5.5 Megolm sessions and rotation
+
+- Each member keeps **one outbound Megolm session per group**. Its key goes to every other member in a pairwise **`GroupKey`** (`group_id`, `session_id`, the vodozemac `SessionKey` exported at the current index, and the sender's epoch).
+- A member **rotates** (new outbound session, `GroupKey` to every current member) before its next send after any of these: a member was removed or left; its own group card changed; 100 messages on the session; 7 days since the session started. Adding a member doesn't need a rotation: the newcomer gets the key at the current index.
+- Rotation is lazy (at the next send), so a quiet member costs nothing.
+- **Receiving keys.** A `GroupKey` is accepted only over an Olm session with an IK that is in the roster, and is stored against `(group_id, sender IK, session_id)`. That binds the Megolm signing key to the sender, which sealed sender alone does not do (§5.4).
+- **Order.** The `GroupKey` and the first message under a new session are queued for each member in that order in the same per-contact outbox FIFO (§6.4), so they normally arrive in order. If a message arrives first, it waits in `group_pending` (at most 7 days and 1,000 envelopes per group), and the receiver may send the sender one `GroupKeyRequest` per session per hour. The sender answers only with the key at the index it originally shared with that member, recorded in `megolm_shares`.
+- **Old inbound sessions** are kept for 30 days after the sender rotates, for late messages, then deleted. Receivers record the highest Megolm index seen per session and drop replays.
+
+#### 5.5.6 Group messages on the wire
+
+A group message is a normal `Payload` (§5.3) with `group` set, padded to the same buckets, encrypted **once** with the sender's outbound Megolm session, then **sealed separately for each member** (§5.4) with a new `Inner.olm_message_type` value:
+
+| `olm_message_type` | `olm_ciphertext` holds |
+|---|---|
+| 0, 1 | Olm, as now |
+| **2** | a serialized `GroupCiphertext { group_id, session_id, ciphertext /* vodozemac MegolmMessage */ }` |
+
+Old clients reject type 2, and they can't be in groups anyway (they have no `features` bit). Control traffic stays pairwise Olm: `GroupInvite`, `GroupJoin`, `GroupCommit`, `GroupKey`, `GroupKeyRequest`, `GroupSync`, and receipts.
+
+Additions to `mesh.proto` (fields only added, §12):
+
+```protobuf
+message ContactCard {
+  // … fields 1–10 as in §4.2
+  uint32 features = 11;              // bit 0: groups (§5.5)
+}
+
+message Payload {
+  // … fields as in §5.3
+  GroupRef group = 4;                // set on every Megolm-encrypted payload
+  oneof body {
+    // … 10–18 as in §5.3
+    GroupInvite     group_invite = 19;
+    GroupJoin       group_join = 20;
+    GroupCommit     group_commit = 21;
+    GroupKey        group_key = 22;
+    GroupKeyRequest group_key_request = 23;
+    GroupSync       group_sync = 24;
+  }
+}
+
+message Receipt {
+  // … fields 1–2 as now
+  bytes group_id = 3;                // set for receipts of group messages
+}
+
+message GroupRef {
+  bytes  group_id = 1;               // 16 bytes
+  uint64 epoch = 2;                  // the sender's view
+  bytes  state_hash = 3;
+}
+
+message GroupCiphertext {            // Inner.olm_ciphertext when olm_message_type = 2
+  bytes group_id = 1;
+  bytes session_id = 2;
+  bytes ciphertext = 3;              // vodozemac MegolmMessage
+}
+
+enum GroupRole {
+  GROUP_ROLE_UNSPECIFIED = 0;
+  GROUP_ROLE_MEMBER = 1;
+  GROUP_ROLE_ADMIN = 2;
+}
+
+message SignedGroupCard {
+  bytes card = 1;                    // serialized ContactCard, locator_secret empty
+  bytes group_id = 2;
+  bytes signature = 3;               // Ed25519(IK, "mesh/gcard/v1" || group_id || card)
+}
+
+message GroupMember {
+  bytes  identity_key = 1;
+  GroupRole role = 2;
+  SignedGroupCard card = 3;
+  uint64 joined_epoch = 4;
+}
+
+message GroupSnapshot {
+  bytes  group_id = 1;
+  uint64 epoch = 2;
+  string name = 3;
+  MediaManifest avatar = 4;          // optional
+  repeated GroupMember members = 5;  // sorted by identity_key
+  bytes  parent_hash = 6;
+  bytes  state_hash = 7;
+}
+
+message GroupInvite {
+  GroupSnapshot state = 1;
+}
+
+message GroupJoin {
+  bytes  group_id = 1;
+  bool   accept = 2;
+  SignedGroupCard card = 3;          // only when accept
+  uint64 invite_epoch = 4;           // the snapshot's epoch
+}
+
+message GroupChange {
+  oneof change {
+    GroupMember     add = 1;
+    bytes           remove = 2;      // identity_key
+    GroupRoleChange set_role = 3;
+    string          name = 4;
+    MediaManifest   avatar = 5;
+    SignedGroupCard update_card = 6; // the author's own card
+  }
+}
+message GroupRoleChange {
+  bytes identity_key = 1;
+  GroupRole role = 2;
+}
+
+message GroupCommit {
+  bytes  group_id = 1;
+  uint64 epoch = 2;                  // parent epoch + 1
+  bytes  parent_hash = 3;
+  repeated GroupChange changes = 4;
+  bytes  author = 5;                 // IK
+  uint64 created_at_ms = 6;
+  bytes  state_hash = 7;             // after applying
+  bytes  signature = 8;              // Ed25519(author, "mesh/gcommit/v1" || commit_hash)
+}
+
+message GroupKey {
+  bytes  group_id = 1;
+  bytes  session_id = 2;
+  bytes  session_key = 3;            // vodozemac SessionKey (signed by the Megolm key)
+  uint64 epoch = 4;
+}
+
+message GroupKeyRequest {
+  bytes group_id = 1;
+  bytes session_id = 2;
+}
+
+// Request: have_epoch only. Answer: the commits after have_epoch if the
+// sender still has them, otherwise a snapshot.
+message GroupSync {
+  bytes  group_id = 1;
+  uint64 have_epoch = 2;
+  repeated GroupCommit commits = 3;
+  GroupSnapshot snapshot = 4;
+}
+```
+
+**Size.** A Payload is at most 64 KiB (§5.3), and a `GroupSnapshot` carries every member's card (about 650 bytes each). That is one reason for the 50-member cap (D9): 50 cards fit in about 33 KiB with room for the rest.
+
+#### 5.5.7 Delivery, status and receipts
+
+- **Fan-out.** Sending to a group of N writes N−1 outbox rows, one per other member, with the same `message_id`. Each goes through §6.4 and the P8 rules (§7.6.9) unchanged, except that the deposit goes to that member's **group inbox** for this group, picked from their group card (a new `outbox.group_id` column says which). Pairwise group control traffic goes the same way.
+- **Status.** An outgoing group message shows the lowest status across members ("sent" once every member's copy has an ACK or a deposit), and its info sheet lists each member's status.
+- **Receipts** go **only to the author**, pairwise over Olm, as a `Receipt` with `group_id` set, not to the whole group. That's N−1 receipts per message instead of (N−1)². Whether read receipts are sent in groups is D14.
+- **Typing** isn't sent in groups in P9.
+- **Blocking** a group peer drops their group messages and stops our fan-out to them, but doesn't remove them from the roster; only an admin can do that.
+- **Muting** a group is local (no notifications); leaving is the only way to stop the traffic.
+
+#### 5.5.8 Media in groups
+
+The manifest (§8.2) goes inside the Megolm payload, so the chunks are encrypted once with one `file_key` for everyone.
+
+1. **Direct:** each member fetches chunks from the sender over `/mesh/chunk`, as now. Chunk IDs are unguessable, so the sender serves them to any peer that asks.
+2. **Via mailbox (D13).** Uploading every chunk to every member's mailbox would cost N−1 times the file. Instead the sender uploads **once, to its own mailbox**, under its own group inbox (`PutChunk` already accepts the sender's own inbox ID). Members then read with a new **token read**: `MbxGetChunk` gains `inbox_id = 2` and `token = 3`, where `token = HMAC-SHA256(inbox_id, "mesh/chunk-read" || chunk_id)`. The node serves a chunk without a MOK signature only if the chunk was put under that inbox and the token checks. The manifest's `sources` list the sender's mailboxes and its group inbox. Chunks expire with the normal 7-day chunk TTL; the sender can't know when everyone has fetched them.
+3. **Older nodes** don't know the token read. A node that supports it says so in `MailboxResponse.features` (new field 7, bit 0) on Register. If none of the sender's mailboxes does, the sender falls back to uploading to each member's group inbox, and only for files up to 5 MB; larger files go direct only.
+4. The mailbox video cap (25 MB, §8.1) applies to groups too.
+
+#### 5.5.9 Storage (migration v6)
+
+v6 comes after P8's v5, so P9 starts only once P8 is committed.
+
+| Change | Purpose |
+|---|---|
+| `groups (id, group_id UNIQUE, name, avatar, epoch, state_hash, parent_hash, state /* 0 invited, 1 joined, 2 left, 3 removed */, muted, created_at)` | One row per group, including pending invites |
+| `group_members (group_id → groups, identity_key, contact_id → contacts, role, card, joined_epoch, PK(group_id, identity_key))` | Current roster; `contact_id` points at a contact or group-peer row |
+| `group_states (group_id, epoch, state_hash, snapshot, PK(group_id, epoch))` | The last 16 states, for fork rollback and `GroupSync` |
+| `group_commits (group_id, epoch, commit_hash, commit, applied)` | The last 64 commits, and commits waiting for a gap to fill |
+| `group_inboxes (group_id, inbox_id, node_id)` | Our own group inboxes; deleted on leave |
+| `megolm_outbound (group_id PK, session_id, pickle, created_ms, sent_count, rotate)` | Our sending session |
+| `megolm_shares (group_id, session_id, member_ik, first_index)` | Which index each member was given (answers to `GroupKeyRequest`) |
+| `megolm_inbound (group_id, sender_ik, session_id, pickle, max_index, received_ms, retired_ms)` | Others' sessions |
+| `group_pending (hash PK, group_id, sender_ik, session_id, inner, received_ms)` | Messages waiting for their key |
+| `group_receipts (message_id, member_ik, kind, at_ms)` | Per-member status of our group messages |
+| `contacts.state` value 3 = group peer | Members we reach only through a group |
+| `messages.group_id`, `messages.sender_ik`, `outbox.group_id` (nullable) | Group conversations; for an outgoing group message `contact_id` is the first other member at send time and `sender_ik` is NULL |
+
+Keeping `messages.contact_id` NOT NULL avoids rebuilding the `messages` table, which SQLite can't change in place without switching foreign keys off (and `chunks`/`media` cascade from it).
+
+#### 5.5.10 Core and FFI
+
+Core (`mesh-core`), mirroring the 1:1 calls:
+
+```rust
+fn create_group(&self, name: &str, members: &[ContactId]) -> Result<GroupId>;  // epoch 0, then invites
+fn invite_to_group(&self, group: GroupId, members: &[ContactId]) -> Result<()>;
+fn accept_group_invite(&self, group: GroupId) -> Result<()>;
+fn decline_group_invite(&self, group: GroupId) -> Result<()>;
+fn leave_group(&self, group: GroupId) -> Result<()>;
+fn remove_group_member(&self, group: GroupId, member: &IdentityKey) -> Result<()>;
+fn set_group_role(&self, group: GroupId, member: &IdentityKey, role: GroupRole) -> Result<()>;
+fn rename_group(&self, group: GroupId, name: &str) -> Result<()>;
+fn send_group_text(&self, group: GroupId, text: &str, reply_to: Option<MessageId>) -> Result<MessageId>;
+fn send_group_media(&self, group: GroupId, prepared_path: &str, mime: &str) -> Result<MessageId>;
+fn mark_group_read(&self, group: GroupId, up_to: MessageId) -> Result<()>;
+fn groups(&self) -> Result<Vec<GroupView>>;
+fn group_members(&self, group: GroupId) -> Result<Vec<GroupMemberView>>;
+fn group_messages(&self, group: GroupId) -> Result<Vec<MessageView>>;
+fn message_receipts(&self, id: MessageId) -> Result<Vec<MemberReceiptView>>;
+```
+
+New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, role, out-of-sync). `MessageView` gains `group: Option<GroupId>` and `sender_name`. The FFI exports the same calls on `MeshCore` and adds `on_group_invite` and `on_group_changed` to `EventListener`.
+
+#### 5.5.11 Android screens
+
+- **Chats:** groups sit in the same list as 1:1 chats, with a group avatar and the last sender's name.
+- **New group:** pick contacts with the groups bit, then a name; the chat opens at once and shows "waiting for Bob and Carol to join".
+- **Group conversation:** `Conversation.kt` in group mode: sender names on incoming bubbles, system lines for commits, a per-message info sheet with each member's status.
+- **Group info:** members with roles and "not a contact" markers, add, remove, make admin, rename, mute, leave.
+- **Group invite:** like the contact request screen, listing every member before the user joins.
+
+#### 5.5.12 Limits we accept
+
+- No post-compromise security within a sender session: whoever steals a member's inbound sessions reads that sender's later messages until it rotates (≤ 100 messages or 7 days, and on every removal).
+- Members learn of a removal at different times. Until a member applies the commit, it keeps sending to the removed member with its old session.
+- A removed member still knows the other members' group inbox IDs and can deposit junk there. Receivers drop it unread (the sender isn't in the roster). A member who is bothered can rotate its group inbox with an `update_card` commit.
+- Concurrent commits fork briefly. The losing change is redone automatically, but users may see a change appear, vanish and reappear.
+- Mailbox operators who host several members of one group see deposits land in their inboxes within seconds of each other and can guess that those inboxes belong to one group.
 
 ---
 
@@ -312,6 +603,7 @@ The app ships a default list of bootstrap nodes run by the project and lets user
 | `List(since_cursor)` | MOK | Returns envelope IDs and sizes across all of the owner's inboxes |
 | `Fetch(ids)` / `Delete(ids)` | MOK | The client deletes after storing locally |
 | `PutChunk` / `GetChunk`, `DeleteChunks` | Deposit token (§8.3) / MOK | Chunk store for media; the node checks `chunk_id = BLAKE3(data)` |
+| `GetChunk` by token (P9 draft) | Read token over an inbox ID (§5.5.8) | Lets group members fetch chunks the sender put under its own group inbox |
 
 Every MOK-authenticated request carries `Ed25519(MOK, "mesh/mbx/v1" || node_peer_id || op || timestamp || body_hash)`. Timestamps more than ±5 minutes off are rejected.
 
@@ -560,6 +852,10 @@ From Android 14, every foreground service must declare a type. None of them fits
 | **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates | Your other contacts |
 | **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates | Read your past messages |
 | **Push distributor** | That something arrived, and when | Anything else |
+| **Group member** (including a malicious one, §5.5) | Every member's IK, group display name, DK and mailbox addresses; group messages from when it joined; can deposit to every member's group inbox | Messages from before it joined; other members' IPs, unless they are also its contacts (no locator secret in group cards); forging another member's messages (Megolm signatures); members' other contacts |
+| **Group admin** (malicious) | Everything a member learns; can add, remove and rename. Every change is a system line all members see | Reading history through a member it adds; forging a member's card; showing members different rosters without the app flagging "out of sync" (§5.5.3) |
+| **Removed group member** | Group messages sent before the senders rotated; can keep depositing junk to group inboxes (dropped unread) | Anything sent after each sender's next rotation |
+| **Mailbox operator hosting several members of one group** | That those inboxes receive deposits within seconds of each other, so probably share a group | Who sent them, the group's name or roster |
 | **Stolen phone, locked** | Nothing, if the DB key is gated by Keystore and the device is encrypted | — |
 | **Stolen phone, unlocked, or malware** | Everything. Out of scope. | — |
 | **Sybil / eclipse attack on the DHT** | Can block locator lookups (denial of service) | Forge locators (they're signed), read them (they're encrypted) |
@@ -573,6 +869,7 @@ From Android 14, every foreground service must declare a type. None of them fits
 6. A restored backup rolls Olm sessions back (§9). The first message to a contact after a restore may not decrypt until that contact writes first.
 7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
 8. Running a phone node publishes your home IP to its users, and a `friends`-scope node learns its users' IKs (§7.6.4, §7.6.8).
+9. Groups (§5.5): Megolm has no post-compromise security within a sender session; members apply a removal at different times; concurrent membership changes fork briefly before the deterministic rule settles them (§5.5.12).
 
 ### 11.1 Node abuse limits (P7)
 
@@ -583,6 +880,7 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 | Minting accounts to multiply the storage quota | New accounts per source IP per hour [20]; node-wide disk budget for envelopes + chunks [16 GiB, `--storage-gib`] |
 | Flooding an inbox / probing for inbox IDs | Deposits per inbox per minute [120] and per IP per minute [600]; unknown IDs count too |
 | Draining one-time keys | Claims per inbox per hour [10] and per IP per hour [120] |
+| Using token reads as free file hosting (P9 draft, §5.5.8) | Token reads per inbox per minute [600] and per IP per minute [1,200]; chunks still count against the uploader's quota and 7-day TTL |
 | Hammering signed operations | Signed requests per account per minute [1,200] |
 | Memory growth from random keys | Inbox IDs must be 32 bytes before any table sees them; each rate-limit table holds at most 100,000 keys between sweeps |
 | Connection floods | libp2p connection limits on nodes: 8,192 established inbound, 512 pending, 32 per peer; 512 direct inbound per IP (loose, for carrier NAT); 64 concurrent streams per protocol per connection |
@@ -607,7 +905,7 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 
 1. **Local mesh:** BLE (reusing SocialMesh's Android driver approach) and Wi-Fi Direct, with store-and-forward between phones that are physically close.
 2. **Multiple devices:** extra DKs per IK, with per-device Olm sessions (like Matrix).
-3. **Groups:** Megolm (also in vodozemac) or MLS (`openmls`).
+3. **Groups:** drafted in §5.5 for P9 (Megolm over pairwise Olm). MLS stays a later option for multi-device or groups over 50.
 4. **Encrypted backup and restore.**
 5. **Post-quantum hybrid handshake.**
 6. **Node directory and health checks** so users can discover community nodes.
@@ -625,6 +923,7 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 | M5 | Wake-up | UnifiedPush and WorkManager deliver within a minute when the app is closed |
 | M6 | Hardening | Keystore wrapping, threat model review, fuzzing of protobuf parsers, external crypto review |
 | M7 | Phone nodes | Two phones on different carriers chat through a spare phone at home acting as the only node (§7.6) |
+| M8 | Group chat | Three phones, two of which aren't each other's contacts, chat and share an image in one group; a removed member can't read what follows (§5.5) |
 
 ---
 
@@ -637,3 +936,4 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 5. **Video caps:** are 3 minutes and 50 MB direct / 25 MB via mailbox right for your users?
 6. **Relay-only mode by default?** It's more private (contacts don't learn your IP) but slower and costs node bandwidth.
 7. **Phone nodes (§7.6):** should helper mode be suggested during onboarding, or stay hidden in Settings? Should helper phones relay at all, or only hold mail? Should a dedicated node default to `friends` or to `open`?
+8. **Groups (§5.5):** Megolm or MLS, group size cap, whether non-contacts in a group may find each other's IP, who may add members, history for new members, mailbox media upload, and read receipts. These are D8–D14 in BUILD_PLAN.md. **Decided 2026-11-20: the defaults there.**
