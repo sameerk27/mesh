@@ -87,9 +87,15 @@ CREATE TABLE IF NOT EXISTS fallback_keys (
 "#;
 
 /// Fixed-window counters keyed by anything hashable.
-#[derive(Default)]
 struct Windows<K> {
     map: HashMap<K, (u64, u32)>,
+}
+
+// Manual impl: `#[derive(Default)]` would require `K: Default`, which `IpAddr` lacks.
+impl<K> Default for Windows<K> {
+    fn default() -> Self {
+        Self { map: HashMap::new() }
+    }
 }
 
 impl<K: std::hash::Hash + Eq> Windows<K> {
