@@ -22,6 +22,7 @@ message ContactCard {
 message MailboxRef {
   repeated string node_addrs = 1;     // multiaddrs of the community node
   bytes  inbox_id = 2;                // 32 bytes, unique to this contact (§7.2)
+  uint32 availability = 3;            // §7.6.6: 0 = unknown, 1 = always-on, 2 = intermittent
 }
 
 message SignedContactCard {
@@ -188,6 +189,14 @@ message MailboxRequest {
 
 message MbxRegister {
   string push_endpoint = 1;           // optional UnifiedPush URL (§7.5)
+  FriendProof friend = 2;             // required by `friends`-scoped nodes (§7.6.4)
+}
+
+// §7.6.4: proves the registering user holds an IK on the node's allowlist.
+message FriendProof {
+  bytes  identity_key = 1;            // registering user's IK
+  uint64 timestamp = 2;               // unix seconds, ±5 min
+  bytes  signature = 3;               // Ed25519(IK, "mesh/mbx/friend/v1" || lp(node_peer_id) || MOK_pub || u64_be(timestamp))
 }
 message MbxCreateInbox {
   bytes inbox_id = 1;
@@ -237,6 +246,7 @@ enum MbxStatus {
   MBX_RATE_LIMITED = 7;
   MBX_DISABLED = 8;                   // role switched off on this node
   MBX_INTERNAL = 9;
+  MBX_FRIENDS_ONLY = 10;              // §7.6.4: this node registers allowlisted contacts only
 }
 
 message MailboxItem {
@@ -288,4 +298,80 @@ message KeysResponse {
   SignedOneTimeKey one_time_key = 3;  // Claim, when one is left
   KeyUpdate fallback = 4;             // Claim, when uploaded
   uint32 remaining = 5;               // Upload: keys now held
+}
+
+// ───────────── §7.6 Phone nodes ─────────────
+
+// Pairing QR of a dedicated phone node: "MESHNODE2:" + Base45(NodePairing).
+message NodePairing {
+  repeated string addrs = 1;          // multiaddrs ending in /p2p/<node_peer_id>
+  bytes  node_peer_id = 2;
+  bytes  pair_secret = 3;             // 32 bytes, single use
+}
+
+enum NodeScope {
+  NODE_SCOPE_UNSPECIFIED = 0;
+  NODE_SCOPE_FRIENDS = 1;             // registration and relay for allowlisted contacts only
+  NODE_SCOPE_OPEN = 2;                // anyone, within §11.1 limits
+}
+
+enum Reachability {
+  REACHABILITY_UNKNOWN = 0;
+  REACHABILITY_PUBLIC = 1;            // IPv6 or a mapped port, confirmed (§7.6.3)
+  REACHABILITY_UNREACHABLE = 2;       // mailbox only, through a relay circuit
+}
+
+// /mesh/admin/1.0.0 (§7.6.5). Every request is signed by an admin IK:
+// Ed25519(IK, "mesh/admin/v1" || lp(node_peer_id) || lp(op) || u64_be(timestamp_ms) || BLAKE3(body)).
+// Pair additionally carries HMAC-SHA256(pair_secret, the same message).
+message AdminRequest {
+  bytes  admin_key = 1;               // IK public, 32 bytes
+  uint64 timestamp_ms = 2;            // ±5 min, and strictly increasing per admin
+  bytes  signature = 3;
+  bytes  pair_mac = 4;                // Pair only
+  oneof op {
+    AdmPair pair = 10;
+    AdmSetAllowlist allowlist = 11;
+    AdmStats stats = 12;
+    AdmSetScope scope = 13;
+    AdmUnpair unpair = 14;
+    AdmAddAdmin add_admin = 15;
+  }
+}
+
+message AdmPair {}
+message AllowedContact {
+  bytes identity_key = 1;             // may register (§7.6.4)
+  bytes device_key = 2;               // may hold a relay reservation
+}
+// Replaces this admin's part of the allowlist.
+message AdmSetAllowlist {
+  repeated AllowedContact contacts = 1;
+}
+message AdmStats {}
+message AdmSetScope {
+  NodeScope scope = 1;
+}
+// Removes the signing admin and its allowlist entries.
+message AdmUnpair {}
+message AdmAddAdmin {
+  bytes identity_key = 1;
+}
+
+message NodeStats {
+  Reachability reachability = 1;
+  NodeScope scope = 2;
+  uint32 accounts = 3;
+  uint64 storage_used = 4;            // bytes of envelopes and chunks
+  uint64 storage_total = 5;           // the node's disk budget
+  uint64 uptime_secs = 6;
+  uint32 allowlisted = 7;
+  uint32 admins = 8;
+  repeated string addrs = 9;          // dialable addresses, ending in /p2p/<node_peer_id>
+}
+
+message AdminResponse {
+  MbxStatus status = 1;
+  string error = 2;
+  NodeStats stats = 3;
 }

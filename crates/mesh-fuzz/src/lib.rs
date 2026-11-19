@@ -24,7 +24,7 @@ fn round_trip<T: Message + Default + PartialEq + std::fmt::Debug>(data: &[u8]) {
 
 /// Every protobuf message that is decoded from untrusted bytes, chosen by the
 /// first byte so one target covers them all.
-pub const PROTO_TYPES: u8 = 18;
+pub const PROTO_TYPES: u8 = 21;
 
 pub fn proto_decode(data: &[u8]) {
     let Some((&which, rest)) = data.split_first() else { return };
@@ -46,7 +46,10 @@ pub fn proto_decode(data: &[u8]) {
         14 => round_trip::<KeysResponse>(rest),
         15 => round_trip::<KeyUpdate>(rest),
         16 => round_trip::<SignedOneTimeKey>(rest),
-        _ => round_trip::<Receipt>(rest),
+        17 => round_trip::<Receipt>(rest),
+        18 => round_trip::<AdminRequest>(rest),
+        19 => round_trip::<AdminResponse>(rest),
+        _ => round_trip::<NodePairing>(rest),
     }
 }
 
@@ -149,6 +152,9 @@ pub fn contact_card_qr(data: &[u8]) {
     let _ = mesh_crypto::decode_qr(s);
     // Also without the prefix check getting in the way.
     let _ = mesh_crypto::decode_qr(&format!("{}{s}", mesh_crypto::QR_PREFIX));
+    // Node pairing codes (§7.6.5) are scanned the same way.
+    let _ = mesh_crypto::decode_node_pairing(s);
+    let _ = mesh_crypto::decode_node_pairing(&format!("{}{s}", mesh_crypto::NODE_PAIRING_PREFIX));
 }
 
 /// A DHT record value (§6.3): anyone can put any bytes under any key.

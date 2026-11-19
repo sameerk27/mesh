@@ -4,7 +4,8 @@
 //! 1. A live connection to the contact's DK → `/mesh/msg`.
 //! 2. Locator lookup (cached ≤ 10 min) → dial direct addresses (3 s), then
 //!    relay circuits (DCUtR upgrades in the background) → `/mesh/msg`.
-//! 3. Deposit at the first of the contact's mailboxes that accepts.
+//! 3. Deposit at the first of the contact's mailboxes that accepts, always-on
+//!    ones before intermittent ones (§7.6.6).
 //! 4. Otherwise `Unreachable`; the outbox retries with backoff.
 
 use std::collections::HashMap;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{locator_epoch, locator_record_key, open_locator};
 use mesh_net::{Multiaddr, NetHandle, PeerId, is_relayed, peer_id_from_device_key, peer_of};
-use mesh_proto::{Envelope, Locator, MailboxRequest, MbxDeposit, MbxStatus, Message, mailbox_request};
+use mesh_proto::{Envelope, Locator, MailboxRef, MailboxRequest, MbxDeposit, MbxStatus, Message, availability, mailbox_request};
 use tokio::time::timeout;
 
 use crate::transport::{BoxFuture, Delivery, Route, Transport, TransportError};
@@ -126,8 +127,12 @@ impl Shared {
                 Err(e) => why.push(e),
             }
         }
+        if route.direct_only {
+            return Err(TransportError::Unreachable(why.join("; ")));
+        }
         match self.mailbox(&route, bytes).await {
-            Ok(()) => Ok((Delivery::Mailbox, Path::Mailbox)),
+            Ok(false) => Ok((Delivery::Mailbox, Path::Mailbox)),
+            Ok(true) => Ok((Delivery::IntermittentMailbox, Path::Mailbox)),
             Err(e) => {
                 why.push(e);
                 Err(TransportError::Unreachable(why.join("; ")))
@@ -256,10 +261,17 @@ impl Shared {
         Some(loc)
     }
 
-    /// Step 3: deposit at the first mailbox that accepts.
-    async fn mailbox(&self, route: &Route, bytes: Vec<u8>) -> Result<(), String> {
+    /// Step 3: deposit at the first mailbox that accepts, trying always-on
+    /// mailboxes first. Returns whether the one that took it is intermittent.
+    async fn mailbox(&self, route: &Route, bytes: Vec<u8>) -> Result<bool, String> {
         let mut why = Vec::new();
-        for mb in &route.mailboxes {
+        let mut order: Vec<&MailboxRef> = route.mailboxes.iter().collect();
+        order.sort_by_key(|m| match m.availability {
+            availability::ALWAYS_ON => 0,
+            availability::INTERMITTENT => 2,
+            _ => 1,
+        });
+        for mb in order {
             for addr in &mb.node_addrs {
                 let Ok(addr) = addr.parse::<Multiaddr>() else { continue };
                 let Some(node) = peer_of(&addr) else { continue };
@@ -271,7 +283,9 @@ impl Shared {
                     })),
                 };
                 match timeout(REQUEST, self.net.mailbox(node, vec![addr], req)).await {
-                    Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => return Ok(()),
+                    Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => {
+                        return Ok(mb.availability == availability::INTERMITTENT);
+                    }
                     Ok(Ok(r)) => why.push(format!("mailbox: {:?} {}", r.status(), r.error)),
                     Ok(Err(e)) => why.push(format!("mailbox: {e}")),
                     Err(_) => why.push("mailbox: timeout".into()),

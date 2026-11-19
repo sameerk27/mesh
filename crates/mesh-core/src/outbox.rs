@@ -45,7 +45,8 @@ pub(crate) async fn run(inner: Arc<Inner>) {
                 next_due = Some(next_due.map_or(head.next_attempt_ms, |d| d.min(head.next_attempt_ms)));
                 continue;
             }
-            let Some(route) = inner.route(head.contact_id) else { continue };
+            let Some(mut route) = inner.route(head.contact_id) else { continue };
+            route.direct_only = head.held;
             in_flight.insert(head.contact_id);
             let inner = inner.clone();
             tasks.spawn(async move {
@@ -80,10 +81,16 @@ impl Inner {
         // A media manifest that didn't go over a direct connection: the
         // recipient may not reach us for the chunks, so copy them to their
         // mailbox chunk store too (§8.3 step 2).
-        let needs_upload = matches!(result, Ok(Delivery::Mailbox | Delivery::Relayed));
+        let needs_upload =
+            !row.held && matches!(result, Ok(Delivery::Mailbox | Delivery::IntermittentMailbox | Delivery::Relayed));
         let outcome = match result {
             Ok(Delivery::Direct | Delivery::Relayed) => Outcome::Done(DeliveryStatus::Sent),
             Ok(Delivery::Mailbox) => Outcome::Done(DeliveryStatus::Mailbox),
+            Ok(Delivery::IntermittentMailbox) => {
+                // §7.6.6: it may sit on an unplugged phone; keep trying directly.
+                let delay = backoff(1, self.config.retry_base, self.config.retry_cap);
+                Outcome::Held(now + delay.as_millis() as u64)
+            }
             Err(TransportError::Rejected(e)) => Outcome::Fail(e),
             Err(TransportError::Unreachable(e)) => {
                 let age = Duration::from_millis(now.saturating_sub(row.created_ms));
@@ -101,6 +108,7 @@ impl Inner {
                     db.outbox_retry_later(row.seq, *at, e)?;
                     return Ok(None);
                 }
+                Outcome::Held(at) => db.outbox_hold(row.seq, *at)?,
                 Outcome::Done(_) | Outcome::Fail(_) => {
                     if !db.outbox_remove(row.seq)? {
                         return Ok(None); // a receipt or block already removed it
@@ -109,6 +117,7 @@ impl Inner {
             }
             let to = match &outcome {
                 Outcome::Done(s) => *s,
+                Outcome::Held(_) => DeliveryStatus::Mailbox,
                 Outcome::Fail(e) => {
                     tracing::info!(seq = row.seq, error = %e, "giving up on envelope");
                     DeliveryStatus::Failed
@@ -136,6 +145,8 @@ impl Inner {
 
 enum Outcome {
     Done(DeliveryStatus),
+    /// Deposited at an intermittent mailbox: status Mailbox, entry kept.
+    Held(u64),
     Retry(u64, String),
     Fail(String),
 }

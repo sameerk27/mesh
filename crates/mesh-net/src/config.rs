@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
-use libp2p::Multiaddr;
+use libp2p::{Multiaddr, PeerId};
 
 /// Which side of the network this swarm is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +13,67 @@ pub enum Role {
     /// A community node: Kademlia server, relay server, AutoNAT server,
     /// mailbox and key-bundle service (§7.1).
     Node,
+}
+
+/// Whether others can dial this swarm (§7.6.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reachability {
+    /// Not known yet: no confirmed address, still probing.
+    #[default]
+    Unknown,
+    /// A confirmed external address: public IPv6 or a mapped port.
+    Public,
+    /// Nobody can dial us directly; serve through a relay circuit only.
+    Unreachable,
+}
+
+/// Who may hold a relay reservation on this node (§7.6.4). Shared with the
+/// swarm, so the node can change it while running. A phone node only relays
+/// while it is publicly reachable.
+#[derive(Debug, Clone, Default)]
+pub struct RelayGate {
+    inner: Arc<GateInner>,
+}
+
+#[derive(Debug, Default)]
+struct GateInner {
+    /// Off until the swarm reports `Reachability::Public`.
+    open: AtomicBool,
+    /// `None`: anyone (`open` scope). `Some`: these peers only (`friends`).
+    allow: RwLock<Option<HashSet<PeerId>>>,
+}
+
+impl RelayGate {
+    /// A gate for a `friends`-scoped node: closed, empty allowlist.
+    pub fn friends() -> Self {
+        let g = Self::default();
+        g.set_allowlist(Some(HashSet::new()));
+        g
+    }
+
+    /// Replace the allowlist; `None` lets anyone reserve.
+    pub fn set_allowlist(&self, allow: Option<HashSet<PeerId>>) {
+        *self.inner.allow.write().expect("relay gate lock") = allow;
+    }
+
+    pub(crate) fn set_open(&self, open: bool) {
+        self.inner.open.store(open, Ordering::Relaxed);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner.open.load(Ordering::Relaxed)
+    }
+
+    /// Whether `peer` may reserve a relay slot now.
+    pub fn allows(&self, peer: &PeerId) -> bool {
+        self.is_open() && self.inner.allow.read().expect("relay gate lock").as_ref().is_none_or(|a| a.contains(peer))
+    }
+}
+
+impl libp2p::relay::RateLimiter for RelayGate {
+    fn try_next(&mut self, peer: PeerId, _addr: &Multiaddr, _now: Instant) -> bool {
+        self.allows(&peer)
+    }
 }
 
 /// Circuit relay limits (§6.5).
@@ -89,10 +153,19 @@ pub struct NetConfig {
     pub mdns: bool,
     /// Hole punching over relayed connections (clients only).
     pub dcutr: bool,
-    /// AutoNAT v2 reachability probes (clients only).
+    /// AutoNAT v2 reachability probes (clients and phone nodes).
     pub autonat: bool,
+    /// Map our port on the home router with UPnP-IGD (phone nodes, §7.6.3).
+    pub upnp: bool,
+    /// Kademlia follows [`Reachability`]: server mode only while public
+    /// (phone nodes). Otherwise nodes are servers and clients are clients.
+    pub dynamic_kad: bool,
     /// Run a circuit relay server (nodes only).
     pub relay_server: bool,
+    /// Gate on relay reservations (phone nodes). `None`: always open to anyone.
+    pub relay_gate: Option<RelayGate>,
+    /// Report `Unreachable` if nothing is confirmed this long after start.
+    pub reachability_grace: Duration,
     pub relay_limits: RelayLimits,
     pub request_timeout: Duration,
     pub idle_timeout: Duration,
@@ -116,7 +189,11 @@ impl NetConfig {
             mdns: true,
             dcutr: true,
             autonat: true,
+            upnp: false,
+            dynamic_kad: false,
             relay_server: false,
+            relay_gate: None,
+            reachability_grace: Duration::from_secs(90),
             relay_limits: RelayLimits::default(),
             request_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(60),
@@ -142,5 +219,41 @@ impl NetConfig {
             limits: ConnLimits::node(),
             ..Self::client()
         }
+    }
+}
+
+impl NetConfig {
+    /// A node inside the Android app (§7.6): a node on `port` that probes its
+    /// own reachability, maps its port with UPnP, and only serves the DHT and
+    /// relays while public. The relay is `friends`-scoped until told otherwise.
+    pub fn phone_node(port: u16) -> Self {
+        Self {
+            autonat: true,
+            upnp: true,
+            dynamic_kad: true,
+            relay_gate: Some(RelayGate::friends()),
+            ..Self::node(port)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_gate_needs_open_and_allowlisted() {
+        let a = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let b = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let g = RelayGate::friends();
+        assert!(!g.allows(&a), "closed until public");
+        g.set_open(true);
+        assert!(!g.allows(&a), "empty allowlist");
+        g.set_allowlist(Some([a].into()));
+        assert!(g.allows(&a) && !g.allows(&b));
+        g.set_allowlist(None);
+        assert!(g.allows(&b), "open scope");
+        g.set_open(false);
+        assert!(!g.allows(&a));
     }
 }

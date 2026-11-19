@@ -158,6 +158,20 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     -- Whether the node said it will push our endpoint on deposits.
     ALTER TABLE mailbox_accounts ADD COLUMN push INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v5: phone nodes (P8, §7.6).
+    r#"
+    -- Where a node came from (NodeKind), its MailboxRef.availability, and how
+    -- often a mailbox sync reached it: the uptime we rank mailboxes by.
+    ALTER TABLE nodes ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN availability INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN ok_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN last_ok INTEGER NOT NULL DEFAULT 0;
+
+    -- §7.6.6: only an intermittent mailbox took this envelope, so keep
+    -- trying the contact directly. Held entries don't block the queue.
+    ALTER TABLE outbox ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// The schema version this build writes.

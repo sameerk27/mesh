@@ -14,16 +14,16 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, Swarm, identify, identity, kad, mdns, noise, relay, tcp, yamux};
+use libp2p::{Multiaddr, PeerId, Swarm, autonat, identify, identity, kad, mdns, noise, relay, tcp, upnp, yamux};
 use mesh_crypto::LOCATOR_TTL_SECS;
 use mesh_proto::{
-    ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
+    AdminRequest, AdminResponse, ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
     protocols,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::behaviour::{Behaviour, BehaviourEvent};
-use crate::config::NetConfig;
+use crate::config::{NetConfig, Reachability, RelayGate};
 use crate::{NetError, Result};
 
 /// Answer to an inbound request. Dropping it without answering closes the
@@ -48,6 +48,10 @@ pub enum NetEvent {
     Mailbox { peer: PeerId, remote: Option<Multiaddr>, request: MailboxRequest, reply: Responder<MailboxResponse> },
     /// `/mesh/keys` (nodes).
     Keys { peer: PeerId, remote: Option<Multiaddr>, request: KeysRequest, reply: Responder<KeysResponse> },
+    /// `/mesh/admin` (phone nodes, §7.6.5).
+    Admin { peer: PeerId, request: AdminRequest, reply: Responder<AdminResponse> },
+    /// We became reachable or stopped being reachable (§7.6.3).
+    ReachabilityChanged(Reachability),
     /// Our listen, external or relay addresses changed: republish the locator.
     AddressesChanged,
     /// A relay accepted our reservation.
@@ -70,6 +74,7 @@ pub struct Addresses {
     pub external: Vec<Multiaddr>,
     /// `<relay>/p2p-circuit` listeners with an accepted reservation.
     pub relayed: Vec<Multiaddr>,
+    pub reachability: Reachability,
 }
 
 enum Outbound {
@@ -77,6 +82,7 @@ enum Outbound {
     Chunk(ChunkRequest),
     Mailbox(MailboxRequest),
     Keys(KeysRequest),
+    Admin(AdminRequest),
 }
 
 enum Inbound {
@@ -84,6 +90,7 @@ enum Inbound {
     Chunk(ChunkResponse),
     Mailbox(MailboxResponse),
     Keys(KeysResponse),
+    Admin(AdminResponse),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +99,7 @@ enum Kind {
     Chunk,
     Mailbox,
     Keys,
+    Admin,
 }
 
 enum Command {
@@ -151,6 +159,7 @@ impl NetHandle {
     typed_request!(fetch_chunk, ChunkRequest, Chunk, ChunkResponse, "`/mesh/chunk`: fetch one chunk.");
     typed_request!(mailbox, MailboxRequest, Mailbox, MailboxResponse, "`/mesh/mailbox` request.");
     typed_request!(keys, KeysRequest, Keys, KeysResponse, "`/mesh/keys` request.");
+    typed_request!(admin, AdminRequest, Admin, AdminResponse, "`/mesh/admin` request (§7.6.5).");
 
     /// Open a connection to `peer` using exactly `addrs`. Resolves when it is
     /// up; wrap in a timeout (§6.4 uses 3 s for direct addresses).
@@ -237,6 +246,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         .build();
 
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
+    let static_public = config.role == crate::Role::Node && !config.dynamic_kad;
     let (ev_tx, ev_rx) = mpsc::channel(1024);
     let mut driver = Driver {
         swarm,
@@ -253,6 +263,12 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         per_ip: HashMap::new(),
         relay_listeners: HashSet::new(),
         reservations: HashMap::new(),
+        reachability: Reachability::Unknown,
+        static_public,
+        dynamic_kad: config.dynamic_kad,
+        relay_gate: config.relay_gate.clone(),
+        grace_until: tokio::time::Instant::now() + config.reachability_grace,
+        upnp_failed: false,
     };
     for addr in &config.listen {
         driver.swarm.listen_on(addr.clone()).map_err(|e| build_err(&e))?;
@@ -276,6 +292,7 @@ enum ReplyReady {
     Chunk(ResponseChannel<ChunkResponse>, ChunkResponse),
     Mailbox(ResponseChannel<MailboxResponse>, MailboxResponse),
     Keys(ResponseChannel<KeysResponse>, KeysResponse),
+    Admin(ResponseChannel<AdminResponse>, AdminResponse),
 }
 
 /// Values found so far for a DHT lookup, and who is waiting for them.
@@ -297,10 +314,20 @@ struct Driver {
     per_ip: HashMap<IpAddr, u32>,
     relay_listeners: HashSet<libp2p::core::transport::ListenerId>,
     reservations: HashMap<PeerId, Multiaddr>,
+    reachability: Reachability,
+    /// A server node with configured addresses: public by fiat.
+    static_public: bool,
+    dynamic_kad: bool,
+    relay_gate: Option<RelayGate>,
+    /// Still `Unknown` at this point means `Unreachable`.
+    grace_until: tokio::time::Instant,
+    /// The router has no UPnP, or sits behind another NAT.
+    upnp_failed: bool,
 }
 
 impl Driver {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
+        self.update_reachability(false);
         loop {
             tokio::select! {
                 cmd = commands.recv() => match cmd {
@@ -310,6 +337,9 @@ impl Driver {
                 ev = self.swarm.select_next_some() => self.swarm_event(ev),
                 Some(ready) = self.replies.next(), if !self.replies.is_empty() => {
                     if let Some(r) = ready { self.respond(r) }
+                }
+                _ = tokio::time::sleep_until(self.grace_until), if self.reachability == Reachability::Unknown => {
+                    self.update_reachability(true);
                 }
             }
         }
@@ -338,6 +368,7 @@ impl Driver {
                     Outbound::Chunk(r) => (Kind::Chunk, b.chunk.send_request_with_addresses(&peer, r, addrs)),
                     Outbound::Mailbox(r) => (Kind::Mailbox, b.mailbox.send_request_with_addresses(&peer, r, addrs)),
                     Outbound::Keys(r) => (Kind::Keys, b.keys.send_request_with_addresses(&peer, r, addrs)),
+                    Outbound::Admin(r) => (Kind::Admin, b.admin.send_request_with_addresses(&peer, r, addrs)),
                 };
                 self.pending.insert((kind, id), reply);
             }
@@ -390,6 +421,7 @@ impl Driver {
                     listen: self.swarm.listeners().filter(|&a| !is_relayed(a)).cloned().collect(),
                     external: self.swarm.external_addresses().cloned().collect(),
                     relayed: self.reservations.values().cloned().collect(),
+                    reachability: self.reachability,
                 });
             }
             Command::AddPeerAddress { peer, addr } => self.add_peer_address(peer, addr),
@@ -403,6 +435,7 @@ impl Driver {
             ReplyReady::Chunk(ch, v) => b.chunk.send_response(ch, v).is_err(),
             ReplyReady::Mailbox(ch, v) => b.mailbox.send_response(ch, v).is_err(),
             ReplyReady::Keys(ch, v) => b.keys.send_response(ch, v).is_err(),
+            ReplyReady::Admin(ch, v) => b.admin.send_response(ch, v).is_err(),
         };
         if failed {
             tracing::debug!("response not sent: stream closed");
@@ -489,9 +522,14 @@ impl Driver {
             }
             SwarmEvent::ExternalAddrConfirmed { address } => {
                 tracing::info!(%address, "external address confirmed");
+                self.update_reachability(false);
                 self.emit(NetEvent::AddressesChanged);
             }
-            SwarmEvent::ExternalAddrExpired { .. } => self.emit(NetEvent::AddressesChanged),
+            SwarmEvent::ExternalAddrExpired { address } => {
+                tracing::info!(%address, "external address expired");
+                self.update_reachability(false);
+                self.emit(NetEvent::AddressesChanged);
+            }
             _ => {}
         }
     }
@@ -518,7 +556,34 @@ impl Driver {
                 d.emit(NetEvent::Keys { peer, remote, request, reply: Responder(tx) });
                 Box::pin(async move { rx.await.ok().map(|v| ReplyReady::Keys(ch, v)) })
             }, Inbound::Keys),
+            BehaviourEvent::Admin(e) => self.rr_event(Kind::Admin, e, |peer, _, request, ch, d| {
+                let (tx, rx) = oneshot::channel();
+                d.emit(NetEvent::Admin { peer, request, reply: Responder(tx) });
+                Box::pin(async move { rx.await.ok().map(|v| ReplyReady::Admin(ch, v)) })
+            }, Inbound::Admin),
             BehaviourEvent::Kad(e) => self.kad_event(e),
+            BehaviourEvent::Upnp(e) => {
+                match &e {
+                    upnp::Event::NewExternalAddr { external_addr, .. } => {
+                        tracing::info!(%external_addr, "router mapped our port");
+                    }
+                    upnp::Event::ExpiredExternalAddr { external_addr, .. } => {
+                        tracing::info!(%external_addr, "router port mapping expired");
+                    }
+                    upnp::Event::GatewayNotFound => {
+                        tracing::info!("no UPnP router found");
+                        self.upnp_failed = true;
+                    }
+                    upnp::Event::NonRoutableGateway => {
+                        tracing::info!("UPnP router is behind another NAT");
+                        self.upnp_failed = true;
+                    }
+                }
+                self.update_reachability(false);
+            }
+            BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, result, .. }) => {
+                tracing::debug!(%tested_addr, ok = result.is_ok(), "AutoNAT probe");
+            }
             BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
                 // Nodes serve the DHT; learn their addresses for routing.
                 let kad_proto = libp2p::StreamProtocol::new(protocols::KAD);
@@ -607,6 +672,34 @@ impl Driver {
     }
 }
 
+impl Driver {
+    /// Work out reachability from the confirmed external addresses (§7.6.3):
+    /// AutoNAT-confirmed ones (public IPv6, or a mapped port seen by peers)
+    /// and UPnP mappings on a router with a global address. `deadline`: the
+    /// grace period is over, so "nothing yet" now means unreachable.
+    fn update_reachability(&mut self, deadline: bool) {
+        let public = self.static_public || self.swarm.external_addresses().any(|a| !is_relayed(a));
+        let next = match self.reachability {
+            _ if public => Reachability::Public,
+            Reachability::Unknown if !deadline && !self.upnp_failed => Reachability::Unknown,
+            _ => Reachability::Unreachable,
+        };
+        if next == self.reachability {
+            return;
+        }
+        tracing::info!(?next, "reachability changed");
+        self.reachability = next;
+        let is_public = next == Reachability::Public;
+        if self.dynamic_kad {
+            self.swarm.behaviour_mut().kad.set_mode(Some(if is_public { kad::Mode::Server } else { kad::Mode::Client }));
+        }
+        if let Some(g) = &self.relay_gate {
+            g.set_open(is_public);
+        }
+        self.emit(NetEvent::ReachabilityChanged(next));
+    }
+}
+
 /// The relay's PeerId in `<relay addr>/p2p/<relay>/p2p-circuit[/p2p/<us>]`.
 fn relay_of_circuit(addr: &Multiaddr) -> Option<PeerId> {
     let mut last = None;
@@ -645,6 +738,85 @@ mod tests {
         let kp = identity::Keypair::ed25519_from_bytes(&mut seed).unwrap();
         assert_eq!(peer_id_from_device_key(&dk.public()).unwrap(), kp.public().to_peer_id());
         assert!(peer_id_from_device_key(&[0u8; 5]).is_err());
+    }
+
+    /// §7.6.3: a phone node that nobody confirms is reported unreachable
+    /// after the grace period, keeps its relay gate shut, and still answers
+    /// requests; a server node with configured addresses is public at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn phone_node_without_confirmed_address_is_unreachable() {
+        let mut cfg = NetConfig::phone_node(0);
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        cfg.upnp = false;
+        cfg.reachability_grace = Duration::from_millis(300);
+        let gate = cfg.relay_gate.clone().unwrap();
+        let (h, mut ev) = spawn(&[9; 32], cfg).unwrap();
+        assert_eq!(h.addresses().await.unwrap().reachability, Reachability::Unknown);
+        let changed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(NetEvent::ReachabilityChanged(r)) = ev.recv().await {
+                    return r;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(changed, Reachability::Unreachable);
+        assert_eq!(h.addresses().await.unwrap().reachability, Reachability::Unreachable);
+        assert!(!gate.is_open());
+
+        let mut server = NetConfig::node(0);
+        server.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        server.relay_server = false;
+        let (s, _sev) = spawn(&[10; 32], server).unwrap();
+        assert_eq!(s.addresses().await.unwrap().reachability, Reachability::Public);
+    }
+
+    /// §7.6.4: a `friends`-scoped relay takes reservations only from
+    /// allowlisted device keys.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_reservations_only_for_allowlisted_peers() {
+        let gate = RelayGate::friends();
+        let mut node_cfg = NetConfig::node(0);
+        node_cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        node_cfg.advertise_listen_addrs = true;
+        node_cfg.relay_gate = Some(gate.clone());
+        let (node, _node_events) = spawn(&[21; 32], node_cfg).unwrap();
+        let mut addr = None;
+        for _ in 0..100 {
+            if let Some(a) = node.addresses().await.unwrap().listen.into_iter().next() {
+                addr = Some(a.with(Protocol::P2p(node.peer_id())));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let addr = addr.expect("node is listening");
+        assert!(gate.is_open(), "a server node is public, so the gate opens");
+
+        let client = |seed: u8| {
+            let mut c = NetConfig::client();
+            c.listen = Vec::new();
+            c.mdns = false;
+            c.autonat = false;
+            spawn(&[seed; 32], c).unwrap()
+        };
+        let (friend, _fe) = client(22);
+        let (stranger, _se) = client(23);
+        gate.set_allowlist(Some([friend.peer_id()].into()));
+        for h in [&friend, &stranger] {
+            tokio::time::timeout(Duration::from_secs(5), h.dial(node.peer_id(), vec![addr.clone()])).await.unwrap().unwrap();
+            h.listen_on(addr.clone().with(Protocol::P2pCircuit)).await.unwrap();
+        }
+        let mut friend_ok = false;
+        for _ in 0..100 {
+            friend_ok = !friend.addresses().await.unwrap().relayed.is_empty();
+            if friend_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(friend_ok, "allowlisted peer holds a reservation");
+        assert!(stranger.addresses().await.unwrap().relayed.is_empty(), "unlisted peer was refused");
     }
 
     /// P7: one address can't hold more than `max_per_ip` inbound connections

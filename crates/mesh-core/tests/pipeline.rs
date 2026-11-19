@@ -509,3 +509,29 @@ async fn media_manifest_and_transfer_state() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// §7.6.6: a deposit at an intermittent (helper phone) mailbox shows as
+/// Mailbox but stays in the outbox. If the helper is unplugged before the
+/// recipient fetches it, a direct retry still delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intermittent_mailbox_keeps_direct_retries() {
+    let net = FakeNet::new(7, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    net.set_intermittent(&bob.ik, true);
+    net.set_online(&bob.ik, false);
+    alice.core.send_text(bob_id, "one", None).unwrap();
+    until("deposited", 5, || all_at_least(&alice.core, bob_id, DeliveryStatus::Mailbox)).await;
+    // The session's first envelope (Alice's card) and the text: both held.
+    assert_eq!(alice.core.outbox_len().unwrap(), 2, "held for direct retries");
+
+    net.lose_mailbox(&bob.ik);
+    net.set_online(&bob.ik, true);
+    alice.core.on_network_changed().unwrap();
+    until("arrived directly", 10, || texts(&bob.core, alice_id, false) == ["one"]).await;
+    until("delivered", 10, || all_at_least(&alice.core, bob_id, DeliveryStatus::Delivered)).await;
+    until("outbox empty", 10, || alice.core.outbox_len().unwrap() == 0).await;
+    alice.stop().await;
+    bob.stop().await;
+}

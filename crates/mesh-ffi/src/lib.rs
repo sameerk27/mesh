@@ -25,6 +25,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, Offline, Store};
 use mesh_net::{Multiaddr, peer_of};
+use mesh_node::{NodeConfig, PhoneMode, RunningNode};
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
@@ -80,7 +81,13 @@ struct Shared {
     /// Serialises session restarts.
     transition: tokio::sync::Mutex<()>,
     forwarder: Mutex<Option<JoinHandle<()>>>,
+    /// The node on this phone (§7.6), and the task that keeps a helper
+    /// node's allowlist in step with our contacts.
+    node: tokio::sync::Mutex<Option<PhoneNode>>,
 }
+
+/// The node on this phone: its mode, the node, and a helper's allowlist task.
+type PhoneNode = (NodeMode, RunningNode, Option<JoinHandle<()>>);
 
 const STARTING: &str = "Mesh is starting; try again in a moment";
 
@@ -257,6 +264,57 @@ fn bad_contact_code(e: CoreError) -> MeshError {
     }
 }
 
+/// How often a helper node re-reads our contacts into its allowlist.
+const HELPER_ALLOWLIST_REFRESH: Duration = Duration::from_secs(60);
+
+impl Shared {
+    /// Bootstrap nodes for the node on this phone: our own nodes and our
+    /// contacts' (§7.6.7). A dedicated phone has neither, and relies on
+    /// the nodes its owner's contacts dial in through it.
+    fn node_bootstrap(&self) -> Vec<Multiaddr> {
+        let Ok(session) = self.session() else { return Vec::new() };
+        let core = session.core();
+        let mut addrs: Vec<String> = core.nodes().unwrap_or_default().into_iter().filter(|n| n.enabled).map(|n| n.addr).collect();
+        addrs.extend(core.contact_node_addrs().unwrap_or_default());
+        let mut out: Vec<Multiaddr> = Vec::new();
+        for m in addrs.iter().filter_map(|a| a.parse::<Multiaddr>().ok()) {
+            if peer_of(&m).is_some() && !mesh_net::is_relayed(&m) && !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        out.truncate(8);
+        out
+    }
+
+    /// Our contacts as a helper node's allowlist (§7.6.4).
+    fn sync_helper_allowlist(&self, node: &RunningNode) {
+        let Ok(session) = self.session() else { return };
+        match session.core().allowlist() {
+            Ok(list) => {
+                if let Err(e) = node.set_local_allowlist(&list) {
+                    tracing::warn!(error = %e, "cannot update the helper node's allowlist");
+                }
+            }
+            Err(CoreError::NoIdentity) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot read contacts for the helper node"),
+        }
+    }
+}
+
+async fn local_node_info(mode: NodeMode, node: &RunningNode) -> Result<LocalNode> {
+    let stats = node.stats().await;
+    let pairing = node.pairing().await.map_err(|e| MeshError::Storage { msg: e.to_string() })?;
+    let addrs: Vec<String> = node.addrs().await.iter().map(ToString::to_string).collect();
+    Ok(LocalNode {
+        mode,
+        peer_id: node.peer_id.to_string(),
+        info: stats.into(),
+        // Helper nodes are never paired: their allowlist is our contacts.
+        pairing_code: pairing.filter(|_| matches!(mode, NodeMode::Dedicated { .. })).map(|p| mesh_crypto::encode_node_pairing(&p)),
+        node_code: format!("{}{}", mesh_crypto::NODE_QR_PREFIX, addrs.join(",")),
+    })
+}
+
 /// Parse `MESHNODE1:<addr>,<addr>` (as printed by mesh-node) or one multiaddr.
 fn parse_node_code(code: &str) -> Result<Vec<String>> {
     let code = code.trim();
@@ -301,6 +359,22 @@ impl MeshClient {
         let s = self.shared.session()?;
         Ok(f(s.core())?)
     }
+
+    /// Contacts changed: tell our paired nodes, and the helper node here.
+    fn allowlist_changed(&self) {
+        if let Ok(session) = self.shared.session()
+            && let Session::Online(a) = session.as_ref()
+        {
+            let _ctx = self.rt().enter();
+            a.allowlist_changed();
+        }
+        let s = self.shared.clone();
+        self.rt().spawn(async move {
+            if let Some((NodeMode::Helper, node, _)) = s.node.lock().await.as_ref() {
+                s.sync_helper_allowlist(node);
+            }
+        });
+    }
 }
 
 impl Drop for MeshClient {
@@ -333,6 +407,7 @@ impl MeshClient {
             session: RwLock::new(None),
             transition: tokio::sync::Mutex::new(()),
             forwarder: Mutex::new(None),
+            node: tokio::sync::Mutex::new(None),
         });
         {
             let _ctx = rt.enter();
@@ -484,7 +559,164 @@ impl MeshClient {
     }
 
     pub fn nodes(&self) -> Result<Vec<NodeItem>> {
-        self.core(|c| c.nodes()).map(|v| v.into_iter().map(|n| NodeItem { id: n.id, addr: n.addr, enabled: n.enabled }).collect())
+        self.core(|c| c.nodes()).map(|v| v.iter().map(NodeItem::from).collect())
+    }
+
+    // ───────────── phone nodes (§7.6) ─────────────
+
+    /// Run a node on this phone, or switch its mode. Helper mode serves our
+    /// contacts; dedicated mode serves whoever pairs it. Its key and mailbox
+    /// live in `<data_dir>/node`, apart from our identity. Kotlin keeps it
+    /// alive in a foreground service and calls [`Self::stop_node`] when the
+    /// conditions for the mode end.
+    pub async fn start_node(&self, mode: NodeMode) -> Result<LocalNode> {
+        self.run(move |s| async move {
+            let mut slot = s.node.lock().await;
+            if let Some((m, node, _)) = slot.as_ref()
+                && *m == mode
+            {
+                return local_node_info(mode, node).await;
+            }
+            if let Some((_, old, task)) = slot.take() {
+                if let Some(t) = task {
+                    t.abort();
+                }
+                old.stop().await;
+            }
+            let phone_mode = match mode {
+                NodeMode::Helper => PhoneMode::Helper,
+                NodeMode::Dedicated { storage_mib } => PhoneMode::Dedicated { storage_bytes: storage_mib.max(64) << 20 },
+            };
+            #[allow(unused_mut)]
+            let mut cfg = NodeConfig::phone(s.dir.join("node"), phone_mode, s.node_bootstrap());
+            #[cfg(test)]
+            {
+                // Unit tests stay off the LAN and the router.
+                cfg.net.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().expect("valid multiaddr")];
+                cfg.net.upnp = false;
+            }
+            let node = mesh_node::start(cfg).map_err(|e| MeshError::Network { msg: e.to_string() })?;
+            tracing::info!(peer = %node.peer_id, ?mode, "node started on this phone");
+            let task = (mode == NodeMode::Helper).then(|| {
+                s.sync_helper_allowlist(&node);
+                let weak = Arc::downgrade(&s);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(HELPER_ALLOWLIST_REFRESH).await;
+                        let Some(s) = weak.upgrade() else { return };
+                        let guard = s.node.lock().await;
+                        if let Some((_, node, _)) = guard.as_ref() {
+                            s.sync_helper_allowlist(node);
+                        }
+                    }
+                })
+            });
+            let info = local_node_info(mode, &node).await;
+            if mode == NodeMode::Helper {
+                // List the helper in our cards (§7.6.1) so contacts can use it.
+                let addr = node.addrs().await.into_iter().find(|a| !mesh_net::is_relayed(a)).or(node.addrs().await.into_iter().next());
+                if let (Some(addr), Ok(session)) = (addr, s.session()) {
+                    match session.core().set_own_node(&addr.to_string()) {
+                        Ok(_) => {
+                            if let Session::Online(a) = session.as_ref() {
+                                a.allowlist_changed();
+                            }
+                        }
+                        Err(CoreError::NoIdentity) => {}
+                        Err(e) => tracing::warn!(error = %e, "cannot list the helper node"),
+                    }
+                }
+            }
+            *slot = Some((mode, node, task));
+            info
+        })
+        .await
+    }
+
+    /// Stop the node on this phone, if one runs. Mail it holds stays on
+    /// disk and is served again on the next start.
+    pub async fn stop_node(&self) -> Result<()> {
+        self.run(|s| async move {
+            if let Some((_, node, task)) = s.node.lock().await.take() {
+                if let Some(t) = task {
+                    t.abort();
+                }
+                node.stop().await;
+                tracing::info!("node on this phone stopped");
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The node on this phone: reachability, accounts, storage, pairing QR.
+    /// `None` when no node runs. Poll every few seconds on its status screen.
+    pub async fn local_node(&self) -> Result<Option<LocalNode>> {
+        self.run(|s| async move {
+            let slot = s.node.lock().await;
+            match slot.as_ref() {
+                Some((mode, node, _)) => local_node_info(*mode, node).await.map(Some),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Pair our spare phone from its `MESHNODE2:` QR (§7.6.5): we manage it,
+    /// it holds our mail and our contacts', and it shows on screen 6.
+    /// Needs to be online. Returns the node's id in our list.
+    pub async fn pair_node(&self, code: String) -> Result<i64> {
+        let code = code.trim().to_owned();
+        if !code.starts_with(mesh_crypto::NODE_PAIRING_PREFIX) {
+            return Err(MeshError::invalid("that isn't a node pairing code; scan the QR on the spare phone's node screen"));
+        }
+        self.run(move |s| async move {
+            match s.session()?.as_ref() {
+                Session::Online(a) => a.pair_node(&code).await.map_err(|e| match e {
+                    CoreError::Crypto(_) | CoreError::Decode(_) => {
+                        MeshError::invalid("that pairing code is damaged; scan it again")
+                    }
+                    CoreError::Config(msg) => MeshError::Network { msg: format!("the node did not accept pairing: {msg}") },
+                    e => e.into(),
+                }),
+                Session::Offline(_) => Err(MeshError::Network { msg: "go online to pair a node".into() }),
+            }
+        })
+        .await
+    }
+
+    /// Live state of a node we paired, as it reports it.
+    pub async fn paired_node_info(&self, id: i64) -> Result<NodeInfo> {
+        self.run(move |s| async move {
+            match s.session()?.as_ref() {
+                Session::Online(a) => Ok(a.node_stats(id).await?.into()),
+                Session::Offline(_) => Err(MeshError::Network { msg: "offline".into() }),
+            }
+        })
+        .await
+    }
+
+    /// Let anyone use a node we paired (`open`), or only our contacts.
+    pub async fn set_paired_node_scope(&self, id: i64, scope: NodeScope) -> Result<()> {
+        self.run(move |s| async move {
+            match s.session()?.as_ref() {
+                Session::Online(a) => Ok(a.set_node_scope(id, scope.into()).await?),
+                Session::Offline(_) => Err(MeshError::Network { msg: "go online to change the node".into() }),
+            }
+        })
+        .await
+    }
+
+    /// Stop managing a node we paired and remove it from our list.
+    pub async fn unpair_node(&self, id: i64) -> Result<()> {
+        self.run(move |s| async move {
+            match s.session()?.as_ref() {
+                Session::Online(a) => a.unpair_node(id).await?,
+                Session::Offline(c) => c.remove_node(id)?,
+            }
+            s.restart(true).await
+        })
+        .await
     }
 
     /// Every node with its live state (screen 6). Poll every few seconds.
@@ -505,6 +737,8 @@ impl MeshClient {
                     mailbox: acct.is_some_and(|a| a.registered),
                     push: acct.is_some_and(|a| a.registered && a.push),
                     inboxes: u32::try_from(inboxes.iter().filter(|i| i.1 == n.id).count()).unwrap_or(u32::MAX),
+                    kind: n.kind.into(),
+                    always_on: n.always_on(),
                     addr: n.addr,
                 };
                 if let (Session::Online(a), Some(peer)) =
@@ -594,6 +828,9 @@ impl MeshClient {
         if code.starts_with("MESHNODE1:") {
             return Err(MeshError::invalid("that is a community node code; add it under Network"));
         }
+        if code.starts_with(mesh_crypto::NODE_PAIRING_PREFIX) {
+            return Err(MeshError::invalid("that is a node pairing code; pair it under Network"));
+        }
         self.run(move |s| async move {
             let session = s.session()?;
             let id = match session.as_ref() {
@@ -625,12 +862,17 @@ impl MeshClient {
     }
 
     pub fn accept_contact(&self, id: i64) -> Result<()> {
-        self.core(|c| c.accept_contact(id))
+        self.core(|c| c.accept_contact(id))?;
+        self.allowlist_changed();
+        Ok(())
     }
 
-    /// Block (screen 12). Their inboxes are dropped at our nodes on the next sync.
+    /// Block (screen 12). Their inboxes are dropped at our nodes on the next
+    /// sync, and they leave our phone nodes' allowlists.
     pub fn block_contact(&self, id: i64) -> Result<()> {
-        self.core(|c| c.block_contact(id))
+        self.core(|c| c.block_contact(id))?;
+        self.allowlist_changed();
+        Ok(())
     }
 
     pub fn set_verified(&self, id: i64, verified: bool) -> Result<()> {
@@ -841,6 +1083,32 @@ mod tests {
         drop(again);
         // A different key must not open the store.
         assert!(MeshClient::open(path, key(), Arc::new(Recorder::default())).is_err());
+    }
+
+    /// §7.6: a node on this phone starts in either mode with its own key,
+    /// reports itself, shows a pairing QR only in dedicated mode, and stops.
+    #[test]
+    fn phone_node_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = MeshClient::open(dir.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        assert_eq!(block(c.local_node()).unwrap(), None);
+        let helper = block(c.start_node(NodeMode::Helper)).unwrap();
+        assert_eq!(helper.mode, NodeMode::Helper);
+        assert_eq!(helper.info.scope, NodeScope::Friends);
+        assert_eq!(helper.info.storage_total, 512 << 20);
+        assert!(helper.pairing_code.is_none(), "helpers aren't paired");
+        assert!(helper.node_code.starts_with("MESHNODE1:/"));
+        assert!(dir.path().join("node").join("node.key").exists());
+
+        let dedicated = block(c.start_node(NodeMode::Dedicated { storage_mib: 1024 })).unwrap();
+        assert_eq!(dedicated.peer_id, helper.peer_id, "same node key in both modes");
+        assert_eq!(dedicated.info.storage_total, 1 << 30);
+        assert!(dedicated.pairing_code.as_deref().unwrap().starts_with("MESHNODE2:"));
+        assert!(matches!(block(c.add_contact(dedicated.pairing_code.clone().unwrap(), true)), Err(MeshError::InvalidInput { .. })));
+        assert!(matches!(block(c.pair_node("MESH1:x".into())), Err(MeshError::InvalidInput { .. })));
+        block(c.stop_node()).unwrap();
+        assert_eq!(block(c.local_node()).unwrap(), None);
+        block(c.stop_node()).unwrap();
     }
 
     /// Push endpoint set while offline: stored, and every node is marked to

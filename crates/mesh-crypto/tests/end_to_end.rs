@@ -32,6 +32,7 @@ impl User {
             mailboxes: vec![MailboxRef {
                 node_addrs: vec!["/ip4/203.0.113.7/udp/4001/quic-v1".into()],
                 inbox_id: vec![0xCD; 32],
+                availability: 0,
             }],
             issued_at: 1_763_337_600,
         };

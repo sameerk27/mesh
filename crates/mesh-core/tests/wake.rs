@@ -32,7 +32,7 @@ fn start_node(dir: &FsPath) -> RunningNode {
     // The real limit is one push a minute (§7.5); the session setup above
     // would hold the test's push back that long.
     let push = PushPolicy { enabled: true, allow_local: true, min_interval: PUSH_INTERVAL };
-    mesh_node::start(NodeConfig { data_dir: dir.to_path_buf(), net, mailbox: true, quotas: Quotas::default(), push })
+    mesh_node::start(NodeConfig { quotas: Quotas::default(), push, ..NodeConfig::new(dir, net) })
         .unwrap()
 }
 

@@ -35,6 +35,8 @@ struct Peer {
     inbox: mpsc::UnboundedSender<Vec<u8>>,
     online: bool,
     has_mailbox: bool,
+    /// The mailbox is a helper phone (§7.6.6).
+    intermittent: bool,
     mailbox: Vec<Vec<u8>>,
 }
 
@@ -82,9 +84,24 @@ impl FakeNet {
     /// when it comes back online.
     pub fn register(&self, identity_key: [u8; 32], has_mailbox: bool) -> mpsc::UnboundedReceiver<Vec<u8>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let peer = Peer { inbox: tx, online: true, has_mailbox, mailbox: Vec::new() };
+        let peer = Peer { inbox: tx, online: true, has_mailbox, intermittent: false, mailbox: Vec::new() };
         self.lock().peers.insert(identity_key, peer);
         rx
+    }
+
+    /// Make a peer's mailbox a helper phone: deposits report
+    /// `IntermittentMailbox`.
+    pub fn set_intermittent(&self, identity_key: &[u8; 32], intermittent: bool) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.intermittent = intermittent;
+        }
+    }
+
+    /// The helper phone holding a peer's mailbox went away for good.
+    pub fn lose_mailbox(&self, identity_key: &[u8; 32]) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.mailbox.clear();
+        }
     }
 
     /// Take a peer off the network, or bring it back (draining its mailbox).
@@ -136,15 +153,15 @@ impl Transport for FakeTransport {
                     return Err(TransportError::Unreachable("peer stopped".into()));
                 }
                 Delivery::Direct
-            } else if peer.has_mailbox {
+            } else if peer.has_mailbox && !route.direct_only {
                 peer.mailbox.push(envelope);
-                Delivery::Mailbox
+                if peer.intermittent { Delivery::IntermittentMailbox } else { Delivery::Mailbox }
             } else {
                 return Err(TransportError::Unreachable("peer offline".into()));
             };
             match delivery {
                 Delivery::Direct | Delivery::Relayed => n.stats.direct += 1,
-                Delivery::Mailbox => n.stats.mailbox += 1,
+                Delivery::Mailbox | Delivery::IntermittentMailbox => n.stats.mailbox += 1,
             }
             if lost_ack {
                 n.stats.lost_acks += 1;
@@ -160,7 +177,7 @@ mod tests {
     use super::*;
 
     fn route(ik: u8) -> Route {
-        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: [0; 32], mailboxes: vec![] }
+        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: [0; 32], mailboxes: vec![], direct_only: false }
     }
 
     #[tokio::test]

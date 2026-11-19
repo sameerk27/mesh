@@ -209,6 +209,8 @@ pub struct OutboxRow {
     pub next_attempt_ms: u64,
     pub created_ms: u64,
     pub last_error: Option<String>,
+    /// Deposited at an intermittent mailbox only; retried directly (§7.6.6).
+    pub held: bool,
 }
 
 /// Our account on one mailbox node (§7.3).
@@ -251,12 +253,69 @@ impl InboxSync {
     }
 }
 
+/// Where a node in our list came from (§7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeKind {
+    /// Added by hand (`MESHNODE1:`) or shipped with the app: usually a server.
+    #[default]
+    Added,
+    /// Our own dedicated phone node, paired with `MESHNODE2:`; we administer it.
+    Paired,
+    /// A node from a contact's card; it may be `friends`-scoped.
+    Contact,
+    /// The helper node on this phone (§7.6.1): listed in our cards so our
+    /// contacts can take it as a mailbox.
+    Own,
+}
+
+impl NodeKind {
+    pub fn code(self) -> i64 {
+        match self {
+            Self::Added => 0,
+            Self::Paired => 1,
+            Self::Contact => 2,
+            Self::Own => 3,
+        }
+    }
+
+    pub fn from_code(c: i64) -> Self {
+        match c {
+            1 => Self::Paired,
+            2 => Self::Contact,
+            3 => Self::Own,
+            _ => Self::Added,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
     pub id: i64,
     pub addr: String,
     pub enabled: bool,
     pub added_at: u64,
+    pub kind: NodeKind,
+    /// `MailboxRef.availability` (§7.6.6): 0 unknown, 1 always-on, 2 intermittent.
+    pub availability: u32,
+    /// Mailbox syncs that reached the node, and that didn't.
+    pub ok_count: u32,
+    pub fail_count: u32,
+    /// Unix seconds of the last sync that reached it; 0 if never.
+    pub last_ok: u64,
+}
+
+impl NodeRow {
+    /// Share of recent syncs that reached the node, with a neutral prior so
+    /// a new node isn't ranked first or last on one result.
+    pub fn uptime(&self) -> f64 {
+        (f64::from(self.ok_count) + 1.0) / (f64::from(self.ok_count + self.fail_count) + 2.0)
+    }
+
+    /// Servers and dedicated phones count as always-on; nodes added by hand
+    /// are assumed to be servers.
+    pub fn always_on(&self) -> bool {
+        self.availability == 1 || (self.availability == 0 && self.kind == NodeKind::Added)
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Mesh wire types, generated from `proto/mesh.proto` with prost.
 //!
-//! See docs/PROTOCOL.md §4.2, §5.3, §5.4, §6.3 and §8.2.
+//! See docs/PROTOCOL.md §4.2, §5.3, §5.4, §6.3, §7.6 and §8.2.
 
 #![allow(clippy::doc_lazy_continuation, clippy::large_enum_variant)]
 
@@ -21,6 +21,15 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 /// Largest envelope a mailbox accepts in one deposit (§7.3).
 pub const MAX_ENVELOPE: usize = 256 * 1024;
 
+/// `MailboxRef.availability` values (§7.6.6).
+pub mod availability {
+    pub const UNKNOWN: u32 = 0;
+    /// A server or a dedicated phone node.
+    pub const ALWAYS_ON: u32 = 1;
+    /// A helper phone: only while charging on Wi-Fi.
+    pub const INTERMITTENT: u32 = 2;
+}
+
 /// libp2p protocol IDs (§6.1, §6.2).
 pub mod protocols {
     pub const KAD: &str = "/mesh/kad/1.0.0";
@@ -29,6 +38,7 @@ pub mod protocols {
     pub const CHUNK: &str = "/mesh/chunk/1.0.0";
     pub const MAILBOX: &str = "/mesh/mailbox/1.0.0";
     pub const KEYS: &str = "/mesh/keys/1.0.0";
+    pub const ADMIN: &str = "/mesh/admin/1.0.0";
 }
 
 #[cfg(test)]

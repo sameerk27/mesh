@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use libp2p::swarm::NetworkBehaviour;
 use libp2p::swarm::behaviour::toggle::Toggle;
-use libp2p::{StreamProtocol, autonat, connection_limits, dcutr, identify, identity, kad, mdns, ping, relay, request_response};
+use libp2p::{
+    StreamProtocol, autonat, connection_limits, dcutr, identify, identity, kad, mdns, ping, relay, request_response, upnp,
+};
 use mesh_crypto::LOCATOR_TTL_SECS;
 use mesh_proto::{
-    ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
+    AdminRequest, AdminResponse, ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
     protocols,
 };
 
@@ -23,6 +25,7 @@ pub type MsgBehaviour = request_response::Behaviour<ProtoCodec<Envelope, MsgAck>
 pub type ChunkBehaviour = request_response::Behaviour<ProtoCodec<ChunkRequest, ChunkResponse>>;
 pub type MailboxBehaviour = request_response::Behaviour<ProtoCodec<MailboxRequest, MailboxResponse>>;
 pub type KeysBehaviour = request_response::Behaviour<ProtoCodec<KeysRequest, KeysResponse>>;
+pub type AdminBehaviour = request_response::Behaviour<ProtoCodec<AdminRequest, AdminResponse>>;
 
 #[derive(NetworkBehaviour)]
 pub struct Behaviour {
@@ -34,6 +37,7 @@ pub struct Behaviour {
     pub autonat_server: Toggle<autonat::v2::server::Behaviour>,
     pub dcutr: Toggle<dcutr::Behaviour>,
     pub mdns: Toggle<mdns::tokio::Behaviour>,
+    pub upnp: Toggle<upnp::tokio::Behaviour>,
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub kad: kad::Behaviour<kad::store::MemoryStore>,
@@ -41,6 +45,7 @@ pub struct Behaviour {
     pub chunk: ChunkBehaviour,
     pub mailbox: MailboxBehaviour,
     pub keys: KeysBehaviour,
+    pub admin: AdminBehaviour,
 }
 
 fn rr<C: request_response::Codec<Protocol = StreamProtocol> + Default + Clone + Send + 'static>(
@@ -80,7 +85,8 @@ impl Behaviour {
         };
         let mut kad =
             kad::Behaviour::with_config(peer_id, kad::store::MemoryStore::with_config(peer_id, store_cfg), kad_cfg);
-        kad.set_mode(Some(if node { kad::Mode::Server } else { kad::Mode::Client }));
+        // A phone node starts as a client and switches once it knows it is public.
+        kad.set_mode(Some(if node && !cfg.dynamic_kad { kad::Mode::Server } else { kad::Mode::Client }));
 
         let relay = (node && cfg.relay_server).then(|| {
             let mut rc = relay::Config {
@@ -91,6 +97,9 @@ impl Behaviour {
                 ..Default::default()
             };
             rc.max_circuits_per_peer = rc.max_circuits_per_peer.max(4);
+            if let Some(gate) = &cfg.relay_gate {
+                rc.reservation_rate_limiters.push(Box::new(gate.clone()));
+            }
             relay::Behaviour::new(peer_id, rc)
         });
 
@@ -115,17 +124,19 @@ impl Behaviour {
             limits: connection_limits::Behaviour::new(limits),
             relay_client,
             relay: relay.into(),
-            autonat_client: (cfg.autonat && !node).then(autonat::v2::client::Behaviour::default).into(),
+            autonat_client: cfg.autonat.then(autonat::v2::client::Behaviour::default).into(),
             autonat_server: node.then(autonat::v2::server::Behaviour::default).into(),
             dcutr: (cfg.dcutr && !node).then(|| dcutr::Behaviour::new(peer_id)).into(),
             mdns: mdns.into(),
+            upnp: cfg.upnp.then(upnp::tokio::Behaviour::default).into(),
             identify,
             ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(30))),
             kad,
             msg: rr(protocols::MSG, client_side.clone(), cfg),
             chunk: rr(protocols::CHUNK, client_side, cfg),
             mailbox: rr(protocols::MAILBOX, node_side.clone(), cfg),
-            keys: rr(protocols::KEYS, node_side, cfg),
+            keys: rr(protocols::KEYS, node_side.clone(), cfg),
+            admin: rr(protocols::ADMIN, node_side, cfg),
         })
     }
 }

@@ -1,6 +1,6 @@
 //! Mesh networking: the libp2p stack of PROTOCOL.md §6.1 (QUIC, TCP+Noise+
 //! Yamux, identify, ping, mDNS, Kademlia on `/mesh/kad/1.0.0`, AutoNAT v2,
-//! circuit relay v2, DCUtR) and the `/mesh/*` request-response protocols of
+//! circuit relay v2, DCUtR, UPnP) and the `/mesh/*` request-response protocols of
 //! §6.2. It moves bytes and nothing more: sealing, sessions and mailbox
 //! policy live in mesh-core (clients) and mesh-node (servers).
 
@@ -10,7 +10,7 @@ mod config;
 pub mod mailbox;
 mod net;
 
-pub use config::{ConnLimits, NetConfig, RelayLimits, Role};
+pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role};
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use net::{

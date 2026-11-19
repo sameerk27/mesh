@@ -18,6 +18,9 @@ pub struct Route {
     /// The contact's LS: finds and opens their locator records (§6.3).
     pub locator_secret: [u8; 32],
     pub mailboxes: Vec<MailboxRef>,
+    /// Skip mailboxes: this envelope already sits in an intermittent one and
+    /// we keep trying the contact directly (§7.6.6).
+    pub direct_only: bool,
 }
 
 /// How an envelope left this device.
@@ -30,6 +33,9 @@ pub enum Delivery {
     Relayed,
     /// Deposit ACK from one of the recipient's mailboxes.
     Mailbox,
+    /// Deposit ACK, but only from a helper phone that may be unplugged
+    /// before the recipient fetches it (§7.6.6): keep trying directly.
+    IntermittentMailbox,
 }
 
 /// Why a send didn't complete.

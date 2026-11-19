@@ -12,6 +12,7 @@ mod identity;
 mod locator;
 mod mailbox;
 mod media;
+mod node_admin;
 mod olm;
 mod padding;
 mod safety;
@@ -42,6 +43,10 @@ pub use mailbox::{
 pub use media::{
     CHUNK_SIZE, EncryptedMedia, chunk_count, chunk_id, decrypt_chunk, decrypt_media,
     encrypt_media, encrypt_stream,
+};
+pub use node_admin::{
+    ADMIN_CONTEXT, FRIEND_PROOF_CONTEXT, NODE_PAIRING_PREFIX, NODE_QR_PREFIX, admin_op_parts, decode_node_pairing,
+    encode_node_pairing, sign_admin_request, sign_friend_proof, verify_admin_request, verify_friend_proof,
 };
 pub use olm::{MessageType, OlmAccount, OlmSession, PreKeyInfo, prekey_info};
 pub use padding::{BUCKETS, MAX_PAYLOAD, pad_payload, unpad_payload};

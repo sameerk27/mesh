@@ -258,6 +258,139 @@ pub struct NodeItem {
     pub id: i64,
     pub addr: String,
     pub enabled: bool,
+    pub kind: NodeKind,
+    /// A server or dedicated phone, rather than a helper phone (§7.6.6).
+    pub always_on: bool,
+}
+
+/// Where a node in our list came from (§7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NodeKind {
+    /// Added by hand or shipped with the app.
+    Added,
+    /// Our own spare phone, paired with its QR; we can manage it.
+    Paired,
+    /// A node from a contact's card.
+    Contact,
+    /// The helper node on this phone.
+    Own,
+}
+
+impl From<mesh_core::NodeKind> for NodeKind {
+    fn from(k: mesh_core::NodeKind) -> Self {
+        match k {
+            mesh_core::NodeKind::Added => Self::Added,
+            mesh_core::NodeKind::Paired => Self::Paired,
+            mesh_core::NodeKind::Contact => Self::Contact,
+            mesh_core::NodeKind::Own => Self::Own,
+        }
+    }
+}
+
+impl From<&mesh_core::NodeRow> for NodeItem {
+    fn from(n: &mesh_core::NodeRow) -> Self {
+        Self { id: n.id, addr: n.addr.clone(), enabled: n.enabled, kind: n.kind.into(), always_on: n.always_on() }
+    }
+}
+
+/// How this phone runs a node (§7.6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NodeMode {
+    /// Everyday phone, only while charging on unmetered Wi-Fi; serves our contacts.
+    Helper,
+    /// A spare phone that is only a node, with this much storage for others.
+    Dedicated { storage_mib: u64 },
+}
+
+/// Whether others can dial a node (§7.6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Reachability {
+    /// Still finding out.
+    Unknown,
+    /// Public IPv6 or a port mapped on the router: mailbox, relay and DHT.
+    Public,
+    /// Behind NAT with no mapping: mailbox only, through a relay.
+    Unreachable,
+}
+
+/// Who may keep a mailbox on a node (§7.6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NodeScope {
+    /// The owner's contacts only.
+    Friends,
+    /// Anyone, within the node's limits.
+    Open,
+}
+
+impl From<mesh_proto::NodeScope> for NodeScope {
+    fn from(s: mesh_proto::NodeScope) -> Self {
+        if s == mesh_proto::NodeScope::Open { Self::Open } else { Self::Friends }
+    }
+}
+
+impl From<NodeScope> for mesh_proto::NodeScope {
+    fn from(s: NodeScope) -> Self {
+        match s {
+            NodeScope::Friends => Self::Friends,
+            NodeScope::Open => Self::Open,
+        }
+    }
+}
+
+impl From<mesh_proto::Reachability> for Reachability {
+    fn from(r: mesh_proto::Reachability) -> Self {
+        match r {
+            mesh_proto::Reachability::Public => Self::Public,
+            mesh_proto::Reachability::Unreachable => Self::Unreachable,
+            mesh_proto::Reachability::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// What a node reports about itself: the node on this phone, or one we
+/// paired (the status screen and screen 6).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NodeInfo {
+    pub reachability: Reachability,
+    pub scope: NodeScope,
+    /// Mailbox accounts held for others.
+    pub accounts: u32,
+    pub storage_used: u64,
+    pub storage_total: u64,
+    pub uptime_secs: u64,
+    /// Contacts allowed to use it.
+    pub allowlisted: u32,
+    /// Phones that manage it (0 until paired).
+    pub admins: u32,
+    pub addrs: Vec<String>,
+}
+
+impl From<mesh_proto::NodeStats> for NodeInfo {
+    fn from(s: mesh_proto::NodeStats) -> Self {
+        Self {
+            reachability: s.reachability().into(),
+            scope: s.scope().into(),
+            accounts: s.accounts,
+            storage_used: s.storage_used,
+            storage_total: s.storage_total,
+            uptime_secs: s.uptime_secs,
+            allowlisted: s.allowlisted,
+            admins: s.admins,
+            addrs: s.addrs,
+        }
+    }
+}
+
+/// The node running on this phone, if any.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LocalNode {
+    pub mode: NodeMode,
+    pub peer_id: String,
+    pub info: NodeInfo,
+    /// `MESHNODE2:` pairing QR while nobody manages the node (dedicated mode).
+    pub pairing_code: Option<String>,
+    /// `MESHNODE1:` code, for apps that can't pair: adds it in `open` scope.
+    pub node_code: String,
 }
 
 /// One community node with live state, for the Network screen (screen 6).
@@ -276,6 +409,9 @@ pub struct NodeStatus {
     pub push: bool,
     /// Inboxes we hold there (one per contact, §7.2).
     pub inboxes: u32,
+    pub kind: NodeKind,
+    /// A server or dedicated phone, rather than a helper phone (§7.6.6).
+    pub always_on: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

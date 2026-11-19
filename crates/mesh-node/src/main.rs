@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Quotas::default()
     };
     let push = PushPolicy { enabled: args.push && !args.no_mailbox, allow_local: args.push_allow_local, ..PushPolicy::default() };
-    let node = mesh_node::start(NodeConfig { data_dir: args.data_dir, net, mailbox: !args.no_mailbox, quotas, push })?;
+    let node = mesh_node::start(NodeConfig { mailbox: !args.no_mailbox, quotas, push, ..NodeConfig::new(args.data_dir, net) })?;
     if push.enabled {
         println!("UnifiedPush wake sender on{}", if push.allow_local { " (local endpoints allowed)" } else { "" });
     }

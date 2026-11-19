@@ -1,6 +1,11 @@
 //! The mailbox and key-bundle service (§7.2–7.4): pure request → response
 //! logic over a SQLite file, independent of the network so it can be tested
 //! directly. The node only ever stores ciphertext.
+//!
+//! Phone nodes (§7.6) add a scope: in `friends` scope only allowlisted IKs
+//! may register (with a `FriendProof`), and [`admin`] handles `/mesh/admin`.
+
+mod admin;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -8,10 +13,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use libp2p::PeerId;
+use mesh_crypto::verify_friend_proof;
 use mesh_net::mailbox::{verify_keys, verify_mailbox};
 use mesh_proto::{
     Envelope, KeyUpdate, KeysRequest, KeysResponse, MailboxItem, MailboxRequest, MailboxResponse, MbxPutChunk, MbxStatus,
-    Message,
+    Message, NodeScope,
     PROTOCOL_VERSION, SignedOneTimeKey, keys_request, mailbox_request,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -54,6 +60,8 @@ pub struct Quotas {
     /// Most keys any one rate-limit table tracks between sweeps; past it,
     /// new keys are refused. Bounds memory under a flood of random IDs.
     pub max_tracked: usize,
+    /// Accounts on this node (§7.6.2: 50 on a helper phone).
+    pub max_accounts: u64,
 }
 
 impl Default for Quotas {
@@ -77,7 +85,29 @@ impl Default for Quotas {
             claims_per_ip_per_hour: 120,
             max_total_bytes: 16 * 1024 * 1024 * 1024,
             max_tracked: 100_000,
+            max_accounts: u64::MAX,
         }
+    }
+}
+
+impl Quotas {
+    /// A helper phone (§7.6.2): 512 MiB in all, 32 MiB per account, 14 days,
+    /// at most 50 accounts.
+    pub fn helper() -> Self {
+        Self {
+            max_account_bytes: 32 * 1024 * 1024,
+            max_chunk_bytes: 32 * 1024 * 1024,
+            envelope_ttl: Duration::from_secs(14 * 86_400),
+            max_total_bytes: 512 * 1024 * 1024,
+            max_accounts: 50,
+            ..Self::default()
+        }
+    }
+
+    /// A dedicated phone (§7.6.2): the server limits with a disk budget
+    /// chosen at setup (default 4 GiB).
+    pub fn dedicated(total_bytes: u64) -> Self {
+        Self { max_total_bytes: total_bytes, ..Self::default() }
     }
 }
 
@@ -125,7 +155,30 @@ CREATE TABLE IF NOT EXISTS fallback_keys (
     mok             BLOB    PRIMARY KEY REFERENCES accounts(mok) ON DELETE CASCADE,
     key_update      BLOB    NOT NULL
 ) WITHOUT ROWID;
+-- §7.6: scope and the single-use pair secret.
+CREATE TABLE IF NOT EXISTS node_settings (
+    key             TEXT    PRIMARY KEY,
+    value           BLOB    NOT NULL
+) WITHOUT ROWID;
+-- §7.6.5: IKs that administer this node; requests carry strictly increasing timestamps.
+CREATE TABLE IF NOT EXISTS admins (
+    ik              BLOB    PRIMARY KEY,
+    last_ts_ms      INTEGER NOT NULL,
+    added_at        INTEGER NOT NULL
+) WITHOUT ROWID;
+-- §7.6.4: who may register (IK) and reserve a relay slot (DK). `source` is the
+-- admin IK that pushed the entry, or 'local' for a helper phone's own contacts.
+CREATE TABLE IF NOT EXISTS allowlist (
+    source          BLOB    NOT NULL,
+    ik              BLOB    NOT NULL,
+    dk              BLOB    NOT NULL,
+    PRIMARY KEY (source, ik)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS allowlist_by_ik ON allowlist(ik);
 "#;
+
+/// `allowlist.source` of entries a helper phone sets from its own contacts.
+pub const LOCAL_SOURCE: &[u8] = b"local";
 
 /// Fixed-window counters keyed by anything hashable.
 struct Windows<K> {
@@ -182,6 +235,8 @@ pub struct Service {
     push: PushPolicy,
     /// Wake-ups owed since the last [`Service::take_wakes`] (§7.5).
     wakes: Vec<Wake>,
+    /// `open` (servers) or `friends` (phone nodes by default), §7.6.4.
+    scope: NodeScope,
 }
 
 fn resp(status: MbxStatus, error: &str) -> MailboxResponse {
@@ -217,7 +272,21 @@ impl Service {
     fn init(conn: Connection, node: PeerId, quotas: Quotas, mailbox_enabled: bool) -> rusqlite::Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
+        // P8: the IK behind each account, from its FriendProof.
+        let has_ik: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('accounts') WHERE name = 'ik'",
+            [],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !has_ik {
+            conn.execute_batch("ALTER TABLE accounts ADD COLUMN ik BLOB")?;
+        }
         let stored = stored_bytes(&conn)?;
+        let scope = conn
+            .query_row("SELECT value FROM node_settings WHERE key = 'scope'", [], |r| r.get::<_, i64>(0))
+            .optional()?
+            .and_then(|v| NodeScope::try_from(v as i32).ok())
+            .unwrap_or(NodeScope::Open);
         Ok(Self {
             conn,
             node,
@@ -233,7 +302,98 @@ impl Service {
             stored,
             push: PushPolicy::default(),
             wakes: Vec::new(),
+            scope,
         })
+    }
+
+    /// The scope to use when none was ever set on this node (§7.6.4): phone
+    /// nodes start in `friends`, servers in `open`.
+    pub fn with_default_scope(mut self, scope: NodeScope) -> rusqlite::Result<Self> {
+        let stored: Option<i64> =
+            self.conn.query_row("SELECT value FROM node_settings WHERE key = 'scope'", [], |r| r.get(0)).optional()?;
+        if stored.is_none() {
+            self.set_scope(scope)?;
+        }
+        Ok(self)
+    }
+
+    pub fn scope(&self) -> NodeScope {
+        self.scope
+    }
+
+    pub fn set_scope(&mut self, scope: NodeScope) -> rusqlite::Result<()> {
+        let scope = if scope == NodeScope::Unspecified { NodeScope::Friends } else { scope };
+        self.conn.execute(
+            "INSERT INTO node_settings (key, value) VALUES ('scope', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [scope as i64],
+        )?;
+        self.scope = scope;
+        Ok(())
+    }
+
+    fn friends_only(&self) -> bool {
+        self.scope != NodeScope::Open
+    }
+
+    /// Whether `ik` is on the allowlist (any source) or administers the node.
+    pub fn is_allowlisted(&self, ik: &[u8]) -> rusqlite::Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM allowlist WHERE ik = ?1 UNION ALL SELECT 1 FROM admins WHERE ik = ?1 LIMIT 1",
+                [ik],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// In `friends` scope, an account may only be used while the IK it
+    /// registered with stays allowlisted. Its mail stays until it expires.
+    fn account_allowed(&self, mok: &[u8; 32]) -> rusqlite::Result<bool> {
+        if !self.friends_only() {
+            return Ok(true);
+        }
+        let ik: Option<Vec<u8>> =
+            self.conn.query_row("SELECT ik FROM accounts WHERE mok = ?1", [mok], |r| r.get(0)).optional()?.flatten();
+        match ik {
+            Some(ik) => self.is_allowlisted(&ik),
+            None => Ok(false),
+        }
+    }
+
+    /// Replace the allowlist entries from `source` with `(IK, DK)` pairs.
+    pub fn set_allowlist(&mut self, source: &[u8], entries: &[([u8; 32], Option<[u8; 32]>)]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM allowlist WHERE source = ?1", [source])?;
+        for (ik, dk) in entries {
+            tx.execute(
+                "INSERT OR REPLACE INTO allowlist (source, ik, dk) VALUES (?1, ?2, ?3)",
+                params![source, ik, dk.map(|d| d.to_vec()).unwrap_or_default()],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Device keys that may reserve a relay slot: `None` in `open` scope.
+    pub fn relay_allowlist(&self) -> rusqlite::Result<Option<Vec<[u8; 32]>>> {
+        if !self.friends_only() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare("SELECT DISTINCT dk FROM allowlist WHERE length(dk) = 32")?;
+        let rows = stmt.query_map([], |r| r.get::<_, [u8; 32]>(0))?;
+        Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    /// Accounts registered on this node.
+    pub fn account_count(&self) -> rusqlite::Result<u64> {
+        self.conn.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))
+    }
+
+    /// Bytes of envelopes and chunks stored, and the node's budget.
+    pub fn storage(&self) -> (u64, u64) {
+        (self.stored, self.quotas.max_total_bytes)
     }
 
     /// Turn the UnifiedPush wake sender on or off (§7.1, §7.5).
@@ -283,8 +443,26 @@ impl Service {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad signature or clock"));
         };
         if let Op::Register(r) = op {
+            let ik = if self.friends_only() {
+                let Some(proof) = &r.friend else {
+                    return Ok(resp(MbxStatus::MbxFriendsOnly, "this node is for the owner's contacts"));
+                };
+                let Ok(ik) = verify_friend_proof(proof, &self.node.to_bytes(), &mok, now) else {
+                    return Ok(resp(MbxStatus::MbxUnauthorized, "bad friend proof"));
+                };
+                if !self.is_allowlisted(&ik)? {
+                    return Ok(resp(MbxStatus::MbxFriendsOnly, "not on this node's allowlist"));
+                }
+                Some(ik)
+            } else {
+                None
+            };
+            let is_new = !self.registered(&mok)?;
+            if is_new && self.account_count()? >= self.quotas.max_accounts {
+                return Ok(resp(MbxStatus::MbxQuota, "this node is full"));
+            }
             if let Some(ip) = ip
-                && !self.registered(&mok)?
+                && is_new
                 && !self.registrations.hit(ip, now, 3600, self.quotas.registrations_per_ip_per_hour, self.quotas.max_tracked)
             {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many new accounts from this address"));
@@ -298,9 +476,10 @@ impl Service {
                 return Ok(resp(MbxStatus::MbxBadRequest, why));
             }
             self.conn.execute(
-                "INSERT INTO accounts (mok, push_endpoint, created_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(mok) DO UPDATE SET push_endpoint = excluded.push_endpoint",
-                params![mok, r.push_endpoint, now],
+                "INSERT INTO accounts (mok, push_endpoint, created_at, ik) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(mok) DO UPDATE SET push_endpoint = excluded.push_endpoint,
+                     ik = coalesce(excluded.ik, accounts.ik)",
+                params![mok, r.push_endpoint, now, ik],
             )?;
             // Tell the client whether it can rely on push from this node.
             let push = self.push.enabled && !r.push_endpoint.is_empty();
@@ -308,6 +487,9 @@ impl Service {
         }
         if !self.registered(&mok)? {
             return Ok(resp(MbxStatus::MbxNotRegistered, "register first"));
+        }
+        if !self.account_allowed(&mok)? {
+            return Ok(resp(MbxStatus::MbxFriendsOnly, "not on this node's allowlist"));
         }
         if !self.per_account.hit(mok, now, 60, self.quotas.requests_per_account_per_min, self.quotas.max_tracked) {
             return Ok(resp(MbxStatus::MbxRateLimited, "too many requests"));
@@ -594,6 +776,9 @@ impl Service {
                 if !self.registered(&mok)? {
                     return Ok(keys_resp(MbxStatus::MbxNotRegistered, "register first"));
                 }
+                if !self.account_allowed(&mok)? {
+                    return Ok(keys_resp(MbxStatus::MbxFriendsOnly, "not on this node's allowlist"));
+                }
                 if !self.per_account.hit(mok, now, 60, self.quotas.requests_per_account_per_min, self.quotas.max_tracked) {
                     return Ok(keys_resp(MbxStatus::MbxRateLimited, "too many requests"));
                 }
@@ -727,7 +912,7 @@ mod tests {
         let unsigned = MailboxRequest { auth: None, op: Some(Op::List(MbxList::default())) };
         assert_eq!(s.mailbox(unsigned, None, NOW).status(), MbxStatus::MbxUnauthorized);
         assert_eq!(s.mailbox(MailboxRequest::default(), None, NOW).status(), MbxStatus::MbxBadRequest);
-        let long = MbxRegister { push_endpoint: "x".repeat(4096) };
+        let long = MbxRegister { push_endpoint: "x".repeat(4096), ..Default::default() };
         assert_eq!(call(&mut s, &node, &mok, Op::Register(long)).status(), MbxStatus::MbxBadRequest);
         let bad = call(&mut s, &node, &mok, Op::CreateInbox(MbxCreateInbox { inbox_id: vec![1; 3] }));
         assert_eq!(bad.status(), MbxStatus::MbxNotRegistered);
@@ -889,7 +1074,7 @@ mod tests {
     fn deposits_wake_registered_push_endpoints() {
         let (s, node, mok) = setup();
         let mut s = s.with_push(PushPolicy { enabled: true, ..PushPolicy::default() });
-        let reg = |ep: &str| Op::Register(MbxRegister { push_endpoint: ep.into() });
+        let reg = |ep: &str| Op::Register(MbxRegister { push_endpoint: ep.into(), ..Default::default() });
         // Private or plain-HTTP endpoints are refused at Register (SSRF).
         for bad in ["http://ntfy.sh/up1", "https://10.0.0.5/up", "https://localhost/up"] {
             assert_eq!(call(&mut s, &node, &mok, reg(bad)).status(), MbxStatus::MbxBadRequest, "{bad}");
@@ -923,7 +1108,7 @@ mod tests {
     #[test]
     fn push_role_off_stores_the_endpoint_but_never_pushes() {
         let (mut s, node, mok) = setup();
-        let r = call(&mut s, &node, &mok, Op::Register(MbxRegister { push_endpoint: "https://ntfy.sh/up1".into() }));
+        let r = call(&mut s, &node, &mok, Op::Register(MbxRegister { push_endpoint: "https://ntfy.sh/up1".into(), ..Default::default() }));
         assert_eq!((r.status(), r.push), (MbxStatus::MbxOk, false));
         call(&mut s, &node, &mok, Op::CreateInbox(MbxCreateInbox { inbox_id: vec![1; 32] }));
         assert_eq!(deposit(&mut s, &[1; 32], env(1, 10)), MbxStatus::MbxOk);

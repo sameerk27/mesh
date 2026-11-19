@@ -104,6 +104,7 @@ mod tests {
             mailboxes: vec![MailboxRef {
                 node_addrs: vec!["/dns4/node1.example/udp/4001/quic-v1/p2p/12D3KooWExample".into()],
                 inbox_id: vec![6; 32],
+                availability: 0,
             }],
             issued_at: 1_700_000_000,
         }

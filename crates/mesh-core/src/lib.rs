@@ -20,11 +20,13 @@ mod wire;
 
 pub use crate::agent::{Agent, AgentConfig, Path};
 pub use crate::backup::restore_backup;
-pub use crate::core::{Config, Inbound, MailboxAccount, MeshCore};
+pub use crate::core::{AllowEntry, Config, Inbound, MailboxAccount, MeshCore};
 pub use error::{CoreError, Result};
 pub use event::{Event, MediaStatus, MessageBody, MessageView};
 pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta};
-pub use mesh_store::{ContactId, ContactRow, ContactState, DeliveryStatus, MessageId, Store, TransferState};
+pub use mesh_store::{
+    ContactId, ContactRow, ContactState, DeliveryStatus, MessageId, NodeKind, NodeRow, Store, TransferState,
+};
 pub use outbox::backoff;
 pub use transport::{BoxFuture, Delivery, Offline, Route, Transport, TransportError};
 pub use wire::NetTransport;

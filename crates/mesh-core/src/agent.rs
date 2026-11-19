@@ -8,19 +8,24 @@
 //! - mailbox sync: register, create/delete inboxes, top up one-time keys,
 //!   then list → fetch → receive → delete (§7.3–7.4);
 //! - media transfers: chunk downloads and mailbox uploads (§8.3, see
-//!   [`crate::transfer`]).
+//!   [`crate::transfer`]);
+//! - phone nodes (§7.6): pairing, allowlist pushes and admin requests to our
+//!   dedicated node, and `FriendProof`s for `friends`-scoped mailboxes.
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mesh_crypto::{locator_epoch, locator_record_key, seal_locator, verify_one_time_key};
+use mesh_crypto::{decode_node_pairing, locator_epoch, locator_record_key, seal_locator, verify_one_time_key};
 use mesh_net::mailbox::{signed_keys_request, signed_mailbox_request};
 use mesh_net::{Multiaddr, NetConfig, NetEvent, NetHandle, PeerId, peer_of};
 use mesh_proto::{
-    ChunkResponse, KeysClaim, KeysRequest, KeysUpload, MbxCreateInbox, MbxDelete, MbxDeleteInbox, MbxFetch, MbxList,
-    MbxRegister, MbxStatus, MsgAck, keys_request, mailbox_request,
+    AdmPair, AdmSetAllowlist, AdmSetScope, AdmStats, AdmUnpair, AdminResponse, AllowedContact, ChunkResponse,
+    KeysClaim, KeysRequest, KeysUpload, MbxCreateInbox, MbxDelete, MbxDeleteInbox, MbxFetch, MbxList, MbxRegister,
+    MbxStatus, MsgAck, NodeScope, NodeStats, admin_request, keys_request, mailbox_request,
 };
+use mesh_store::NodeKind;
 use mesh_store::{ContactId, Store};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
@@ -70,6 +75,8 @@ impl Default for AgentConfig {
 }
 
 const REQUEST: Duration = Duration::from_secs(15);
+/// Re-send the allowlist to our phone nodes this often, in case a push was lost.
+const ALLOWLIST_REFRESH: Duration = Duration::from_secs(30 * 60);
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -85,6 +92,8 @@ pub(crate) struct Shared {
     sync_now: Notify,
     /// Serialises mailbox syncs (poll timer vs. explicit calls).
     sync_lock: Mutex<HashSet<i64>>,
+    /// Last admin request timestamp: they must strictly increase (§7.6.5).
+    admin_ts: AtomicU64,
 }
 
 /// A running client.
@@ -97,16 +106,24 @@ impl Agent {
     /// Start networking for the identity in `store`. Must run inside Tokio.
     pub async fn start(store: Store, mut cfg: AgentConfig) -> Result<Self> {
         let identity = store.db().identity()?.ok_or(CoreError::NoIdentity)?;
-        let nodes: Vec<Multiaddr> = store
-            .db()
-            .nodes()?
+        // §7.6.7: nodes we reached before first, then always-on ones, then the
+        // rest; contacts' nodes after our own; shipped defaults (whatever the
+        // caller put in `bootstrap`) last.
+        // Our own helper node runs on this phone: no use as a relay or bootstrap.
+        let mut rows: Vec<_> = store.db().nodes()?.into_iter().filter(|n| n.enabled && n.kind != NodeKind::Own).collect();
+        rows.sort_by(|a, b| {
+            (b.last_ok > 0).cmp(&(a.last_ok > 0)).then(b.always_on().cmp(&a.always_on())).then(b.last_ok.cmp(&a.last_ok))
+        });
+        let nodes: Vec<Multiaddr> =
+            rows.into_iter().filter_map(|n| n.addr.parse().ok()).filter(|a| peer_of(a).is_some()).collect();
+        let from_contacts: Vec<Multiaddr> = crate::core::contact_node_addrs(&store.db())?
             .into_iter()
-            .filter(|n| n.enabled)
-            .filter_map(|n| n.addr.parse().ok())
-            .filter(|a| peer_of(a).is_some())
+            .filter_map(|a| a.parse().ok())
+            .filter(|a: &Multiaddr| peer_of(a).is_some() && !mesh_net::is_relayed(a))
             .collect();
-        for n in &nodes {
-            if !cfg.net.bootstrap.contains(n) {
+        let shipped = std::mem::take(&mut cfg.net.bootstrap);
+        for n in nodes.iter().chain(&from_contacts).chain(&shipped) {
+            if !cfg.net.bootstrap.contains(n) && cfg.net.bootstrap.len() < 16 {
                 cfg.net.bootstrap.push(n.clone());
             }
         }
@@ -127,6 +144,7 @@ impl Agent {
             addresses_changed: Notify::new(),
             sync_now: Notify::new(),
             sync_lock: Mutex::new(HashSet::new()),
+            admin_ts: AtomicU64::new(0),
         });
         let tasks = vec![
             tokio::spawn(event_loop(shared.clone(), events)),
@@ -166,7 +184,67 @@ impl Agent {
             tracing::info!("no one-time key claimed; using the card's fallback key");
         }
         self.shared.core.establish_session(id, otk)?;
+        self.allowlist_changed();
+        // The card may have brought a contact's node to keep a mailbox on.
+        self.shared.sync_now.notify_one();
         Ok(id)
+    }
+
+    // ───────────── phone nodes (§7.6) ─────────────
+
+    /// Pair a dedicated phone node from its `MESHNODE2:` code (§7.6.5): we
+    /// become its admin, it joins our node list as always-on, and it gets
+    /// our allowlist. Returns the node's id in our list.
+    pub async fn pair_node(&self, code: &str) -> Result<i64> {
+        let p = decode_node_pairing(code)?;
+        let node = PeerId::from_bytes(&p.node_peer_id).map_err(|_| CoreError::Rejected("node peer id"))?;
+        let addrs: Vec<Multiaddr> = p
+            .addrs
+            .iter()
+            .filter_map(|a| a.parse().ok())
+            .map(|a| with_peer(a, node))
+            .filter(|a| peer_of(a) == Some(node))
+            .collect();
+        let Some(first) = addrs.first().cloned() else { return Err(CoreError::Rejected("node addresses")) };
+        let r = self.shared.admin_call(node, addrs, admin_request::Op::Pair(AdmPair {}), Some(&p.pair_secret)).await?;
+        tracing::info!(%node, admins = r.stats.map(|s| s.admins), "paired with a phone node");
+        let id = self.shared.core.add_paired_node(&first.to_string())?;
+        if let Err(e) = self.shared.push_allowlist(node, first).await {
+            tracing::info!(error = %e, "first allowlist push failed; retrying later");
+        }
+        self.shared.sync_now.notify_one();
+        Ok(id)
+    }
+
+    /// Our contacts changed (added, accepted, blocked): tell our phone nodes
+    /// in the background.
+    pub fn allowlist_changed(&self) {
+        let s = self.shared.clone();
+        tokio::spawn(async move { s.push_allowlists().await });
+    }
+
+    /// Stats of a node we administer: reachability, accounts, storage, uptime.
+    pub async fn node_stats(&self, node_id: i64) -> Result<NodeStats> {
+        let (node, addr) = self.shared.paired(node_id)?;
+        let r = self.shared.admin_call(node, vec![addr], admin_request::Op::Stats(AdmStats {}), None).await?;
+        r.stats.ok_or_else(|| CoreError::Config("node sent no stats".into()))
+    }
+
+    /// Switch a node we administer between `friends` and `open` (§7.6.4).
+    pub async fn set_node_scope(&self, node_id: i64, scope: NodeScope) -> Result<()> {
+        let (node, addr) = self.shared.paired(node_id)?;
+        let op = admin_request::Op::Scope(AdmSetScope { scope: scope as i32 });
+        self.shared.admin_call(node, vec![addr], op, None).await.map(drop)
+    }
+
+    /// Give up administering a node and forget it. With no admin left, the
+    /// node shows a fresh pairing QR.
+    pub async fn unpair_node(&self, node_id: i64) -> Result<()> {
+        let (node, addr) = self.shared.paired(node_id)?;
+        if let Err(e) = self.shared.admin_call(node, vec![addr], admin_request::Op::Unpair(AdmUnpair {}), None).await {
+            tracing::info!(error = %e, "node did not confirm unpairing; forgetting it anyway");
+        }
+        self.shared.core.remove_node(node_id)
     }
 
     /// Run a mailbox sync now. Returns how many envelopes were processed.
@@ -314,7 +392,12 @@ async fn locator_loop(s: Arc<Shared>) {
 }
 
 async fn mailbox_loop(s: Arc<Shared>) {
+    let mut last_push: Option<tokio::time::Instant> = None;
     loop {
+        if last_push.is_none_or(|t| t.elapsed() >= ALLOWLIST_REFRESH) {
+            s.push_allowlists().await;
+            last_push = Some(tokio::time::Instant::now());
+        }
         match s.sync_mailboxes().await {
             Ok(0) => {}
             Ok(n) => tracing::info!(envelopes = n, "fetched from mailboxes"),
@@ -398,7 +481,11 @@ impl Shared {
         let mut keys_checked = self.sync_lock.lock().await;
         let mut total = 0;
         for acct in self.core.mailbox_accounts()? {
-            match self.sync_one(&acct, &mut keys_checked).await {
+            let r = self.sync_one(&acct, &mut keys_checked).await;
+            if let Err(e) = self.core.record_node_result(acct.node_id, r.is_ok()) {
+                tracing::debug!(error = %e, "cannot record node uptime");
+            }
+            match r {
                 Ok(n) => total += n,
                 Err(e) => tracing::info!(node = %acct.addr, error = %e, "mailbox sync failed"),
             }
@@ -429,19 +516,30 @@ impl Shared {
 
         if !acct.registered {
             let push_endpoint = self.core.push_endpoint()?.unwrap_or_default();
-            let mut r = call(mailbox_request::Op::Register(MbxRegister { push_endpoint: push_endpoint.clone() })).await?;
+            // §7.6.4: a proof reveals our IK to the node, so it goes only to
+            // our own nodes, or to a contact's node that asks for it.
+            let proof = || self.core.friend_proof(&node.to_bytes(), &acct.mok.public()).map(Some);
+            let mut friend = if matches!(acct.kind, NodeKind::Paired | NodeKind::Own) { proof()? } else { None };
+            let register = |push_endpoint: String, friend| {
+                call(mailbox_request::Op::Register(MbxRegister { push_endpoint, friend }))
+            };
+            let mut r = register(push_endpoint.clone(), friend.clone()).await?;
+            if r.status() == MbxStatus::MbxFriendsOnly && friend.is_none() && acct.kind == NodeKind::Contact {
+                friend = proof()?;
+                r = register(push_endpoint.clone(), friend.clone()).await?;
+            }
             if r.status() == MbxStatus::MbxBadRequest && !push_endpoint.is_empty() {
                 // The node won't take this endpoint (e.g. plain HTTP); mail
                 // must still work, so register without push.
                 tracing::info!(node = %acct.addr, error = %r.error, "node refused our push endpoint");
-                r = call(mailbox_request::Op::Register(MbxRegister::default())).await?;
+                r = register(String::new(), friend).await?;
             }
             expect_ok(&r, "register")?;
             self.core.set_mailbox_push(acct.node_id, r.push)?;
         }
         for inbox in &acct.to_create {
             let r = call(mailbox_request::Op::CreateInbox(MbxCreateInbox { inbox_id: inbox.to_vec() })).await?;
-            if r.status() == MbxStatus::MbxNotRegistered {
+            if matches!(r.status(), MbxStatus::MbxNotRegistered | MbxStatus::MbxFriendsOnly) {
                 // The node lost our account (e.g. a wiped disk): register again next time.
                 self.core.set_mailbox_registered(acct.node_id, false)?;
             }
@@ -463,6 +561,11 @@ impl Shared {
         let mut processed = 0;
         loop {
             let list = call(mailbox_request::Op::List(MbxList { since: 0, limit: 100 })).await?;
+            if list.status() == MbxStatus::MbxFriendsOnly {
+                // The node switched to `friends` scope after we registered
+                // without a proof: register again next time.
+                self.core.set_mailbox_registered(acct.node_id, false)?;
+            }
             expect_ok(&list, "list")?;
             if list.items.is_empty() {
                 break;
@@ -489,6 +592,66 @@ impl Shared {
             }
         }
         Ok(processed)
+    }
+
+    fn next_admin_ts(&self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let prev = self.admin_ts.fetch_max(now, Ordering::SeqCst);
+        if prev >= now { self.admin_ts.fetch_add(1, Ordering::SeqCst) + 1 } else { now }
+    }
+
+    /// One signed `/mesh/admin` request; an error unless the node says OK.
+    async fn admin_call(
+        &self,
+        node: PeerId,
+        addrs: Vec<Multiaddr>,
+        op: admin_request::Op,
+        pair_secret: Option<&[u8]>,
+    ) -> Result<AdminResponse> {
+        let req = self.core.admin_request(&node.to_bytes(), op, self.next_admin_ts(), pair_secret)?;
+        let r = match timeout(REQUEST, self.net.admin(node, addrs, req)).await {
+            Ok(r) => r?,
+            Err(_) => return Err(CoreError::Config("node did not answer".into())),
+        };
+        if r.status() != MbxStatus::MbxOk {
+            return Err(CoreError::Config(format!("node: {:?} {}", r.status(), r.error)));
+        }
+        Ok(r)
+    }
+
+    /// A node we administer: its PeerId and address.
+    fn paired(&self, node_id: i64) -> Result<(PeerId, Multiaddr)> {
+        let n = self
+            .core
+            .nodes()?
+            .into_iter()
+            .find(|n| n.id == node_id && n.kind == NodeKind::Paired)
+            .ok_or_else(|| CoreError::Config("not a node we paired".into()))?;
+        let addr: Multiaddr = n.addr.parse().map_err(|_| CoreError::Config(format!("bad node address {}", n.addr)))?;
+        let peer = peer_of(&addr).ok_or_else(|| CoreError::Config("node address lacks /p2p/".into()))?;
+        Ok((peer, addr))
+    }
+
+    async fn push_allowlist(&self, node: PeerId, addr: Multiaddr) -> Result<()> {
+        let contacts = self
+            .core
+            .allowlist()?
+            .into_iter()
+            .map(|(ik, dk)| AllowedContact { identity_key: ik.to_vec(), device_key: dk.map(|d| d.to_vec()).unwrap_or_default() })
+            .collect();
+        let op = admin_request::Op::Allowlist(AdmSetAllowlist { contacts });
+        self.admin_call(node, vec![addr], op, None).await.map(drop)
+    }
+
+    /// Send our allowlist to every node we administer (§7.6.4).
+    async fn push_allowlists(&self) {
+        let Ok(nodes) = self.core.nodes() else { return };
+        for n in nodes.into_iter().filter(|n| n.enabled && n.kind == NodeKind::Paired) {
+            let Ok((node, addr)) = self.paired(n.id) else { continue };
+            if let Err(e) = self.push_allowlist(node, addr).await {
+                tracing::info!(node = %n.addr, error = %e, "allowlist push failed");
+            }
+        }
     }
 
     async fn top_up_keys(&self, acct: &MailboxAccount, node: PeerId, addr: &Multiaddr) -> Result<()> {

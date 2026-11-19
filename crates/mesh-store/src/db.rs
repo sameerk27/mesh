@@ -75,6 +75,7 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
         next_attempt_ms: r.get(5)?,
         created_ms: r.get(6)?,
         last_error: r.get(7)?,
+        held: r.get(8)?,
     })
 }
 
@@ -105,7 +106,7 @@ fn finish_media((mut m, d, u): (MediaRow, i64, i64)) -> Result<MediaRow> {
 }
 
 const OUTBOX_COLS: &str =
-    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error";
+    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held";
 
 impl<'c> Db<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
@@ -345,11 +346,13 @@ impl<'c> Db<'c> {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// The oldest entry of every contact's queue. Only heads are ever sent, so
-    /// envelopes leave in ratchet order.
+    /// The oldest entry of every contact's queue, plus held entries (§7.6.6).
+    /// Only heads are ever sent, so envelopes leave in ratchet order; a held
+    /// entry already left once, so it no longer blocks the ones behind it.
     pub fn outbox_heads(&self) -> Result<Vec<OutboxRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {OUTBOX_COLS} FROM outbox WHERE seq IN (SELECT MIN(seq) FROM outbox GROUP BY contact_id)
+            "SELECT {OUTBOX_COLS} FROM outbox
+             WHERE held = 1 OR seq IN (SELECT MIN(seq) FROM outbox WHERE held = 0 GROUP BY contact_id)
              ORDER BY next_attempt_ms, seq"
         ))?;
         let rows = stmt.query_map([], outbox_row)?;
@@ -388,6 +391,16 @@ impl<'c> Db<'c> {
         self.conn.execute(
             "UPDATE outbox SET attempts = attempts + 1, next_attempt_ms = ?2, last_error = ?3 WHERE seq = ?1",
             params![seq, next_attempt_ms, error],
+        )?;
+        Ok(())
+    }
+
+    /// Only an intermittent mailbox took this entry: keep it, retry it
+    /// directly from `next_attempt_ms` on (§7.6.6).
+    pub fn outbox_hold(&self, seq: i64, next_attempt_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET held = 1, attempts = attempts + 1, next_attempt_ms = ?2, last_error = NULL WHERE seq = ?1",
+            params![seq, next_attempt_ms],
         )?;
         Ok(())
     }
@@ -636,17 +649,80 @@ impl<'c> Db<'c> {
 
     /// Add a node (or return the existing one with that address).
     pub fn add_node(&self, addr: &str, now: u64) -> Result<i64> {
-        self.conn
-            .execute("INSERT OR IGNORE INTO nodes (addr, added_at) VALUES (?1, ?2)", params![addr, now])?;
+        self.add_node_with(addr, NodeKind::Added, 0, now)
+    }
+
+    /// Add a node, or upgrade an existing one: a paired node stays paired,
+    /// and a known availability replaces an unknown one.
+    pub fn add_node_with(&self, addr: &str, kind: NodeKind, availability: u32, now: u64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO nodes (addr, added_at, kind, availability) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(addr) DO UPDATE SET
+                 kind = CASE WHEN nodes.kind = 1 OR excluded.kind = 1 THEN 1 ELSE nodes.kind END,
+                 availability = CASE WHEN excluded.availability != 0 THEN excluded.availability ELSE nodes.availability END",
+            params![addr, now, kind.code(), availability],
+        )?;
         Ok(self.conn.query_row("SELECT id FROM nodes WHERE addr = ?1", [addr], |r| r.get(0))?)
     }
 
     pub fn nodes(&self) -> Result<Vec<NodeRow>> {
-        let mut stmt = self.conn.prepare("SELECT id, addr, enabled, added_at FROM nodes ORDER BY id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, addr, enabled, added_at, kind, availability, ok_count, fail_count, last_ok FROM nodes ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
-            Ok(NodeRow { id: r.get(0)?, addr: r.get(1)?, enabled: r.get(2)?, added_at: r.get(3)? })
+            Ok(NodeRow {
+                id: r.get(0)?,
+                addr: r.get(1)?,
+                enabled: r.get(2)?,
+                added_at: r.get(3)?,
+                kind: NodeKind::from_code(r.get(4)?),
+                availability: r.get(5)?,
+                ok_count: r.get(6)?,
+                fail_count: r.get(7)?,
+                last_ok: r.get(8)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Point our own helper node's row at `addr` (§7.6.1), keeping its id,
+    /// account and inboxes when only the address changed.
+    pub fn upsert_own_node(&self, addr: &str, now: u64) -> Result<i64> {
+        let own: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM nodes WHERE kind = 3 ORDER BY id LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        let taken: Option<i64> =
+            self.conn.query_row("SELECT id FROM nodes WHERE addr = ?1", [addr], |r| r.get(0)).optional()?;
+        match (own, taken) {
+            (Some(id), None) => {
+                self.conn.execute("UPDATE nodes SET addr = ?2, enabled = 1 WHERE id = ?1", params![id, addr])?;
+                Ok(id)
+            }
+            (Some(id), Some(t)) if id == t => Ok(id),
+            (_, Some(t)) => {
+                self.conn.execute("UPDATE nodes SET kind = 3, availability = 2 WHERE id = ?1", [t])?;
+                Ok(t)
+            }
+            (None, None) => self.add_node_with(addr, NodeKind::Own, 2, now),
+        }
+    }
+
+    /// Count one mailbox sync against the node. Counts are halved past 64,
+    /// so uptime follows the last few days rather than all time.
+    pub fn record_node_result(&self, id: i64, ok: bool, now: u64) -> Result<()> {
+        let sql = if ok {
+            "UPDATE nodes SET ok_count = ok_count + 1, last_ok = ?2 WHERE id = ?1"
+        } else {
+            "UPDATE nodes SET fail_count = fail_count + 1 WHERE id = ?1 AND ?2 >= 0"
+        };
+        self.conn.execute(sql, params![id, now])?;
+        self.conn.execute(
+            "UPDATE nodes SET ok_count = ok_count / 2, fail_count = fail_count / 2
+             WHERE id = ?1 AND ok_count + fail_count > 64",
+            [id],
+        )?;
+        Ok(())
     }
 
     pub fn set_node_enabled(&self, id: i64, enabled: bool) -> Result<()> {
@@ -916,6 +992,51 @@ mod tests {
         // Corrupt rows are reported, not mis-read.
         db.conn.execute("UPDATE messages SET status = 42 WHERE id = ?1", [[2u8; 16]]).unwrap();
         assert!(matches!(db.message(&[2; 16]), Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn held_entries_do_not_block_the_queue() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let a1 = db.push_outbox(a, Some(&[1; 16]), b"a1", 10).unwrap();
+        let a2 = db.push_outbox(a, Some(&[2; 16]), b"a2", 10).unwrap();
+        db.outbox_hold(a1, 900).unwrap();
+        let heads: Vec<_> = db.outbox_heads().unwrap().into_iter().map(|r| (r.seq, r.held)).collect();
+        assert_eq!(heads, [(a2, false), (a1, true)]);
+        assert_eq!(db.outbox_entry(a1).unwrap().unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn node_kinds_availability_and_uptime() {
+        let s = store();
+        let db = s.db();
+        let n = db.add_node_with("/ip4/1.2.3.4/tcp/1/p2p/x", NodeKind::Contact, 2, 1).unwrap();
+        // Pairing the same address later upgrades it; a later unknown availability keeps the known one.
+        assert_eq!(db.add_node_with("/ip4/1.2.3.4/tcp/1/p2p/x", NodeKind::Paired, 1, 2).unwrap(), n);
+        assert_eq!(db.add_node_with("/ip4/1.2.3.4/tcp/1/p2p/x", NodeKind::Contact, 0, 3).unwrap(), n);
+        let row = db.nodes().unwrap().remove(0);
+        assert_eq!((row.kind, row.availability), (NodeKind::Paired, 1));
+        assert!(row.always_on());
+        assert!((row.uptime() - 0.5).abs() < 1e-9);
+        db.record_node_result(n, true, 50).unwrap();
+        db.record_node_result(n, false, 60).unwrap();
+        db.record_node_result(n, true, 70).unwrap();
+        let row = db.nodes().unwrap().remove(0);
+        assert_eq!((row.ok_count, row.fail_count, row.last_ok), (2, 1, 70));
+        for _ in 0..70 {
+            db.record_node_result(n, false, 80).unwrap();
+        }
+        let row = db.nodes().unwrap().remove(0);
+        assert!(row.ok_count + row.fail_count <= 64, "counts decay");
+        let own = db.upsert_own_node("/ip4/192.168.1.5/tcp/4001/p2p/me", 5).unwrap();
+        assert_eq!(db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", 6).unwrap(), own, "moved, same row");
+        let own_row = db.nodes().unwrap().into_iter().find(|r| r.id == own).unwrap();
+        assert_eq!((own_row.kind, own_row.availability, own_row.addr.as_str()), (NodeKind::Own, 2, "/ip4/192.168.1.9/tcp/4001/p2p/me"));
+        assert!(!own_row.always_on());
+        let plain = db.add_node("/dns4/server", 1).unwrap();
+        let plain = db.nodes().unwrap().into_iter().find(|r| r.id == plain).unwrap();
+        assert!(plain.always_on(), "hand-added nodes are taken for servers");
     }
 
     #[test]

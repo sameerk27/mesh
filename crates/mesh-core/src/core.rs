@@ -13,15 +13,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mesh_crypto::{
     DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_qr,
     encode_qr, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, sign_key_update,
-    sign_locator, sign_one_time_key, unpad_payload, verify_card,
+    sign_admin_request, sign_friend_proof, sign_locator, sign_one_time_key, unpad_payload, verify_card,
 };
 use mesh_proto::{
-    ContactCard, ContactIntro, Envelope, KeyUpdate, Locator, MailboxRef, Message, PROTOCOL_VERSION, Payload,
-    Receipt, SignedContactCard, SignedOneTimeKey, Text, payload::Body, receipt::Kind,
+    AdminRequest, ContactCard, ContactIntro, Envelope, FriendProof, KeyUpdate, Locator, MailboxRef, Message,
+    PROTOCOL_VERSION, Payload, Receipt, SignedContactCard, SignedOneTimeKey, Text, admin_request, availability,
+    payload::Body, receipt::Kind,
 };
 use mesh_store::{
     ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, InboxSync, MessageId, MessageKind,
-    MessageRow, NewContact, OutboxRow, ReceiptKind, SessionRow, Store, TransferState,
+    MessageRow, NewContact, NodeKind, NodeRow, OutboxRow, ReceiptKind, SessionRow, Store, TransferState,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -115,18 +116,20 @@ impl Me {
         })
     }
 
-    /// A fresh signed card with one new inbox per enabled node (≤ 3, §7.2),
-    /// bound to `contact` when we know who it is for.
+    /// A fresh signed card with one new inbox on each of up to 3 nodes
+    /// (§7.2), bound to `contact` when we know who it is for. Nodes are
+    /// picked by [`pick_mailboxes`] (§7.6.6).
     fn make_card(&self, db: &Db<'_>, contact: Option<ContactId>) -> Result<SignedContactCard> {
         let now = now_ms() / 1000;
         let mut mailboxes = Vec::new();
-        for node in db.nodes()?.into_iter().filter(|n| n.enabled).take(3) {
+        for node in pick_mailboxes(db.nodes()?) {
             let inbox_id: [u8; 32] = random();
             db.add_inbox(&inbox_id, node.id, now)?;
             if let Some(c) = contact {
                 db.bind_inbox(&inbox_id, c)?;
             }
-            mailboxes.push(MailboxRef { node_addrs: vec![node.addr], inbox_id: inbox_id.to_vec() });
+            let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
+            mailboxes.push(MailboxRef { node_addrs: vec![node.addr], inbox_id: inbox_id.to_vec(), availability });
         }
         if mailboxes.is_empty() {
             return Err(CoreError::NoMailboxNode);
@@ -164,6 +167,62 @@ pub(crate) struct Inner {
     stopping: AtomicBool,
 }
 
+/// One allowlist entry for a phone node (§7.6.4): an IK that may register,
+/// and the DK that may reserve a relay slot, when known.
+pub type AllowEntry = ([u8; 32], Option<[u8; 32]>);
+
+/// Up to three enabled nodes for a card (§7.6.6): always-on nodes first
+/// (so there is at least one when we know one), then the rest; within
+/// each group the best observed uptime first.
+pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
+    let mut nodes: Vec<NodeRow> = nodes.into_iter().filter(|n| n.enabled).collect();
+    nodes.sort_by(|a, b| {
+        b.always_on().cmp(&a.always_on()).then(b.uptime().total_cmp(&a.uptime())).then(a.id.cmp(&b.id))
+    });
+    nodes.truncate(3);
+    nodes
+}
+
+/// Every node address in a non-blocked contact's card (§7.6.7).
+pub(crate) fn contact_node_addrs(db: &Db<'_>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for c in db.contacts()? {
+        if c.state == ContactState::Blocked {
+            continue;
+        }
+        if let Ok(card) = card_of(&c) {
+            for mb in card.mailboxes {
+                for a in mb.node_addrs {
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A contact who runs a phone node (or knows a server) lets us keep a
+/// mailbox there: with fewer than 3 enabled nodes, take the nodes from their
+/// card that announce an availability (§7.6.6, §7.6.7). Old cards say 0 and
+/// are left alone. Cards we already handed out don't list the new node.
+fn adopt_contact_nodes(db: &Db<'_>, card: &ContactCard) -> Result<()> {
+    let now = now_ms() / 1000;
+    for mb in &card.mailboxes {
+        if mb.availability == availability::UNKNOWN {
+            continue;
+        }
+        let enabled = db.nodes()?.into_iter().filter(|n| n.enabled).count();
+        let Some(addr) = mb.node_addrs.iter().find(|a| a.contains("/p2p/")) else { continue };
+        let known = db.nodes()?.iter().any(|n| &n.addr == addr);
+        if known || enabled < 3 {
+            db.add_node_with(addr, NodeKind::Contact, mb.availability, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// Contact card stored with a contact, decoded (it was verified when added).
 pub(crate) fn card_of(c: &ContactRow) -> Result<ContactCard> {
     let signed = SignedContactCard::decode(c.card.as_slice())?;
@@ -181,6 +240,7 @@ fn route_of(c: &ContactRow) -> Result<Route> {
             .try_into()
             .map_err(|_| CoreError::Rejected("card locator_secret"))?,
         mailboxes: card.mailboxes,
+        direct_only: false,
     })
 }
 
@@ -190,6 +250,8 @@ pub struct MailboxAccount {
     pub node_id: i64,
     /// The node's multiaddr, ending in `/p2p/<PeerId>`.
     pub addr: String,
+    /// Paired and contacts' nodes may be `friends`-scoped (§7.6.4).
+    pub kind: NodeKind,
     pub mok: MailboxKey,
     pub registered: bool,
     /// The node said it pushes our endpoint on deposits (§7.5).
@@ -457,6 +519,66 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
     }
 
+    /// Add our own dedicated phone node after pairing (§7.6.5): always-on,
+    /// and we administer it.
+    pub fn add_paired_node(&self, addr: &str) -> Result<i64> {
+        let db = self.inner.lock();
+        Ok(db.store.db().add_node_with(addr, NodeKind::Paired, availability::ALWAYS_ON, now_ms() / 1000)?)
+    }
+
+    /// The helper node on this phone is at `addr` (§7.6.1). It goes into our
+    /// cards as an intermittent mailbox, so contacts can take it.
+    pub fn set_own_node(&self, addr: &str) -> Result<i64> {
+        Ok(self.inner.lock().store.db().upsert_own_node(addr, now_ms() / 1000)?)
+    }
+
+    /// Count one mailbox sync against a node's uptime (§7.6.6).
+    pub fn record_node_result(&self, node_id: i64, ok: bool) -> Result<()> {
+        Ok(self.inner.lock().store.db().record_node_result(node_id, ok, now_ms() / 1000)?)
+    }
+
+    /// Prove to `node_peer_id` that our account `mok_public` is ours (§7.6.4).
+    pub fn friend_proof(&self, node_peer_id: &[u8], mok_public: &[u8; 32]) -> Result<FriendProof> {
+        let st = self.inner.lock();
+        let me = st.me.as_ref().ok_or(CoreError::NoIdentity)?;
+        Ok(sign_friend_proof(&me.ik, node_peer_id, mok_public, now_ms() / 1000))
+    }
+
+    /// An `/mesh/admin` request signed by our IK (§7.6.5).
+    pub fn admin_request(
+        &self,
+        node_peer_id: &[u8],
+        op: admin_request::Op,
+        timestamp_ms: u64,
+        pair_secret: Option<&[u8]>,
+    ) -> Result<AdminRequest> {
+        let st = self.inner.lock();
+        let me = st.me.as_ref().ok_or(CoreError::NoIdentity)?;
+        Ok(sign_admin_request(&me.ik, node_peer_id, op, timestamp_ms, pair_secret))
+    }
+
+    /// Who may use our phone nodes (§7.6.4): us and every accepted contact,
+    /// as `(IK, DK)`.
+    pub fn allowlist(&self) -> Result<Vec<AllowEntry>> {
+        let st = self.inner.lock();
+        let me = st.me.as_ref().ok_or(CoreError::NoIdentity)?;
+        let mut out = vec![(me.ik.public(), Some(me.dk.public()))];
+        for c in st.store.db().contacts()? {
+            if c.state != ContactState::Accepted {
+                continue;
+            }
+            let dk = card_of(&c).ok().and_then(|card| card.device_key.as_slice().try_into().ok());
+            out.push((c.identity_key, dk));
+        }
+        Ok(out)
+    }
+
+    /// Node addresses from our contacts' cards: bootstrap candidates that
+    /// need no project infrastructure (§7.6.7).
+    pub fn contact_node_addrs(&self) -> Result<Vec<String>> {
+        contact_node_addrs(&self.inner.lock().store.db())
+    }
+
     /// Our inboxes: `(inbox_id, node_id, bound contact)` (§7.2).
     pub fn inboxes(&self) -> Result<Vec<mesh_store::InboxRow>> {
         Ok(self.inner.lock().store.db().inboxes()?)
@@ -493,6 +615,7 @@ impl MeshCore {
             return Err(CoreError::OwnCard);
         }
         store.write(|db| {
+            adopt_contact_nodes(db, &card)?;
             if let Some(c) = db.contact_by_identity(&ik)? {
                 if c.state == ContactState::Blocked {
                     return Err(CoreError::ContactBlocked);
@@ -668,16 +791,19 @@ impl MeshCore {
     pub fn mailbox_accounts(&self) -> Result<Vec<MailboxAccount>> {
         self.inner.lock().store.write(|db| {
             let now = now_ms() / 1000;
-            for n in db.nodes()?.into_iter().filter(|n| n.enabled) {
+            let nodes = db.nodes()?;
+            for n in nodes.iter().filter(|n| n.enabled) {
                 let seed: [u8; 32] = random();
                 db.ensure_mailbox_account(n.id, &seed, now)?;
             }
+            let kinds: std::collections::HashMap<i64, NodeKind> = nodes.iter().map(|n| (n.id, n.kind)).collect();
             db.mailbox_accounts()?
                 .into_iter()
                 .map(|a| {
                     Ok(MailboxAccount {
                         to_create: db.inboxes_in_state(a.node_id, InboxSync::CreatePending)?,
                         to_delete: db.inboxes_in_state(a.node_id, InboxSync::DeletePending)?,
+                        kind: kinds.get(&a.node_id).copied().unwrap_or_default(),
                         node_id: a.node_id,
                         addr: a.addr,
                         mok: MailboxKey::from_secret_bytes(&a.mok_secret),
@@ -968,4 +1094,36 @@ fn announce_incoming(db: &Db<'_>, c: &ContactRow, row: &MessageRow, events: &mut
         events.push(Event::Message(Box::new(crate::media::view(db, row.clone())?)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: i64, kind: NodeKind, availability: u32, ok: u32, fail: u32) -> NodeRow {
+        NodeRow {
+            id,
+            addr: format!("/ip4/10.0.0.{id}/tcp/1"),
+            enabled: true,
+            added_at: 0,
+            kind,
+            availability,
+            ok_count: ok,
+            fail_count: fail,
+            last_ok: 0,
+        }
+    }
+
+    /// §7.6.6: an always-on mailbox first when there is one, then by uptime.
+    #[test]
+    fn mailboxes_prefer_always_on_then_uptime() {
+        let picked = pick_mailboxes(vec![
+            node(1, NodeKind::Contact, 2, 9, 0),
+            node(2, NodeKind::Contact, 2, 2, 8),
+            node(3, NodeKind::Contact, 2, 5, 5),
+            node(4, NodeKind::Paired, 1, 0, 3),
+            NodeRow { enabled: false, ..node(5, NodeKind::Added, 0, 9, 0) },
+        ]);
+        assert_eq!(picked.iter().map(|n| n.id).collect::<Vec<_>>(), [4, 1, 3]);
+    }
 }

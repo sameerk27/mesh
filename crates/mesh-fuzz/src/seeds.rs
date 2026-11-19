@@ -42,6 +42,7 @@ fn card() -> SignedContactCard {
         mailboxes: vec![MailboxRef {
             node_addrs: vec!["/ip4/203.0.113.7/udp/4001/quic-v1".into()],
             inbox_id: vec![8; 32],
+            availability: 1,
         }],
         display_name: "Alice".into(),
     };
@@ -81,6 +82,20 @@ pub fn for_target(name: &str) -> Vec<Vec<u8>> {
                 tagged(15, &ku),
                 tagged(16, &otk),
                 tagged(17, &Receipt::default()),
+                tagged(
+                    18,
+                    &mesh_crypto::sign_admin_request(
+                        &f.ik,
+                        b"node",
+                        admin_request::Op::Allowlist(AdmSetAllowlist {
+                            contacts: vec![AllowedContact { identity_key: vec![1; 32], device_key: vec![2; 32] }],
+                        }),
+                        5,
+                        Some(&[3; 32]),
+                    ),
+                ),
+                tagged(19, &AdminResponse { status: 1, stats: Some(NodeStats { accounts: 3, addrs: vec!["/ip4/1.2.3.4/tcp/1".into()], ..Default::default() }), ..Default::default() }),
+                tagged(20, &NodePairing { addrs: vec!["/ip4/1.2.3.4/tcp/1".into()], node_peer_id: vec![1; 38], pair_secret: vec![2; 32] }),
             ]
         }
         "envelope_open" => {
@@ -103,7 +118,15 @@ pub fn for_target(name: &str) -> Vec<Vec<u8>> {
             vec![pre, norm]
         }
         "payload_unpad" => vec![mesh_crypto::pad_payload(payload()).expect("pad"), payload().encode_to_vec()],
-        "contact_card_qr" => vec![mesh_crypto::encode_qr(&card()).into_bytes()],
+        "contact_card_qr" => vec![
+            mesh_crypto::encode_qr(&card()).into_bytes(),
+            mesh_crypto::encode_node_pairing(&NodePairing {
+                addrs: vec!["/ip4/1.2.3.4/udp/4001/quic-v1".into()],
+                node_peer_id: vec![1; 38],
+                pair_secret: vec![2; 32],
+            })
+            .into_bytes(),
+        ],
         "locator_open" => {
             let loc = mesh_crypto::sign_locator(&f.ik, &[4; 32], vec!["/ip4/1.2.3.4/udp/1/quic-v1".into()], 9);
             vec![mesh_crypto::seal_locator(&[3; 32], 42, &loc).expect("seal locator"), loc.encode_to_vec()]
