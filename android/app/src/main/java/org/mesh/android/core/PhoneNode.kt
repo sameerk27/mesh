@@ -1,0 +1,224 @@
+package org.mesh.android.core
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.mesh.android.MainActivity
+import org.mesh.android.MeshApp
+import org.mesh.android.R
+import org.mesh.ffi.NodeMode
+
+/** What this phone does for the network (PROTOCOL.md §7.6.1). */
+enum class NodeRole {
+    /** A plain client. */
+    OFF,
+    /** Everyday phone: a mailbox for our contacts while charging on Wi-Fi. */
+    HELPER,
+    /** A spare phone that is only a node, all the time. */
+    DEDICATED,
+}
+
+/**
+ * Keeps the node and the CPU/Wi-Fi awake while it runs. A phone on the
+ * charger isn't in Doze, but the screen-off Wi-Fi power save still drops
+ * inbound connections without a Wi-Fi lock.
+ */
+private class Locks(context: Context, tag: String) {
+    private val wake = context.getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mesh:$tag").apply { setReferenceCounted(false) }
+
+    @Suppress("DEPRECATION") // HIGH_PERF is what keeps inbound sockets alive before API 29's LOW_LATENCY
+    private val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+        .createWifiLock(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "mesh:$tag",
+        ).apply { setReferenceCounted(false) }
+
+    @SuppressLint("WakelockTimeout") // released in stop(); the node runs for as long as the mode says
+    fun acquire() {
+        runCatching { wake.acquire() }
+        runCatching { wifi.acquire() }
+    }
+
+    fun release() {
+        runCatching { if (wake.isHeld) wake.release() }
+        runCatching { if (wifi.isHeld) wifi.release() }
+    }
+}
+
+private fun nodeNotification(context: Context, text: Int): Notification {
+    val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+    return NotificationCompat.Builder(context, Notifier.CONNECTION)
+        .setSmallIcon(R.drawable.ic_stat_mesh)
+        .setContentTitle(context.getString(R.string.app_name))
+        .setContentText(context.getString(text))
+        .setContentIntent(open)
+        .setOngoing(true)
+        .setSilent(true)
+        .build()
+}
+
+private fun nodeServiceType(): Int = when {
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+    else -> 0
+}
+
+/**
+ * Dedicated mode (§7.6.5): the spare phone runs its node all the time, from
+ * boot, as a `specialUse` foreground service (§10.2). Nothing else runs on
+ * that phone: it has no identity and no chats.
+ */
+class NodeService : Service() {
+    private val repo get() = (application as MeshApp).repo
+    private lateinit var locks: Locks
+
+    override fun onCreate() {
+        super.onCreate()
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, nodeNotification(this, R.string.node_text_dedicated), nodeServiceType())
+        locks = Locks(this, "node").also { it.acquire() }
+        repo.scope.launch(Dispatchers.IO) {
+            runCatching { repo.startNode(repo.dedicatedMode()) }.onFailure { Log.w(TAG, "node start failed", it) }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
+        if (repo.settings.nodeRole.value == NodeRole.DEDICATED) START_STICKY else START_NOT_STICKY.also { stopSelf() }
+
+    override fun onDestroy() {
+        locks.release()
+        repo.scope.launch(Dispatchers.IO) { runCatching { repo.stopNode() } }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Only the dataSync fallback (Android 10-13) can time out; specialUse can't.
+        stopSelf()
+    }
+
+    companion object {
+        private const val TAG = "MeshNode"
+        private const val NOTIFICATION_ID = 3
+
+        fun start(context: Context) {
+            runCatching { ContextCompat.startForegroundService(context, Intent(context, NodeService::class.java)) }
+                .onFailure { Log.w(TAG, "cannot start the node service", it) }
+        }
+
+        fun stop(context: Context) = context.stopService(Intent(context, NodeService::class.java))
+    }
+}
+
+/**
+ * Helper mode (§7.6.1): the everyday phone serves our contacts only while it
+ * is charging on unmetered Wi-Fi. WorkManager starts [HelperNodeWorker] when
+ * both hold and stops it as soon as either ends; the node stops with it, and
+ * WorkManager runs it again the next time both hold.
+ */
+object Helper {
+    private const val WORK = "helper-node"
+
+    private val conditions = Constraints.Builder()
+        .setRequiresCharging(true)
+        .setRequiredNetworkType(NetworkType.UNMETERED)
+        .build()
+
+    fun schedule(context: Context) {
+        val req = OneTimeWorkRequestBuilder<HelperNodeWorker>().setConstraints(conditions).build()
+        WorkManager.getInstance(context).enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, req)
+    }
+
+    fun cancel(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK)
+    }
+}
+
+class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val repo = (applicationContext as MeshApp).repo
+        if (repo.settings.nodeRole.value != NodeRole.HELPER) return Result.success()
+        // A long-running worker needs a foreground service. Android 12+ only
+        // allows that from the background when Mesh is exempt from battery
+        // optimisation; otherwise WorkManager still gives us ~10 minutes,
+        // stops us, and runs us again later.
+        runCatching { setForeground(getForegroundInfo()) }.onFailure { Log.i(TAG, "helper runs without a foreground service: $it") }
+        val locks = Locks(applicationContext, "helper")
+        locks.acquire()
+        return try {
+            repo.startNode(NodeMode.Helper)
+            awaitCancellation()
+        } catch (e: CancellationException) {
+            throw e // conditions ended: WorkManager runs us again when they hold
+        } catch (e: Exception) {
+            // Failing would end the unique work for good; try again later.
+            Log.w(TAG, "helper node failed", e)
+            Result.retry()
+        } finally {
+            withContext(NonCancellable) {
+                locks.release()
+                runCatching { repo.stopNode() }
+            }
+        }
+    }
+
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val n = nodeNotification(applicationContext, R.string.node_text_helper)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ForegroundInfo(NOTIFICATION_ID, n, nodeServiceType())
+        else ForegroundInfo(NOTIFICATION_ID, n)
+    }
+
+    private companion object {
+        const val TAG = "MeshHelper"
+        const val NOTIFICATION_ID = 4
+    }
+}
+
+/** Battery-optimisation exemption (§7.6.5 step 4): lets the node start from the background. */
+object BatteryExemption {
+    fun granted(context: Context): Boolean =
+        context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+
+    @SuppressLint("BatteryLife") // a node is exactly the case this permission exists for; F-Droid build
+    fun request(context: Context) {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+}

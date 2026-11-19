@@ -1,0 +1,446 @@
+package org.mesh.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.mesh.android.core.BatteryExemption
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NodeRole
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.Notice
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.QrCode
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.LocalNode
+import org.mesh.ffi.NodeInfo
+import org.mesh.ffi.NodeScope
+import org.mesh.ffi.NodeStatus
+import org.mesh.ffi.Reachability
+
+/** What sharing a node means, said before anyone turns one on (§7.6.8). */
+private const val HOME_IP_NOTE =
+    "People who use your node see your home internet address, as they would with any server. " +
+        "By default only your contacts can keep a mailbox or relay through it."
+
+// ───────────── dedicated mode: setup and status (§7.6.5) ─────────────
+
+/** First launch on a spare phone: "Use this phone as a node". */
+@Composable
+fun NodeSetupScreen(repo: MeshRepository, nav: NavHostController) {
+    val context = LocalContext.current
+    var storage by remember { mutableStateOf(repo.settings.dedicatedStorageMib) }
+    Column(
+        Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState())
+            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Use this phone as a node", style = MaterialTheme.typography.headlineSmall)
+        }
+        Text(
+            "A spare phone left on the charger at home can do the job of a server: it holds encrypted mail " +
+                "while your contacts' phones are off, and helps phones find and reach each other.",
+            style = MaterialTheme.typography.bodyLarge, color = Mesh.Ink2,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Point("This phone won't have an identity or chats. You manage it from your everyday phone by scanning its code.")
+            Point("Keep it plugged in and on Wi-Fi. It starts by itself after a restart.")
+            Point("It only ever stores scrambled data it can't read.")
+        }
+        Notice(Mesh.AmberBg, Mesh.AmberInk) {
+            Icon(Icons.Outlined.Info, contentDescription = null)
+            Text(HOME_IP_NOTE, fontSize = 13.sp, lineHeight = 18.sp)
+        }
+        Text("STORAGE FOR OTHERS", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp)
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+            listOf(2048L to "2 GB", 4096L to "4 GB", 8192L to "8 GB", 16384L to "16 GB").forEachIndexed { i, (mib, label) ->
+                if (i > 0) HorizontalDivider(color = Mesh.LineSoft)
+                Row(
+                    Modifier.fillMaxWidth().clickable { storage = mib }.padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = storage == mib, onClick = { storage = mib }, colors = RadioButtonDefaults.colors(selectedColor = Mesh.Teal))
+                    Text(label, fontSize = 15.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        PrimaryButton("Start the node", {
+            repo.becomeDedicatedNode(storage)
+            if (!BatteryExemption.granted(context)) BatteryExemption.request(context)
+            nav.navigate(Routes.NODE_STATUS) { popUpTo(0) { inclusive = true } }
+        })
+    }
+}
+
+/** The spare phone's only screen: pairing code and what the node is doing. */
+@Composable
+fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
+    val context = LocalContext.current
+    var node by remember { mutableStateOf<LocalNode?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var exempt by remember { mutableStateOf(BatteryExemption.granted(context)) }
+    var confirmStop by remember { mutableStateOf(false) }
+    var showOld by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        exempt = BatteryExemption.granted(context)
+        onPauseOrDispose { }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            runCatching { repo.io { localNode() } }
+                .onSuccess { node = it; error = null }
+                .onFailure { error = it.userMessage() }
+            delay(3_000)
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState())
+            .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            MeshLogo(Modifier.size(40.dp))
+            Column {
+                Text("Mesh node", style = MaterialTheme.typography.headlineSmall)
+                Text("This phone serves the network", fontSize = 13.sp, color = Mesh.Muted)
+            }
+        }
+        if (!exempt) {
+            Notice(Mesh.AmberBg, Mesh.AmberInk) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Android may pause the node to save battery. Let Mesh run in the background so it stays up.", fontSize = 13.sp, lineHeight = 18.sp)
+                    TextButton(onClick = { BatteryExemption.request(context) }) { Text("Allow", color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+        }
+        val n = node
+        when {
+            n == null && error != null -> Text(error!!, color = Mesh.Red, fontSize = 14.sp)
+            n == null -> Text("Starting…", color = Mesh.Muted, fontSize = 15.sp)
+            else -> {
+                val pairing = n.pairingCode
+                if (pairing != null) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Mesh.Surface)
+                            .border(1.dp, Mesh.Line, RoundedCornerShape(20.dp)).padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Pair with your phone", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        QrCode(pairing, Modifier.size(240.dp), description = "Pairing code for this node")
+                        Text(
+                            "On your everyday phone: Network → Scan a node's QR code. The code works once; " +
+                                "after that, only paired phones can manage this node.",
+                            fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
+                        )
+                    }
+                } else {
+                    Notice(Mesh.TealTint, Mesh.TealDark) {
+                        Text("Paired. Manage this node from your phone's Network screen.", fontSize = 14.sp)
+                    }
+                }
+                InfoCard(n.info)
+                TextButton(onClick = { showOld = !showOld }) {
+                    Text(if (showOld) "Hide code for older apps" else "Code for older Mesh apps", color = Mesh.TealDark)
+                }
+                if (showOld) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        QrCode(n.nodeCode, Modifier.size(200.dp), description = "Node code for older apps")
+                        Text(
+                            "Older apps can't pair. They can still add this node with this code, " +
+                                "but only use it while it is open to anyone.",
+                            fontSize = 12.sp, color = Mesh.Muted, lineHeight = 17.sp,
+                        )
+                    }
+                }
+            }
+        }
+        Notice(Mesh.Surface, Mesh.Muted) {
+            Icon(Icons.Outlined.Info, contentDescription = null)
+            Text(HOME_IP_NOTE, fontSize = 12.sp, lineHeight = 17.sp)
+        }
+        SecondaryButton("Stop being a node", { confirmStop = true })
+    }
+    if (confirmStop) {
+        AlertDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text("Stop the node?") },
+            text = { Text("Mail waiting here stays on this phone until it expires, but nobody can fetch it while the node is off.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStop = false
+                    repo.leaveDedicatedNode()
+                    nav.navigate(Routes.ONBOARDING) { popUpTo(0) { inclusive = true } }
+                }) { Text("Stop", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel", color = Mesh.Muted) } },
+        )
+    }
+}
+
+@Composable
+private fun Point(text: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.padding(top = 7.dp).size(8.dp).background(Mesh.Teal, CircleShape))
+        Text(text, fontSize = 14.sp, color = Mesh.Ink2, lineHeight = 20.sp)
+    }
+}
+
+/** One line on what reachability means for the people using the node (§7.6.3). */
+fun reachabilityText(r: Reachability): Pair<String, String> = when (r) {
+    Reachability.PUBLIC -> "Reachable" to "Holds mail, relays connections and helps phones find each other."
+    Reachability.UNREACHABLE -> "Not reachable from outside" to
+        "Your router doesn't let others connect in (no UPnP). It still holds mail, through a relay, but can't relay for others."
+    Reachability.UNKNOWN -> "Checking…" to "Finding out whether others can connect to it."
+}
+
+@Composable
+fun InfoCard(info: NodeInfo) {
+    val (reach, detail) = reachabilityText(info.reachability)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val dot = when (info.reachability) {
+                    Reachability.PUBLIC -> Mesh.Teal
+                    Reachability.UNREACHABLE -> Mesh.AmberInk
+                    Reachability.UNKNOWN -> Mesh.Outline
+                }
+                Box(Modifier.size(10.dp).background(dot, CircleShape))
+                Text(reach, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Text(detail, fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp)
+        }
+        HorizontalDivider(color = Mesh.LineSoft)
+        Line("Mailboxes held", "${info.accounts}")
+        HorizontalDivider(color = Mesh.LineSoft)
+        Line("Storage", "${mb(info.storageUsed)} of ${mb(info.storageTotal)}")
+        HorizontalDivider(color = Mesh.LineSoft)
+        Line("Who can use it", if (info.scope == NodeScope.OPEN) "Anyone" else "${info.allowlisted} contacts")
+        HorizontalDivider(color = Mesh.LineSoft)
+        Line("Up for", duration(info.uptimeSecs.toLong()))
+    }
+}
+
+@Composable
+private fun Line(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text(label, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        Text(value, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Ink2)
+    }
+}
+
+private fun mb(bytes: ULong): String {
+    val mib = bytes.toLong() / (1024 * 1024)
+    return if (mib >= 1024) "%.1f GB".format(mib / 1024.0) else "$mib MB"
+}
+
+private fun duration(secs: Long): String = when {
+    secs < 60 -> "${secs}s"
+    secs < 3600 -> "${secs / 60} min"
+    secs < 86_400 -> "${secs / 3600} h ${secs % 3600 / 60} min"
+    else -> "${secs / 86_400} d ${secs % 86_400 / 3600} h"
+}
+
+// ───────────── helper mode (§7.6.1, decision D5) ─────────────
+
+private const val HELPER_TEXT =
+    "While this phone is charging on Wi-Fi, it holds encrypted mail for your contacts when their phones are off " +
+        "(up to 512 MB). It stops as soon as you unplug or leave Wi-Fi, and never uses mobile data."
+
+/** Suggested once after onboarding; off until accepted. */
+@Composable
+fun HelperOfferDialog(repo: MeshRepository) {
+    val me by repo.me.collectAsState()
+    var show by remember { mutableStateOf(false) }
+    LaunchedEffect(me) {
+        if (me != null && !repo.settings.helperOffered && repo.settings.nodeRole.value == NodeRole.OFF) show = true
+    }
+    if (!show) return
+    val context = LocalContext.current
+    fun done() {
+        repo.settings.helperOffered = true
+        show = false
+    }
+    AlertDialog(
+        onDismissRequest = ::done,
+        title = { Text("Help the network?") },
+        text = { Text("$HELPER_TEXT\n\n$HOME_IP_NOTE You can change this in Settings.") },
+        confirmButton = {
+            TextButton(onClick = {
+                done()
+                repo.setHelper(true)
+                if (!BatteryExemption.granted(context)) BatteryExemption.request(context)
+            }) { Text("Help", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+        },
+        dismissButton = { TextButton(onClick = ::done) { Text("Not now", color = Mesh.Muted) } },
+    )
+}
+
+/** Settings → Help the network. */
+@Composable
+fun HelperSettings(repo: MeshRepository) {
+    val context = LocalContext.current
+    val role by repo.settings.nodeRole.collectAsState()
+    val on = role == NodeRole.HELPER
+    var node by remember { mutableStateOf<LocalNode?>(null) }
+    LaunchedEffect(on) {
+        while (on) {
+            node = runCatching { repo.io { localNode() } }.getOrNull()
+            delay(5_000)
+        }
+        node = null
+    }
+    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Help the network", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(HELPER_TEXT, fontSize = 14.sp, color = Mesh.Muted, lineHeight = 20.sp)
+        }
+        Switch(
+            checked = on,
+            onCheckedChange = {
+                repo.setHelper(it)
+                if (it && !BatteryExemption.granted(context)) BatteryExemption.request(context)
+            },
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+        )
+    }
+    if (on) {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val n = node
+            Text(
+                if (n == null) "Waiting for the charger and Wi-Fi."
+                else "Running: ${reachabilityText(n.info.reachability).first.lowercase()}, holding mail for ${n.info.accounts} of your contacts.",
+                fontSize = 13.sp, color = Mesh.TealDark,
+            )
+            Text(HOME_IP_NOTE, fontSize = 12.sp, color = Mesh.Muted, lineHeight = 17.sp)
+        }
+    }
+}
+
+// ───────────── a paired node, on the Network screen (screen 6) ─────────────
+
+/** Live state of a node we paired, with its scope and an unpair button. */
+@Composable
+fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var info by remember { mutableStateOf<NodeInfo?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmUnpair by remember { mutableStateOf(false) }
+    LaunchedEffect(node.id) {
+        while (true) {
+            runCatching { repo.io { pairedNodeInfo(node.id) } }
+                .onSuccess { info = it; error = null }
+                .onFailure { error = it.userMessage() }
+            delay(4_000)
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Your node") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val i = info
+                when {
+                    i != null -> {
+                        InfoCard(i)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Open to anyone", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Off: only your contacts can use it.", fontSize = 13.sp, color = Mesh.Muted)
+                            }
+                            Switch(
+                                checked = i.scope == NodeScope.OPEN, enabled = !busy,
+                                onCheckedChange = { open ->
+                                    busy = true
+                                    scope.launch {
+                                        runCatching { repo.io { setPairedNodeScope(node.id, if (open) NodeScope.OPEN else NodeScope.FRIENDS) } }
+                                            .onSuccess { info = i.copy(scope = if (open) NodeScope.OPEN else NodeScope.FRIENDS) }
+                                            .onFailure { error = it.userMessage() }
+                                        busy = false
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+                            )
+                        }
+                    }
+                    error != null -> Text("Can't reach it right now: $error", fontSize = 14.sp, color = Mesh.Red)
+                    else -> Text("Asking the node…", fontSize = 14.sp, color = Mesh.Muted)
+                }
+                if (i != null && error != null) Text(error!!, fontSize = 13.sp, color = Mesh.Red)
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Done", color = Mesh.TealDark) } },
+        dismissButton = { TextButton(onClick = { confirmUnpair = true }) { Text("Unpair", color = Mesh.Red) } },
+    )
+    if (confirmUnpair) {
+        AlertDialog(
+            onDismissRequest = { confirmUnpair = false },
+            title = { Text("Unpair this node?") },
+            text = { Text("You stop managing it and Mesh stops using it. It shows a new pairing code, so you can pair it again later.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnpair = false
+                    scope.launch {
+                        runCatching { repo.io { unpairNode(node.id) } }.onFailure { error = it.userMessage() }
+                        repo.refresh()
+                        onClose()
+                    }
+                }) { Text("Unpair", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmUnpair = false }) { Text("Cancel", color = Mesh.Muted) } },
+        )
+    }
+}

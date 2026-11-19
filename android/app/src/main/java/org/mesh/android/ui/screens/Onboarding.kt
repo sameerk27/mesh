@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,7 +54,7 @@ import org.mesh.android.ui.theme.Mesh
 
 /** Screen 1: create identity. */
 @Composable
-fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit) {
+fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit, onUseAsNode: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
@@ -121,6 +122,9 @@ fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit) {
             RestoreFromBackup(repo) {
                 MeshService.start(context)
                 onDone()
+            }
+            TextButton(onClick = onUseAsNode, modifier = Modifier.fillMaxWidth()) {
+                Text("Spare phone? Use this phone as a node", color = Mesh.TealDark, fontSize = 14.sp)
             }
         }
     }

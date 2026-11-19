@@ -68,6 +68,7 @@ import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.DeliveryPath
+import org.mesh.ffi.NodeKind
 import org.mesh.ffi.NodeStatus
 
 /** Screen 5: safety number (§4.3). */
@@ -221,7 +222,11 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             )
         }
         var removing by remember { mutableStateOf<NodeStatus?>(null) }
-        list.forEach { n -> NodeRow(n, online = connection?.online == true) { removing = n } }
+        var managing by remember { mutableStateOf<NodeStatus?>(null) }
+        list.forEach { n ->
+            NodeRow(n, online = connection?.online == true, onOpen = { if (n.kind == NodeKind.PAIRED) managing = n }) { removing = n }
+        }
+        managing?.let { n -> PairedNodeDialog(repo, n) { managing = null } }
         removing?.let { n ->
             AlertDialog(
                 onDismissRequest = { removing = null },
@@ -251,6 +256,10 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
             PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
             SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
+            Text(
+                "Have a spare phone? Install Mesh on it, choose \u201cUse this phone as a node\u201d, then scan its code here to pair it.",
+                fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
+            )
         }
         AutoDownloadRules(repo)
     }
@@ -298,7 +307,7 @@ private fun RuleRow(label: String, value: AutoDownload, onChange: (AutoDownload)
 
 /** One community node and what it is doing for us right now. */
 @Composable
-private fun NodeRow(n: NodeStatus, online: Boolean, onRemove: () -> Unit) {
+private fun NodeRow(n: NodeStatus, online: Boolean, onOpen: () -> Unit, onRemove: () -> Unit) {
     val (dot, state) = when {
         !online -> Mesh.Outline to "Offline"
         n.connected && n.relayed -> Mesh.Teal to "Connected through a relay"
@@ -306,11 +315,21 @@ private fun NodeRow(n: NodeStatus, online: Boolean, onRemove: () -> Unit) {
         else -> Mesh.AmberInk to "Connecting…"
     }
     val roles = buildList {
+        when (n.kind) {
+            NodeKind.PAIRED -> add("your node")
+            NodeKind.CONTACT -> add(if (n.alwaysOn) "a contact's node" else "a contact's phone")
+            NodeKind.OWN -> add("this phone's helper")
+            NodeKind.ADDED -> {}
+        }
         if (n.mailbox) add("mailbox") else if (online) add("mailbox pending")
         if (n.push) add("push")
         if (n.inboxes > 0u) add("${n.inboxes} ${if (n.inboxes == 1u) "inbox" else "inboxes"}")
     }
-    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = n.kind == NodeKind.PAIRED, onClick = onOpen)
+            .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Box(Modifier.size(10.dp).background(dot, CircleShape))
         Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(nodeHost(n.addr), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)

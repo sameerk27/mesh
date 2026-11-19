@@ -7,7 +7,10 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.Helper
 import org.mesh.android.core.MeshService
+import org.mesh.android.core.NodeRole
+import org.mesh.android.core.NodeService
 import org.mesh.android.core.NativeContext
 import org.mesh.android.core.Notifier
 import org.mesh.android.core.Push
@@ -29,6 +32,13 @@ class MeshApp : Application() {
             // Both survive restarts; KEEP makes these cheap no-ops after the first time.
             Wake.schedulePeriodic(this)
             Push.refresh(this)
+        }
+        // The phone node (§7.6): make sure its work or service is in place
+        // after an update or a force stop. Both calls are cheap if it is.
+        when (repo.settings.nodeRole.value) {
+            NodeRole.HELPER -> Helper.schedule(this)
+            NodeRole.DEDICATED -> NodeService.start(this)
+            NodeRole.OFF -> {}
         }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {

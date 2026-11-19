@@ -47,10 +47,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NodeRole
 import org.mesh.android.ui.screens.AddContactScreen
 import org.mesh.android.ui.screens.ChatsScreen
 import org.mesh.android.ui.screens.ContactInfoScreen
 import org.mesh.android.ui.screens.ContactsScreen
+import org.mesh.android.ui.screens.HelperOfferDialog
+import org.mesh.android.ui.screens.NodeSetupScreen
+import org.mesh.android.ui.screens.NodeStatusScreen
 import org.mesh.android.ui.screens.ConversationScreen
 import org.mesh.android.ui.screens.MediaViewerScreen
 import org.mesh.android.ui.screens.NetworkScreen
@@ -71,6 +75,8 @@ object Routes {
     const val NETWORK = "network"
     const val ADD = "add"
     const val SETTINGS = "settings"
+    const val NODE_SETUP = "node-setup"
+    const val NODE_STATUS = "node-status"
     fun chat(id: Long) = "chat/$id"
     fun request(id: Long) = "request/$id"
     fun contact(id: Long) = "contact/$id"
@@ -90,7 +96,14 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 fun MeshNav(repo: MeshRepository) {
     val nav = rememberNavController()
     // Read once: the graph must not be rebuilt when the identity appears.
-    val start = remember { if (repo.me.value == null) Routes.ONBOARDING else Routes.CHATS }
+    val start = remember {
+        when {
+            repo.me.value != null -> Routes.CHATS
+            // A spare phone set up as a dedicated node (§7.6.5) has no identity.
+            repo.settings.nodeRole.value == NodeRole.DEDICATED -> Routes.NODE_STATUS
+            else -> Routes.ONBOARDING
+        }
+    }
     val idArg = listOf(navArgument("id") { type = NavType.LongType })
 
     // A tapped notification names a chat (or a contact request) to open.
@@ -106,11 +119,12 @@ fun MeshNav(repo: MeshRepository) {
     }
 
     AskNotificationsOnce(repo)
+    HelperOfferDialog(repo)
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
         composable(Routes.ONBOARDING) {
-            OnboardingScreen(repo) {
+            OnboardingScreen(repo, onDone = {
                 nav.navigate(Routes.CHATS) { popUpTo(Routes.ONBOARDING) { inclusive = true } }
-            }
+            }, onUseAsNode = { nav.navigate(Routes.NODE_SETUP) })
         }
         composable(Routes.CHATS) { TopLevel(nav, Routes.CHATS) { ChatsScreen(repo, nav) } }
         composable(Routes.CONTACTS) { TopLevel(nav, Routes.CONTACTS) { ContactsScreen(repo, nav) } }
@@ -125,6 +139,8 @@ fun MeshNav(repo: MeshRepository) {
             ConversationScreen(repo, nav, id)
         }
         composable(Routes.SETTINGS) { SettingsScreen(repo, nav) }
+        composable(Routes.NODE_SETUP) { NodeSetupScreen(repo, nav) }
+        composable(Routes.NODE_STATUS) { NodeStatusScreen(repo, nav) }
         composable("request/{id}", idArg) { RequestScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }

@@ -5,6 +5,8 @@
     <string name="service_text">Connected while Mesh is open</string>
     <string name="service_text_always">Always connected</string>
     <string name="wake_text">Checking for new messages</string>
+    <string name="node_text_dedicated">Running as a node for your contacts</string>
+    <string name="node_text_helper">Helping the network while charging</string>
     <string name="channel_messages">Messages</string>
     <string name="channel_requests">Contact requests</string>
     <string name="unlock_title">Unlock Mesh</string>

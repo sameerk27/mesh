@@ -20,6 +20,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.EventListener
+import org.mesh.ffi.LocalNode
+import org.mesh.ffi.NodeMode
 import org.mesh.ffi.MeshClient
 import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
@@ -259,6 +261,48 @@ class MeshRepository(context: Context) : EventListener {
             settings.setLastWake(System.currentTimeMillis())
             release(reason)
         }
+    }
+
+    // ───── the node on this phone (§7.6) ─────
+
+    private val nodeLock = Mutex()
+
+    /** Dedicated mode with the storage chosen at setup. */
+    fun dedicatedMode(): NodeMode = NodeMode.Dedicated(settings.dedicatedStorageMib.toULong())
+
+    /** Start (or switch) the node on this phone. Calls are serialised. */
+    suspend fun startNode(mode: NodeMode): LocalNode = nodeLock.withLock { io { this.startNode(mode) } }.also { refresh() }
+
+    suspend fun stopNode() {
+        nodeLock.withLock { io { this.stopNode() } }
+        refresh()
+    }
+
+    /** Switch helper mode on or off (Settings → Help the network). */
+    fun setHelper(on: Boolean) {
+        if (on) {
+            settings.setNodeRole(NodeRole.HELPER)
+            Helper.schedule(app)
+        } else {
+            if (settings.nodeRole.value == NodeRole.HELPER) settings.setNodeRole(NodeRole.OFF)
+            Helper.cancel(app)
+            scope.launch { runCatching { stopNode() } }
+        }
+    }
+
+    /** First launch on a spare phone: be a dedicated node (§7.6.5). */
+    fun becomeDedicatedNode(storageMib: Long) {
+        settings.dedicatedStorageMib = storageMib
+        settings.setNodeRole(NodeRole.DEDICATED)
+        Helper.cancel(app)
+        NodeService.start(app)
+    }
+
+    /** Stop being a dedicated node; the phone can then be set up as a client. */
+    fun leaveDedicatedNode() {
+        settings.setNodeRole(NodeRole.OFF)
+        NodeService.stop(app)
+        scope.launch { runCatching { stopNode() } }
     }
 
     /** The distributor gave us an endpoint (or took it away): tell the nodes. */

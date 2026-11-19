@@ -15,6 +15,11 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- mDNS finds contacts on the same Wi-Fi. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Phone nodes (P8, §7.6): stay awake and on Wi-Fi while serving others, and
+         start from the background, which Android 12+ allows only when exempt
+         from battery optimisation. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -48,6 +53,16 @@
                 android:value="Peer-to-peer messenger without a push service: the user turned on 'Always connected' so messages can arrive while the app is closed." />
         </service>
 
+        <!-- Dedicated node mode (§7.6.5): a spare phone that only serves the network. -->
+        <service
+            android:name=".core.NodeService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Community node for a peer-to-peer messenger: the user set up this spare phone to hold encrypted mail and relay connections for their contacts, all the time." />
+        </service>
+
         <receiver
             android:name=".core.BootReceiver"
             android:exported="false">
@@ -66,10 +81,15 @@
             </intent-filter>
         </service>
 
-        <!-- Expedited wake-ups run as a foreground service before Android 12. -->
+        <!-- Expedited wake-ups run as a foreground service before Android 12;
+             helper mode (§7.6.1) runs as one while charging on Wi-Fi. -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
-            android:foregroundServiceType="dataSync"
-            tools:node="merge" />
+            android:foregroundServiceType="dataSync|specialUse"
+            tools:node="merge">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Helper node for a peer-to-peer messenger: while the phone charges on Wi-Fi and the user turned on 'Help the network', it holds encrypted mail for their contacts." />
+        </service>
     </application>
 </manifest>

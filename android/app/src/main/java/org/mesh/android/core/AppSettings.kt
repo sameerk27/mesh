@@ -29,6 +29,27 @@ class AppSettings(context: Context) {
     /** Why the distributor refused us, until the next successful registration. */
     val pushError: StateFlow<String?> = _pushError.asStateFlow()
 
+    private val _nodeRole = MutableStateFlow(
+        runCatching { NodeRole.valueOf(prefs.getString(NODE_ROLE, null) ?: "OFF") }.getOrDefault(NodeRole.OFF),
+    )
+    /** Whether this phone runs a node, and how (§7.6.1). */
+    val nodeRole: StateFlow<NodeRole> = _nodeRole.asStateFlow()
+
+    fun setNodeRole(role: NodeRole) {
+        prefs.edit().putString(NODE_ROLE, role.name).apply()
+        _nodeRole.value = role
+    }
+
+    /** Storage a dedicated node offers others, in MiB (§7.6.2: 4 GiB by default). */
+    var dedicatedStorageMib: Long
+        get() = prefs.getLong(DEDICATED_STORAGE, 4096L)
+        set(v) = prefs.edit().putLong(DEDICATED_STORAGE, v).apply()
+
+    /** Helper mode was suggested once after onboarding (decision D5). */
+    var helperOffered: Boolean
+        get() = prefs.getBoolean(HELPER_OFFERED, false)
+        set(v) = prefs.edit().putBoolean(HELPER_OFFERED, v).apply()
+
     fun setAlwaysOn(on: Boolean) {
         prefs.edit().putBoolean(ALWAYS_ON, on).apply()
         _alwaysOn.value = on
@@ -60,5 +81,8 @@ class AppSettings(context: Context) {
         const val LAST_WAKE = "last_wake"
         const val PUSH_ERROR = "push_error"
         const val ASKED_NOTIFICATIONS = "asked_notifications"
+        const val NODE_ROLE = "node_role"
+        const val DEDICATED_STORAGE = "dedicated_storage_mib"
+        const val HELPER_OFFERED = "helper_offered"
     }
 }

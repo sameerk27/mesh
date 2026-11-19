@@ -141,6 +141,10 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             }
         }
 
+        // ───── P8: this phone as a helper node (§7.6.1) ─────
+        Heading("HELP THE NETWORK")
+        Card { HelperSettings(repo) }
+
         // ───── Screen 14: notifications ─────
         Heading("NOTIFICATIONS")
         Card {

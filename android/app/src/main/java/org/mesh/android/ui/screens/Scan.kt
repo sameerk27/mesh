@@ -81,7 +81,7 @@ enum class ScanMode {
     CONTACT,
     /** Verify an existing contact: their code must match (screen 5). */
     VERIFY,
-    /** A community node's MESHNODE1 code (screen 6). */
+    /** A community node's MESHNODE1 code, or a spare phone's MESHNODE2 pairing code (screen 6). */
     NODE,
 }
 
@@ -89,6 +89,7 @@ private sealed interface ScanResult {
     data class Added(val contact: ContactItem) : ScanResult
     data class Verified(val contact: ContactItem) : ScanResult
     data class NodeAdded(val count: Int) : ScanResult
+    data object NodePaired : ScanResult
     data class Failed(val message: String) : ScanResult
 }
 
@@ -113,12 +114,14 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
     // reads the same code afresh.
     fun handle(code: String) {
         if (busy || result != null) return
+        val isPairing = code.startsWith("MESHNODE2:")
         val isNode = code.startsWith("MESHNODE1:") || code.startsWith("/ip")
-        if (!isNode && !code.startsWith("MESH1:")) return // someone else's QR code: keep looking
+        if (!isNode && !isPairing && !code.startsWith("MESH1:")) return // someone else's QR code: keep looking
         busy = true
         scope.launch {
             result = runCatching {
                 when {
+                    isPairing -> repo.io { pairNode(code) }.let { ScanResult.NodePaired }
                     isNode -> ScanResult.NodeAdded(repo.io { addNode(code) }.size)
                     mode == ScanMode.VERIFY -> {
                         val c = repo.io { addContact(code, true) }
@@ -204,6 +207,13 @@ private fun ResultSheet(r: ScanResult, mode: ScanMode, nav: NavHostController, o
             is ScanResult.NodeAdded -> {
                 Text(
                     if (r.count == 0) "You already have this node." else "Node added. Mesh is reconnecting through it.",
+                    fontSize = 15.sp, color = Mesh.Ink,
+                )
+                PrimaryButton("Done", { nav.popBackStack() }, height = 52.dp)
+            }
+            ScanResult.NodePaired -> {
+                Text(
+                    "Paired. The spare phone now holds mail for you and your contacts, and shows under Network.",
                     fontSize = 15.sp, color = Mesh.Ink,
                 )
                 PrimaryButton("Done", { nav.popBackStack() }, height = 52.dp)

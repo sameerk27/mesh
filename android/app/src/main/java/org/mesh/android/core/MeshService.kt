@@ -128,11 +128,16 @@ class MeshService : Service() {
     }
 }
 
-/** Restarts always-connected mode after a reboot or an app update. */
+/** Restarts always-connected mode and the phone node after a reboot or an app update. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val repo = (context.applicationContext as MeshApp).repo
+        when (repo.settings.nodeRole.value) {
+            NodeRole.DEDICATED -> NodeService.start(context)
+            NodeRole.HELPER -> Helper.schedule(context)
+            NodeRole.OFF -> {}
+        }
         if (repo.me.value != null && repo.settings.alwaysOn.value) MeshService.start(context)
     }
 }
