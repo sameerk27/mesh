@@ -34,6 +34,9 @@ int_enum!(
         Request = 0,
         Accepted = 1,
         Blocked = 2,
+        /// Not a contact: someone we reach only because we share a group
+        /// (§5.5.2). Not listed, not on phone-node allowlists.
+        GroupPeer = 3,
     }
 );
 
@@ -42,6 +45,8 @@ int_enum!(
     MessageKind {
         Text = 1,
         Media = 2,
+        /// A group system line ("Alice added Bob"), UTF-8 text made here.
+        System = 3,
     }
 );
 
@@ -62,7 +67,7 @@ int_enum!(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaRow {
     pub message_id: MessageId,
-    pub contact_id: ContactId,
+    pub contact_id: Option<ContactId>,
     pub outgoing: bool,
     pub download: TransferState,
     pub upload: TransferState,
@@ -188,7 +193,9 @@ pub struct SessionRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageRow {
     pub id: MessageId,
-    pub contact_id: ContactId,
+    /// The other side of a 1:1 chat, or the author of an incoming group
+    /// message. `None` for our own group messages and system lines.
+    pub contact_id: Option<ContactId>,
     pub outgoing: bool,
     pub kind: MessageKind,
     pub body: Vec<u8>,
@@ -196,6 +203,8 @@ pub struct MessageRow {
     pub sent_at_ms: u64,
     pub received_at_ms: Option<u64>,
     pub status: DeliveryStatus,
+    /// Set for messages in a group conversation (§5.5).
+    pub group: Option<GroupRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +220,8 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
     /// Deposited at an intermittent mailbox only; retried directly (§7.6.6).
     pub held: bool,
+    /// Group traffic: deposit in the member's inbox for this group (§5.5.7).
+    pub group: Option<GroupRef>,
 }
 
 /// Our account on one mailbox node (§7.3).
@@ -370,4 +381,87 @@ mod tests {
         let s = format!("{id:?}");
         assert!(s.contains("Alice") && !s.contains("pickle") && !s.contains("[1,"));
     }
+}
+
+/// Local row ID of a group.
+pub type GroupRef = i64;
+/// A group's wire ID (§5.5.2).
+pub type GroupId = [u8; 16];
+
+int_enum!(
+    /// Where we stand in a group (§5.5.4).
+    GroupState {
+        /// Invited; nothing is created until the user accepts.
+        Invited = 0,
+        /// We sent our `GroupJoin`; waiting for the admin's commit.
+        Joining = 1,
+        Joined = 2,
+        Left = 3,
+        Removed = 4,
+        /// We declined the invite.
+        Declined = 5,
+    }
+);
+
+/// One group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub id: GroupRef,
+    pub group_id: GroupId,
+    pub name: String,
+    pub epoch: u64,
+    pub state_hash: [u8; 32],
+    pub state: GroupState,
+    /// The contact whose invite this was.
+    pub invited_by: Option<ContactId>,
+    pub muted: bool,
+    /// A member's view of the group disagreed with ours after syncing (§5.5.3).
+    pub out_of_sync: bool,
+    pub created_at: u64,
+}
+
+/// Fields for a new group row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGroup {
+    pub group_id: GroupId,
+    pub name: String,
+    pub epoch: u64,
+    pub state_hash: [u8; 32],
+    pub state: GroupState,
+    pub invited_by: Option<ContactId>,
+    pub created_at: u64,
+}
+
+/// One member of a group's current roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberRow {
+    pub identity_key: [u8; 32],
+    /// The contact or group-peer row; `None` for ourselves.
+    pub contact_id: Option<ContactId>,
+    /// `GroupRole` wire value.
+    pub role: i32,
+    /// Serialized `SignedGroupCard`.
+    pub card: Vec<u8>,
+    pub joined_epoch: u64,
+}
+
+/// Our sending Megolm session in a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MegolmOutboundRow {
+    pub session_id: String,
+    pub pickle: String,
+    pub created_ms: u64,
+    pub sent_count: u32,
+    /// Rotate before the next send (§5.5.5).
+    pub rotate: bool,
+}
+
+/// A group message waiting for its Megolm key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingGroupMessage {
+    pub hash: [u8; 32],
+    pub sender_ik: [u8; 32],
+    pub session_id: String,
+    pub ciphertext: Vec<u8>,
+    pub received_ms: u64,
 }

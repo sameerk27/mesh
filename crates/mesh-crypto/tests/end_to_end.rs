@@ -35,6 +35,7 @@ impl User {
                 availability: 0,
             }],
             issued_at: 1_763_337_600,
+            features: 0,
         };
         let card_qr = encode_qr(&sign_card(&ik, &card).unwrap());
         Self { ik, dk, olm, card_qr }
@@ -42,7 +43,7 @@ impl User {
 }
 
 fn payload(body: Body) -> Payload {
-    Payload { message_id: vec![9; 16], sent_at_ms: 1, reply_to: None, body: Some(body), padding: vec![] }
+    Payload { message_id: vec![9; 16], sent_at_ms: 1, reply_to: None, group: None, body: Some(body), padding: vec![] }
 }
 
 fn send(from: &User, session: &mut OlmSession, to_curve: &[u8], body: Body) -> Vec<u8> {

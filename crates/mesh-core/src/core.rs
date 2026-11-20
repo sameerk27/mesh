@@ -6,29 +6,32 @@
 //! store, again in one transaction. One mutex guards the store and the Olm
 //! account; nothing awaits while holding it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{
     DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_qr,
-    encode_qr, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, sign_key_update,
-    sign_admin_request, sign_friend_proof, sign_locator, sign_one_time_key, unpad_payload, verify_card,
+    encode_qr, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, sign_group_card,
+    sign_key_update, sign_admin_request, sign_friend_proof, sign_locator, sign_one_time_key, unpad_payload,
+    verify_card,
 };
 use mesh_proto::{
     AdminRequest, ContactCard, ContactIntro, Envelope, FriendProof, KeyUpdate, Locator, MailboxRef, Message,
-    PROTOCOL_VERSION, Payload, Receipt, SignedContactCard, SignedOneTimeKey, Text, admin_request, availability,
-    payload::Body, receipt::Kind,
+    PROTOCOL_VERSION, Payload, Receipt, SignedContactCard, SignedGroupCard, SignedOneTimeKey, Text, admin_request,
+    availability, card_features, payload::Body, receipt::Kind,
 };
 use mesh_store::{
-    ContactId, ContactRow, ContactState, Db, DeliveryStatus, IdentityRow, InboxSync, MessageId, MessageKind,
-    MessageRow, NewContact, NodeKind, NodeRow, OutboxRow, ReceiptKind, SessionRow, Store, TransferState,
+    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, MessageId,
+    MessageKind, MessageRow, NewContact, NodeKind, NodeRow, OutboxRow, ReceiptKind, SessionRow, Store,
+    TransferState,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::event::{Event, MessageView};
+use crate::groups::{Cx, GroupMemory};
 use crate::transport::{Route, Transport};
 use crate::{CoreError, Result};
 
@@ -73,6 +76,10 @@ pub enum Inbound {
     Duplicate,
     /// From a blocked contact; discarded.
     Dropped,
+    /// From someone we can't place yet (a group member whose commit hasn't
+    /// arrived, §5.5.2): kept in memory for a while and tried again when a
+    /// roster changes. Safe to ACK.
+    Held,
 }
 
 /// Settings key for the UnifiedPush endpoint.
@@ -94,11 +101,11 @@ pub(crate) fn id16(bytes: &[u8], what: &'static str) -> Result<MessageId> {
 
 /// The unlocked identity.
 pub(crate) struct Me {
-    ik: IdentityKey,
+    pub(crate) ik: IdentityKey,
     dk: DeviceKey,
-    olm: OlmAccount,
+    pub(crate) olm: OlmAccount,
     fallback_key: [u8; 32],
-    pickle_key: Zeroizing<[u8; 32]>,
+    pub(crate) pickle_key: Zeroizing<[u8; 32]>,
     locator_secret: Zeroizing<[u8; 32]>,
     display_name: String,
 }
@@ -145,14 +152,48 @@ impl Me {
             locator_secret: self.locator_secret.to_vec(),
             mailboxes,
             issued_at: now,
+            features: card_features::GROUPS,
         };
         Ok(sign_card(&self.ik, &card)?)
+    }
+
+    /// Our card for one group (§5.5.2): no locator secret, and one fresh
+    /// inbox per mailbox node, used only for this group and deleted when we
+    /// leave it.
+    pub(crate) fn make_group_card(&self, db: &Db<'_>, group: GroupRef, group_id: &[u8]) -> Result<SignedGroupCard> {
+        let now = now_ms() / 1000;
+        let mut mailboxes = Vec::new();
+        for node in pick_mailboxes(db.nodes()?) {
+            let inbox_id: [u8; 32] = random();
+            db.add_group_inbox(&inbox_id, node.id, group, now)?;
+            let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
+            mailboxes.push(MailboxRef { node_addrs: vec![node.addr], inbox_id: inbox_id.to_vec(), availability });
+        }
+        if mailboxes.is_empty() {
+            return Err(CoreError::NoMailboxNode);
+        }
+        let card = ContactCard {
+            version: PROTOCOL_VERSION,
+            identity_key: self.ik.public().to_vec(),
+            display_name: self.display_name.clone(),
+            device_key: self.dk.public().to_vec(),
+            olm_curve25519: self.olm.curve25519().to_vec(),
+            olm_ed25519: self.olm.ed25519().to_vec(),
+            fallback_key: self.fallback_key.to_vec(),
+            locator_secret: Vec::new(),
+            mailboxes,
+            issued_at: now,
+            features: card_features::GROUPS,
+        };
+        Ok(sign_group_card(&self.ik, group_id, &card)?)
     }
 }
 
 pub(crate) struct State {
     pub(crate) store: Store,
     pub(crate) me: Option<Me>,
+    /// In-memory group bookkeeping (held envelopes, request rate limits).
+    pub(crate) groups: GroupMemory,
 }
 
 /// Shared between the API handle and the outbox worker.
@@ -165,6 +206,8 @@ pub(crate) struct Inner {
     pub(crate) media_wake: Notify,
     pub(crate) events: broadcast::Sender<Event>,
     stopping: AtomicBool,
+    /// When [`Inner::housekeeping`] last ran (ms).
+    last_housekeeping: AtomicU64,
 }
 
 /// One allowlist entry for a phone node (§7.6.4): an IK that may register,
@@ -187,7 +230,7 @@ pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
 pub(crate) fn contact_node_addrs(db: &Db<'_>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for c in db.contacts()? {
-        if c.state == ContactState::Blocked {
+        if matches!(c.state, ContactState::Blocked | ContactState::GroupPeer) {
             continue;
         }
         if let Ok(card) = card_of(&c) {
@@ -224,9 +267,29 @@ fn adopt_contact_nodes(db: &Db<'_>, card: &ContactCard) -> Result<()> {
 }
 
 /// Contact card stored with a contact, decoded (it was verified when added).
+/// A group peer's row holds a `SignedGroupCard` instead (§5.5.2); its card
+/// is field 1 as well, so the same decoding reads both.
 pub(crate) fn card_of(c: &ContactRow) -> Result<ContactCard> {
     let signed = SignedContactCard::decode(c.card.as_slice())?;
     Ok(ContactCard::decode(signed.card.as_slice())?)
+}
+
+/// 1:1 messages go to accepted contacts only; a group peer is reached only
+/// inside the groups we share (§5.5.2).
+pub(crate) fn check_direct(c: &ContactRow) -> Result<()> {
+    match c.state {
+        ContactState::Accepted => Ok(()),
+        ContactState::Blocked => Err(CoreError::ContactBlocked),
+        ContactState::Request | ContactState::GroupPeer => Err(CoreError::ContactNotAccepted),
+    }
+}
+
+/// A card's locator secret; group cards have none (D10).
+fn locator_secret_of(card: &ContactCard) -> Result<Option<[u8; 32]>> {
+    if card.locator_secret.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(card.locator_secret.as_slice().try_into().map_err(|_| CoreError::Rejected("card locator_secret"))?))
 }
 
 fn route_of(c: &ContactRow) -> Result<Route> {
@@ -234,11 +297,28 @@ fn route_of(c: &ContactRow) -> Result<Route> {
     Ok(Route {
         identity_key: c.identity_key,
         device_key: card.device_key.as_slice().try_into().map_err(|_| CoreError::Rejected("card device_key"))?,
-        locator_secret: card
-            .locator_secret
-            .as_slice()
-            .try_into()
-            .map_err(|_| CoreError::Rejected("card locator_secret"))?,
+        locator_secret: locator_secret_of(&card)?,
+        mailboxes: card.mailboxes,
+        direct_only: false,
+    })
+}
+
+/// The route to a member for one group's traffic (§5.5.7): the mailboxes of
+/// their group card, so deposits land in their inbox for that group. An
+/// accepted contact keeps their locator secret, so the full §6.4 path still
+/// works; a group peer is reached through mailboxes or an existing connection.
+fn group_route(c: &ContactRow, signed_group_card: &[u8]) -> Result<Route> {
+    let signed = SignedGroupCard::decode(signed_group_card)?;
+    let card = ContactCard::decode(signed.card.as_slice())?;
+    let locator_secret = if c.state == ContactState::Accepted {
+        card_of(c).ok().and_then(|own| locator_secret_of(&own).ok().flatten())
+    } else {
+        None
+    };
+    Ok(Route {
+        identity_key: c.identity_key,
+        device_key: card.device_key.as_slice().try_into().map_err(|_| CoreError::Rejected("card device_key"))?,
+        locator_secret,
         mailboxes: card.mailboxes,
         direct_only: false,
     })
@@ -294,17 +374,39 @@ impl Inner {
         self.with_store(|db| Ok(db.outbox_heads()?))
     }
 
-    pub(crate) fn route(&self, contact: ContactId) -> Option<Route> {
+    /// How to send one outbox entry. Group traffic goes to the member's inbox
+    /// for that group (§5.5.7); a group peer no longer in that group (just
+    /// removed, so it still gets the commit) is reached through any group we
+    /// share, or the group card stored with them.
+    pub(crate) fn route(&self, head: &OutboxRow) -> Option<Route> {
         let st = self.lock();
-        let c = st.store.db().contact(contact).ok()??;
+        let db = st.store.db();
+        let c = db.contact(head.contact_id).ok()??;
+        if let Some(g) = head.group
+            && let Ok(Some(m)) = db.group_member(g, &c.identity_key)
+            && let Ok(r) = group_route(&c, &m.card)
+        {
+            return Some(r);
+        }
+        if c.state == ContactState::GroupPeer {
+            for g in db.groups_with_member(&c.identity_key).ok()? {
+                if let Ok(Some(m)) = db.group_member(g, &c.identity_key)
+                    && let Ok(r) = group_route(&c, &m.card)
+                {
+                    return Some(r);
+                }
+            }
+        }
         route_of(&c).ok()
     }
 
     /// Turn owed receipts into sealed `Receipt` payloads in the outbox.
+    /// Receipts for group messages go to their author only, carry the
+    /// `group_id` and travel by the group route (§5.5.7).
     pub(crate) fn flush_receipts(&self) {
         let batch = self.config.receipt_batch;
         let mut st = self.lock();
-        let State { store, me } = &mut *st;
+        let State { store, me, .. } = &mut *st;
         let Some(me) = me.as_mut() else { return };
         let res: Result<()> = store.write(|db| {
             for (contact, kind) in db.pending_receipt_groups()? {
@@ -314,15 +416,34 @@ impl Inner {
                     if ids.is_empty() {
                         break;
                     }
-                    if c.state != ContactState::Accepted {
+                    if !matches!(c.state, ContactState::Accepted | ContactState::GroupPeer) {
                         continue; // owed to someone since blocked: drop them
                     }
                     let kind = match kind {
                         ReceiptKind::Delivered => Kind::Delivered,
                         ReceiptKind::Read => Kind::Read,
                     };
-                    let receipt = Receipt { kind: kind as i32, message_ids: ids.iter().map(|i| i.to_vec()).collect() };
-                    enqueue(db, me, &c, payload(Body::Receipt(receipt), None), None)?;
+                    let mut by_group: Vec<(Option<GroupRef>, Vec<Vec<u8>>)> = Vec::new();
+                    for id in &ids {
+                        let g = db.message(id)?.and_then(|m| m.group);
+                        match by_group.iter_mut().find(|(x, _)| *x == g) {
+                            Some((_, v)) => v.push(id.to_vec()),
+                            None => by_group.push((g, vec![id.to_vec()])),
+                        }
+                    }
+                    for (g, message_ids) in by_group {
+                        let group_id = match g {
+                            Some(g) => match db.group(g)? {
+                                Some(row) => row.group_id.to_vec(),
+                                None => continue,
+                            },
+                            // Nothing 1:1 is owed to a group peer.
+                            None if c.state == ContactState::GroupPeer => continue,
+                            None => Vec::new(),
+                        };
+                        let receipt = Receipt { kind: kind as i32, message_ids, group_id };
+                        enqueue_via(db, me, &c, g, payload(Body::Receipt(receipt), None), None)?;
+                    }
                 }
             }
             Ok(())
@@ -331,6 +452,23 @@ impl Inner {
             tracing::warn!(error = %e, "flushing receipts failed");
         }
     }
+
+    /// Drop expired group state at most once a minute: retired inbound
+    /// Megolm sessions after 30 days and messages that waited 7 days for a
+    /// key (§5.5.5).
+    pub(crate) fn housekeeping(&self) {
+        let now = now_ms();
+        let last = self.last_housekeeping.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 60_000 {
+            return;
+        }
+        self.last_housekeeping.store(now, Ordering::Relaxed);
+        self.with_store(|db| {
+            db.prune_megolm_inbound(now.saturating_sub(crate::groups::INBOUND_KEEP_MS))?;
+            db.prune_group_pending(now.saturating_sub(crate::groups::PENDING_KEEP_MS))?;
+            Ok(())
+        });
+    }
 }
 
 pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
@@ -338,6 +476,7 @@ pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
         message_id: random::<16>().to_vec(),
         sent_at_ms: now_ms(),
         reply_to: reply_to.map(|r| r.to_vec()),
+        group: None,
         body: Some(body),
         padding: Vec::new(),
     }
@@ -357,30 +496,48 @@ fn save_session(db: &Db<'_>, me: &Me, contact: ContactId, session: &OlmSession) 
 /// outbound session opens with our card (`ContactIntro`), so a contact who
 /// only has us from a remote link can still learn who we are (§4.2).
 pub(crate) fn enqueue(db: &Db<'_>, me: &mut Me, c: &ContactRow, p: Payload, message_id: Option<&MessageId>) -> Result<()> {
+    enqueue_via(db, me, c, None, p, message_id)
+}
+
+/// [`enqueue`], marking the entry as traffic of `group` so it is deposited
+/// in the member's inbox for that group (§5.5.7).
+pub(crate) fn enqueue_via(
+    db: &Db<'_>,
+    me: &mut Me,
+    c: &ContactRow,
+    group: Option<GroupRef>,
+    p: Payload,
+    message_id: Option<&MessageId>,
+) -> Result<()> {
     let card = card_of(c)?;
     let mut session = match db.sessions(c.id)?.first() {
         Some(s) => OlmSession::from_pickle(&s.pickle, &me.pickle_key)?,
-        None => open_outbound(db, me, c, &card, None)?,
+        None => open_outbound(db, me, c, group, &card, None)?,
     };
     let env = seal(&mut session, me, &card, p)?;
-    db.push_outbox(c.id, message_id, &env, now_ms())?;
+    db.push_outbox_to(c.id, group, message_id, &env, now_ms())?;
     save_session(db, me, c.id, &session)
 }
 
 /// Start an outbound session with a claimed one-time key (§7.4) or the
-/// card's fallback key, and queue our card as its first message.
+/// card's fallback key, and queue our card as its first message. A group
+/// peer gets no card: it knows us from the roster (§5.5.2), and our contact
+/// card would hand it our locator secret (D10).
 fn open_outbound(
     db: &Db<'_>,
     me: &mut Me,
     c: &ContactRow,
+    group: Option<GroupRef>,
     card: &ContactCard,
     one_time_key: Option<&[u8; 32]>,
 ) -> Result<OlmSession> {
     let key = one_time_key.map_or(card.fallback_key.as_slice(), |k| k.as_slice());
     let mut s = me.olm.create_outbound(&card.olm_curve25519, key)?;
-    let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
-    let env = seal(&mut s, me, card, payload(Body::Intro(intro), None))?;
-    db.push_outbox(c.id, None, &env, now_ms())?;
+    if c.state != ContactState::GroupPeer {
+        let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
+        let env = seal(&mut s, me, card, payload(Body::Intro(intro), None))?;
+        db.push_outbox_to(c.id, group, None, &env, now_ms())?;
+    }
     save_session(db, me, c.id, &s)?;
     Ok(s)
 }
@@ -437,13 +594,14 @@ impl MeshCore {
         let me = store.db().identity()?.as_ref().map(Me::from_row).transpose()?;
         let (events, _) = broadcast::channel(config.event_capacity.max(1));
         let inner = Arc::new(Inner {
-            state: Mutex::new(State { store, me }),
+            state: Mutex::new(State { store, me, groups: GroupMemory::default() }),
             transport,
             config,
             wake: Notify::new(),
             media_wake: Notify::new(),
             events,
             stopping: AtomicBool::new(false),
+            last_housekeeping: AtomicU64::new(0),
         });
         let worker = tokio::spawn(crate::outbox::run(inner.clone()));
         Ok(Self { inner, worker: Mutex::new(Some(worker)) })
@@ -596,7 +754,7 @@ impl MeshCore {
     /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.
     pub fn my_contact_card_qr(&self) -> Result<String> {
         let mut st = self.inner.lock();
-        let State { store, me } = &mut *st;
+        let State { store, me, .. } = &mut *st;
         let me = me.as_ref().ok_or(CoreError::NoIdentity)?;
         let signed = store.write(|db| me.make_card(db, None))?;
         Ok(encode_qr(&signed))
@@ -609,7 +767,7 @@ impl MeshCore {
         let (signed, card) = decode_qr(qr)?;
         let ik: [u8; 32] = card.identity_key.as_slice().try_into().map_err(|_| CoreError::Rejected("identity_key"))?;
         let mut st = self.inner.lock();
-        let State { store, me } = &mut *st;
+        let State { store, me, .. } = &mut *st;
         let me = me.as_ref().ok_or(CoreError::NoIdentity)?;
         if ik == me.ik.public() {
             return Err(CoreError::OwnCard);
@@ -620,7 +778,9 @@ impl MeshCore {
                 if c.state == ContactState::Blocked {
                     return Err(CoreError::ContactBlocked);
                 }
-                if card.issued_at > c.card_issued_at {
+                // A group peer we now meet in person becomes a contact in
+                // place (§5.5.2); its stored group card has no locator secret.
+                if card.issued_at > c.card_issued_at || c.state == ContactState::GroupPeer {
                     db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                 }
                 db.set_contact_state(c.id, ContactState::Accepted)?;
@@ -637,8 +797,11 @@ impl MeshCore {
         })
     }
 
+    /// Contacts for the UI: everyone but group peers, who are reached only
+    /// through a group (§5.5.2).
     pub fn contacts(&self) -> Result<Vec<ContactRow>> {
-        Ok(self.inner.lock().store.db().contacts()?)
+        let all = self.inner.lock().store.db().contacts()?;
+        Ok(all.into_iter().filter(|c| c.state != ContactState::GroupPeer).collect())
     }
 
     pub fn contact(&self, id: ContactId) -> Result<ContactRow> {
@@ -650,8 +813,11 @@ impl MeshCore {
     pub fn accept_contact(&self, id: ContactId) -> Result<()> {
         self.inner.lock().store.write(|db| {
             let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
-            if c.state == ContactState::Blocked {
-                return Err(CoreError::ContactBlocked);
+            match c.state {
+                ContactState::Blocked => return Err(CoreError::ContactBlocked),
+                // Only scanning their QR makes a group peer a contact.
+                ContactState::GroupPeer => return Err(CoreError::NoSuchContact),
+                ContactState::Request | ContactState::Accepted => {}
             }
             db.set_contact_state(id, ContactState::Accepted)?;
             for m in db.incoming_ids(id)? {
@@ -696,18 +862,14 @@ impl MeshCore {
         let id = id16(&p.message_id, "message_id")?;
         {
             let mut st = self.inner.lock();
-            let State { store, me } = &mut *st;
+            let State { store, me, .. } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
             store.write(|db| {
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
-                match c.state {
-                    ContactState::Accepted => {}
-                    ContactState::Blocked => return Err(CoreError::ContactBlocked),
-                    ContactState::Request => return Err(CoreError::ContactNotAccepted),
-                }
+                check_direct(&c)?;
                 db.insert_message(&MessageRow {
                     id,
-                    contact_id: contact,
+                    contact_id: Some(contact),
                     outgoing: true,
                     kind: MessageKind::Text,
                     body: text.as_bytes().to_vec(),
@@ -715,6 +877,7 @@ impl MeshCore {
                     sent_at_ms: p.sent_at_ms,
                     received_at_ms: None,
                     status: DeliveryStatus::Queued,
+                    group: None,
                 })?;
                 enqueue(db, me, &c, p, Some(&id))
             })?;
@@ -859,7 +1022,7 @@ impl MeshCore {
     /// current fallback key (§7.4). The account is saved before returning.
     pub fn one_time_keys_for_upload(&self, count: usize) -> Result<(Vec<SignedOneTimeKey>, KeyUpdate)> {
         let mut st = self.inner.lock();
-        let State { store, me } = &mut *st;
+        let State { store, me, .. } = &mut *st;
         let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
         let keys = me.olm.generate_one_time_keys(count);
         store.db().update_olm_account(&me.olm.pickle(&me.pickle_key))?;
@@ -873,7 +1036,7 @@ impl MeshCore {
     pub fn establish_session(&self, contact: ContactId, one_time_key: Option<[u8; 32]>) -> Result<bool> {
         let opened = {
             let mut st = self.inner.lock();
-            let State { store, me } = &mut *st;
+            let State { store, me, .. } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
             store.write(|db| {
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
@@ -884,7 +1047,7 @@ impl MeshCore {
                     return Ok(false);
                 }
                 let card = card_of(&c)?;
-                open_outbound(db, me, &c, &card, one_time_key.as_ref())?;
+                open_outbound(db, me, &c, None, &card, one_time_key.as_ref())?;
                 Ok(true)
             })?
         };
@@ -903,11 +1066,19 @@ impl MeshCore {
 
     /// Process one envelope from the network (direct or fetched from a mailbox).
     pub fn receive(&self, bytes: &[u8]) -> Result<Inbound> {
+        let outcome = self.receive_one(bytes, None);
+        self.retry_held();
+        outcome
+    }
+
+    /// [`MeshCore::receive`] without the retry of held envelopes. An envelope
+    /// we can't place yet is held in memory (since `held_since`).
+    fn receive_one(&self, bytes: &[u8], held_since: Option<u64>) -> Result<Inbound> {
         let hash: [u8; 32] = blake3::hash(bytes).into();
         let mut events = Vec::new();
         let outcome = {
             let mut st = self.inner.lock();
-            let State { store, me } = &mut *st;
+            let State { store, me, groups } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
             if store.db().is_seen(&hash)? {
                 return Ok(Inbound::Duplicate);
@@ -915,8 +1086,19 @@ impl MeshCore {
             let envelope = Envelope::decode(bytes)?;
             let (sender_ik, kind, ct) = open_envelope(&me.olm, &envelope)?;
             let auto = self.inner.config.auto_download;
-            store.write(|db| receive_in_tx(db, me, &hash, sender_ik, kind, &ct, auto, &mut events))?
+            let outcome =
+                store.write(|db| receive_in_tx(db, me, groups, &hash, sender_ik, kind, &ct, auto, &mut events))?;
+            if outcome == Inbound::Held {
+                groups.hold(bytes.to_vec(), held_since.unwrap_or_else(now_ms));
+            }
+            outcome
         };
+        self.after(events);
+        Ok(outcome)
+    }
+
+    /// Emit events from a transaction and wake the workers.
+    pub(crate) fn after(&self, events: Vec<Event>) {
         let media = events.iter().any(|e| matches!(e, Event::Message(m) if matches!(m.body, crate::MessageBody::Media(_))));
         for e in events {
             self.emit(e);
@@ -925,7 +1107,34 @@ impl MeshCore {
         if media {
             self.inner.media_wake.notify_one();
         }
-        Ok(outcome)
+    }
+
+    /// A roster changed: try again what we held because its sender wasn't
+    /// in a roster yet (a member added by a commit that arrived later, §5.5.2).
+    pub(crate) fn retry_held(&self) {
+        for _ in 0..8 {
+            let mut events = Vec::new();
+            let envelopes = {
+                let mut st = self.inner.lock();
+                let State { store, me, groups } = &mut *st;
+                let Some(me) = me.as_mut() else { return };
+                if !groups.roster_changed {
+                    return;
+                }
+                groups.roster_changed = false;
+                let auto = self.inner.config.auto_download;
+                if let Err(e) = store.write(|db| Cx::new(db, me, groups, &mut events).retry_payloads(auto)) {
+                    tracing::info!(error = %e, "retrying held group payloads failed");
+                }
+                groups.take_held(now_ms())
+            };
+            self.after(events);
+            for (since, env) in envelopes {
+                if let Err(e) = self.receive_one(&env, Some(since)) {
+                    tracing::debug!(error = %e, "held envelope still rejected");
+                }
+            }
+        }
     }
 }
 
@@ -940,6 +1149,7 @@ impl Drop for MeshCore {
 fn receive_in_tx(
     db: &Db<'_>,
     me: &mut Me,
+    mem: &mut GroupMemory,
     hash: &[u8; 32],
     sender_ik: [u8; 32],
     kind: MessageType,
@@ -948,6 +1158,9 @@ fn receive_in_tx(
     events: &mut Vec<Event>,
 ) -> Result<Inbound> {
     let now = now_ms();
+    if kind == MessageType::Group {
+        return Cx::new(db, me, mem, events).on_group_envelope(hash, sender_ik, ct, auto_download);
+    }
     let (contact, session, plaintext, account_changed) = match db.contact_by_identity(&sender_ik)? {
         Some(c) if c.state == ContactState::Blocked => {
             db.mark_seen(hash, now)?;
@@ -966,7 +1179,12 @@ fn receive_in_tx(
             let (session, pt) = me.olm.create_inbound(&info.sender_curve25519, ct)?;
             let p = unpad_payload(&pt)?;
             let Some(Body::Intro(ContactIntro { card: Some(signed) })) = &p.body else {
-                return Err(CoreError::Rejected("first message from unknown sender is not an intro"));
+                // Perhaps a group member added by a commit we haven't
+                // applied yet (§5.5.2): hold it, and undo the in-memory
+                // account change so a retry starts from the stored account.
+                let stored = db.identity()?.ok_or(CoreError::NoIdentity)?;
+                me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
+                return Ok(Inbound::Held);
             };
             let card = verify_card(signed)?;
             if card.identity_key != sender_ik || card.olm_curve25519 != info.sender_curve25519 {
@@ -992,12 +1210,15 @@ fn receive_in_tx(
     }
     db.mark_seen(hash, now)?;
     let p = unpad_payload(&plaintext)?;
-    handle_payload(db, &contact, p, now, auto_download, events)?;
+    handle_payload(db, me, mem, &contact, p, now, auto_download, events)?;
     Ok(Inbound::Accepted)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_payload(
     db: &Db<'_>,
+    me: &mut Me,
+    mem: &mut GroupMemory,
     c: &ContactRow,
     p: Payload,
     now: u64,
@@ -1005,9 +1226,11 @@ fn handle_payload(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let reply_to = p.reply_to.as_deref().map(|r| id16(r, "reply_to")).transpose()?;
+    // A group peer isn't a contact: nothing 1:1 from them is shown (§5.5.2).
+    let direct = c.state != ContactState::GroupPeer;
     let (kind, body) = match p.body {
-        Some(Body::Text(t)) => (MessageKind::Text, t.body.into_bytes()),
-        Some(Body::Media(m)) => {
+        Some(Body::Text(t)) if direct => (MessageKind::Text, t.body.into_bytes()),
+        Some(Body::Media(m)) if direct => {
             let ids = crate::media::check_manifest(&m)?;
             let id = id16(&p.message_id, "message_id")?;
             let row = incoming(c, id, MessageKind::Media, m.encode_to_vec(), reply_to, p.sent_at_ms, now);
@@ -1032,16 +1255,41 @@ fn handle_payload(
                 // It arrived, so there is nothing left to resend.
                 db.outbox_remove_message(c.id, &id)?;
                 if let Some(s) = db.advance_status(&id, c.id, status)? {
-                    events.push(Event::Status { id, contact: c.id, status: s });
+                    // Our group messages have no single contact (§5.5.7).
+                    let group = db.message(&id)?.is_some_and(|m| m.group.is_some());
+                    events.push(Event::Status { id, contact: if group { 0 } else { c.id }, status: s });
                 }
             }
             return Ok(());
         }
         Some(Body::Intro(ContactIntro { card: Some(signed) })) => {
-            // A known contact re-sent their card (new session); keep the newer one.
             let card = verify_card(&signed)?;
-            if card.identity_key == c.identity_key && card.issued_at > c.card_issued_at {
+            if card.identity_key != c.identity_key {
+                return Ok(());
+            }
+            if c.state == ContactState::GroupPeer {
+                // A group peer added us from our QR: now a contact request (§4.2).
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
+                db.set_contact_state(c.id, ContactState::Request)?;
+                events.push(Event::ContactRequest { contact: c.id, display_name: card.display_name });
+            } else if card.issued_at > c.card_issued_at {
+                // A known contact re-sent their card (new session); keep the newer one.
+                db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
+            }
+            return Ok(());
+        }
+        Some(
+            body @ (Body::GroupInvite(_)
+            | Body::GroupJoin(_)
+            | Body::GroupCommit(_)
+            | Body::GroupKey(_)
+            | Body::GroupKeyRequest(_)
+            | Body::GroupSync(_)),
+        ) => {
+            // Group control (§5.5.6). A bad commit or key is ignored; the
+            // Olm session still moves on.
+            if let Err(e) = Cx::new(db, me, mem, events).on_payload(c, body, auto_download) {
+                tracing::info!(error = %e, "ignoring group payload");
             }
             return Ok(());
         }
@@ -1066,7 +1314,7 @@ fn incoming(
 ) -> MessageRow {
     MessageRow {
         id,
-        contact_id: c.id,
+        contact_id: Some(c.id),
         outgoing: false,
         kind,
         body,
@@ -1074,6 +1322,7 @@ fn incoming(
         sent_at_ms,
         received_at_ms: Some(now),
         status: DeliveryStatus::Delivered,
+        group: None,
     }
 }
 

@@ -238,6 +238,7 @@ fn print_event(core: &MeshCore, ev: &Event) {
             MessageBody::Media(x) => {
                 println!("[{}] <{}, {}> downloading…", contact_name(core, m.contact), x.mime, mb(x.plaintext_size));
             }
+            MessageBody::System(t) => println!("* {t}"),
         },
         Event::Transfer { done, total, .. } => {
             let pct = if *total == 0 { 100 } else { done * 100 / total };
@@ -297,6 +298,7 @@ async fn main() -> Res {
                     ContactState::Accepted => "",
                     ContactState::Request => " (request)",
                     ContactState::Blocked => " (blocked)",
+                    ContactState::GroupPeer => " (group member)",
                 };
                 println!("#{} {}{state}{}", c.id, c.display_name, if c.verified { " ✓" } else { "" });
             }

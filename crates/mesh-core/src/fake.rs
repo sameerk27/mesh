@@ -2,8 +2,10 @@
 //! peer while it is offline, and seeded fault injection.
 //!
 //! Faults model what a real network does to the outbox: a send that never
-//! arrives (retry), and a send that arrives but whose ACK is lost (retry, so
-//! the receiver sees a duplicate envelope).
+//! arrives (retry), a send that arrives but whose ACK is lost (retry, so
+//! the receiver sees a duplicate envelope), and a send that is ACKed at once
+//! but arrives a little later, so envelopes from different senders (and a
+//! sender's own ones) arrive shuffled, as through mailboxes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,8 @@ pub struct Faults {
     pub drop: f64,
     /// Envelope reaches the peer but the sender gets an error.
     pub lost_ack: f64,
+    /// Envelope is ACKed but delivered after a random delay of up to 20 ms.
+    pub reorder: f64,
 }
 
 /// Counters, for asserting that faults really happened.
@@ -29,6 +33,7 @@ pub struct Stats {
     pub mailbox: u64,
     pub dropped: u64,
     pub lost_acks: u64,
+    pub reordered: u64,
 }
 
 struct Peer {
@@ -38,6 +43,12 @@ struct Peer {
     /// The mailbox is a helper phone (§7.6.6).
     intermittent: bool,
     mailbox: Vec<Vec<u8>>,
+    /// Hold deliveries (ACKed) until [`FakeNet::release`].
+    hold: bool,
+    held: Vec<Vec<u8>>,
+    /// Keep a copy of everything delivered, for [`FakeNet::captured`].
+    capture: bool,
+    captured: Vec<Vec<u8>>,
 }
 
 struct Net {
@@ -55,6 +66,13 @@ impl Net {
         self.rng ^= self.rng >> 27;
         let x = self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
         (x as f64 / (1u64 << 53) as f64) < p
+    }
+
+    fn next(&mut self) -> u64 {
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 }
 
@@ -84,7 +102,17 @@ impl FakeNet {
     /// when it comes back online.
     pub fn register(&self, identity_key: [u8; 32], has_mailbox: bool) -> mpsc::UnboundedReceiver<Vec<u8>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let peer = Peer { inbox: tx, online: true, has_mailbox, intermittent: false, mailbox: Vec::new() };
+        let peer = Peer {
+            inbox: tx,
+            online: true,
+            has_mailbox,
+            intermittent: false,
+            mailbox: Vec::new(),
+            hold: false,
+            held: Vec::new(),
+            capture: false,
+            captured: Vec::new(),
+        };
         self.lock().peers.insert(identity_key, peer);
         rx
     }
@@ -117,6 +145,45 @@ impl FakeNet {
         }
     }
 
+    /// Hold everything sent to a peer (still ACKed as delivered) until
+    /// [`FakeNet::release`].
+    pub fn hold(&self, identity_key: &[u8; 32]) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.hold = true;
+        }
+    }
+
+    /// How many envelopes are held for a peer.
+    pub fn held(&self, identity_key: &[u8; 32]) -> usize {
+        self.lock().peers.get(identity_key).map_or(0, |p| p.held.len())
+    }
+
+    /// Stop holding and deliver what was held, newest first when `reversed`.
+    pub fn release(&self, identity_key: &[u8; 32], reversed: bool) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.hold = false;
+            let mut held = std::mem::take(&mut peer.held);
+            if reversed {
+                held.reverse();
+            }
+            for env in held {
+                let _ = peer.inbox.send(env);
+            }
+        }
+    }
+
+    /// Start or stop keeping copies of what a peer is sent.
+    pub fn set_capture(&self, identity_key: &[u8; 32], on: bool) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.capture = on;
+        }
+    }
+
+    /// The copies kept for a peer since the last call.
+    pub fn captured(&self, identity_key: &[u8; 32]) -> Vec<Vec<u8>> {
+        self.lock().peers.get_mut(identity_key).map(|p| std::mem::take(&mut p.captured)).unwrap_or_default()
+    }
+
     pub fn set_faults(&self, faults: Faults) {
         self.lock().faults = faults;
     }
@@ -145,11 +212,27 @@ impl Transport for FakeTransport {
                 return Err(TransportError::Unreachable("injected drop".into()));
             }
             let lost_ack = n.roll(faults.lost_ack);
+            let delay = if n.roll(faults.reorder) { Some(n.next() % 20) } else { None };
             let Some(peer) = n.peers.get_mut(&route.identity_key) else {
                 return Err(TransportError::Unreachable("unknown peer".into()));
             };
+            if peer.capture {
+                peer.captured.push(envelope.clone());
+            }
             let delivery = if peer.online {
-                if peer.inbox.send(envelope).is_err() {
+                if peer.inbox.is_closed() {
+                    return Err(TransportError::Unreachable("peer stopped".into()));
+                }
+                if peer.hold {
+                    peer.held.push(envelope);
+                } else if let Some(ms) = delay {
+                    let inbox = peer.inbox.clone();
+                    n.stats.reordered += 1;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        let _ = inbox.send(envelope);
+                    });
+                } else if peer.inbox.send(envelope).is_err() {
                     return Err(TransportError::Unreachable("peer stopped".into()));
                 }
                 Delivery::Direct
@@ -177,7 +260,7 @@ mod tests {
     use super::*;
 
     fn route(ik: u8) -> Route {
-        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: [0; 32], mailboxes: vec![], direct_only: false }
+        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: None, mailboxes: vec![], direct_only: false }
     }
 
     #[tokio::test]
@@ -204,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn faults_are_injected_at_roughly_the_given_rate() {
-        let net = FakeNet::new(7, Faults { drop: 0.25, lost_ack: 0.5 });
+        let net = FakeNet::new(7, Faults { drop: 0.25, lost_ack: 0.5, reorder: 0.0 });
         let t = net.transport();
         let mut rx = net.register([1; 32], false);
         let mut ok = 0;

@@ -6,6 +6,7 @@
 //! connection ([`Store::db`]) and inside a transaction ([`Store::write`]).
 
 mod db;
+mod groups;
 mod migrate;
 mod types;
 
@@ -223,6 +224,47 @@ mod tests {
             Store::init(Connection::open(&path).unwrap(), &KEY, v1),
             Err(StoreError::TooNew { found: 2, supported: 1 })
         ));
+    }
+
+    /// v6 rebuilds `messages` with foreign keys off (§5.5.9): the chunks and
+    /// media rows that cascade from it must survive, and still cascade after.
+    #[test]
+    fn v6_keeps_messages_chunks_and_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.db");
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, &migrate::MIGRATIONS[..5]).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 5);
+        s.db()
+            .conn()
+            .execute_batch(
+                "INSERT INTO contacts (id, identity_key, display_name, card, card_issued_at, state, added_at)
+                     VALUES (1, x'01', 'Bob', x'00', 1, 1, 1);
+                 INSERT INTO messages (id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status)
+                     VALUES (x'0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a', 1, 0, 1, x'6869', NULL, 5, 6, 3),
+                            (x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', 1, 1, 2, x'00', x'0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a', 7, NULL, 1);
+                 INSERT INTO chunks (message_id, idx, chunk_id, data, uploaded) VALUES
+                     (x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', 0, x'c0', x'd0', 1), (x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', 1, x'c1', NULL, 0);
+                 INSERT INTO media (message_id, download, upload, attempts) VALUES (x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', 2, 1, 3);",
+            )
+            .unwrap();
+        drop(s);
+
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, migrate::MIGRATIONS).unwrap();
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+        let db = s.db();
+        let msgs = db.messages(1).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!((msgs[0].contact_id, msgs[0].group, msgs[0].body.as_slice()), (Some(1), None, b"hi".as_slice()));
+        assert_eq!((msgs[1].reply_to, msgs[1].kind), (Some([0x0a; 16]), MessageKind::Media));
+        let count = |sql: &str| -> i64 { db.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM chunks"), 2);
+        assert_eq!(count("SELECT count(*) FROM media WHERE upload = 1 AND attempts = 3"), 1);
+        assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(count("PRAGMA foreign_keys"), 1);
+        // The cascade still works on the rebuilt table.
+        db.conn().execute("DELETE FROM messages WHERE id = x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b'", []).unwrap();
+        assert_eq!(count("SELECT count(*) FROM chunks"), 0);
+        assert_eq!(count("SELECT count(*) FROM media"), 0);
     }
 
     #[test]

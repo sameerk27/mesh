@@ -314,7 +314,7 @@ async fn event_loop(s: Arc<Shared>, mut events: tokio::sync::mpsc::Receiver<NetE
             NetEvent::Envelope { peer, envelope, reply } => {
                 use mesh_proto::Message;
                 let ack = match s.core.receive(&envelope.encode_to_vec()) {
-                    Ok(Inbound::Accepted | Inbound::Duplicate | Inbound::Dropped) => MsgAck { ok: true, error: String::new() },
+                    Ok(Inbound::Accepted | Inbound::Duplicate | Inbound::Dropped | Inbound::Held) => MsgAck { ok: true, error: String::new() },
                     Err(e) => {
                         tracing::info!(%peer, error = %e, "rejected direct envelope");
                         MsgAck { ok: false, error: "rejected".into() }

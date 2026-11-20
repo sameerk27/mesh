@@ -59,6 +59,7 @@ mod tests {
             message_id: vec![1; 16],
             sent_at_ms: 1_700_000_000_000,
             reply_to: None,
+            group: None,
             body: Some(Body::Text(Text { body: "a".repeat(len) })),
             padding: vec![],
         }

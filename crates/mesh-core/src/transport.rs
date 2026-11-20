@@ -16,7 +16,9 @@ pub struct Route {
     pub identity_key: [u8; 32],
     pub device_key: [u8; 32],
     /// The contact's LS: finds and opens their locator records (§6.3).
-    pub locator_secret: [u8; 32],
+    /// `None` for a group peer (D10): then only an existing connection or a
+    /// mailbox reaches them.
+    pub locator_secret: Option<[u8; 32]>,
     pub mailboxes: Vec<MailboxRef>,
     /// Skip mailboxes: this envelope already sits in an intermittent one and
     /// we keep trying the contact directly (§7.6.6).

@@ -4,6 +4,7 @@
 //! 1. A live connection to the contact's DK → `/mesh/msg`.
 //! 2. Locator lookup (cached ≤ 10 min) → dial direct addresses (3 s), then
 //!    relay circuits (DCUtR upgrades in the background) → `/mesh/msg`.
+//!    Skipped for group peers, whose cards carry no locator secret (D10).
 //! 3. Deposit at the first of the contact's mailboxes that accepts, always-on
 //!    ones before intermittent ones (§7.6.6).
 //! 4. Otherwise `Unreachable`; the outbox retries with backoff.
@@ -148,6 +149,9 @@ impl Shared {
             && let Some(path) = self.send_msg(card_peer, envelope).await {
                 return Ok(path);
             }
+        if route.locator_secret.is_none() {
+            return Err("not connected, and no locator secret".into());
+        }
         let backing_off = self
             .unreachable
             .lock()
@@ -233,6 +237,7 @@ impl Shared {
 
     /// Find and verify the contact's current locator (§6.3), cached ≤ 10 min.
     async fn locate(&self, route: &Route) -> Option<Locator> {
+        let ls = route.locator_secret?;
         if let Some((at, loc)) = self.locators.lock().expect("locator lock").get(&route.identity_key)
             && at.elapsed() < LOCATOR_CACHE {
                 return Some(loc.clone());
@@ -240,13 +245,13 @@ impl Shared {
         let epoch = locator_epoch(unix_now());
         let mut best: Option<Locator> = None;
         for e in [epoch, epoch.saturating_sub(1)] {
-            let key = locator_record_key(&route.locator_secret, e);
+            let key = locator_record_key(&ls, e);
             let values = match timeout(REQUEST, self.net.get_record(key.to_vec())).await {
                 Ok(Ok(v)) => v,
                 _ => continue,
             };
             for v in values {
-                match open_locator(&route.locator_secret, e, &route.identity_key, &v) {
+                match open_locator(&ls, e, &route.identity_key, &v) {
                     Ok(loc) if best.as_ref().is_none_or(|b| loc.published_at > b.published_at) => best = Some(loc),
                     Ok(_) => {}
                     Err(err) => tracing::debug!(error = %err, "ignoring bad locator record"),

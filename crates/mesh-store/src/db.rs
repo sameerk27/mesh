@@ -7,7 +7,7 @@ use crate::{Result, StoreError};
 
 /// Query surface over a connection or an open transaction.
 pub struct Db<'c> {
-    conn: &'c Connection,
+    pub(crate) conn: &'c Connection,
 }
 
 fn status(code: i64) -> Result<DeliveryStatus> {
@@ -50,6 +50,7 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
             sent_at_ms: r.get(6)?,
             received_at_ms: r.get(7)?,
             status: DeliveryStatus::Queued, // fixed up by `finish_message`
+            group: r.get(9)?,
         },
         r.get(3)?,
         r.get(8)?,
@@ -63,7 +64,7 @@ fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRo
 }
 
 const MESSAGE_COLS: &str =
-    "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status";
+    "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status, group_ref";
 
 fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -76,6 +77,7 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
         created_ms: r.get(6)?,
         last_error: r.get(7)?,
         held: r.get(8)?,
+        group: r.get(9)?,
     })
 }
 
@@ -106,7 +108,7 @@ fn finish_media((mut m, d, u): (MediaRow, i64, i64)) -> Result<MediaRow> {
 }
 
 const OUTBOX_COLS: &str =
-    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held";
+    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held, group_ref";
 
 impl<'c> Db<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
@@ -260,7 +262,7 @@ impl<'c> Db<'c> {
     /// Insert a message; returns `false` (and changes nothing) if its ID exists.
     pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
         let n = self.conn.execute(
-            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
             params![
                 m.id,
                 m.contact_id,
@@ -270,7 +272,8 @@ impl<'c> Db<'c> {
                 m.reply_to,
                 m.sent_at_ms,
                 m.received_at_ms,
-                m.status.code()
+                m.status.code(),
+                m.group
             ],
         )?;
         Ok(n == 1)
@@ -284,10 +287,57 @@ impl<'c> Db<'c> {
             .transpose()
     }
 
-    /// A conversation in display order `(sent_at_ms, id)` (§5.3).
+    /// A group conversation in display order.
+    pub fn group_messages(&self, group: GroupRef) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE group_ref = ?1 ORDER BY sent_at_ms, id"
+        ))?;
+        let rows = stmt.query_map([group], message_row)?;
+        rows.map(|r| finish_message(r?)).collect()
+    }
+
+    /// The latest message of a group, for the chats list.
+    pub fn last_group_message(&self, group: GroupRef) -> Result<Option<MessageRow>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE group_ref = ?1 ORDER BY sent_at_ms DESC, id DESC LIMIT 1"),
+                [group],
+                message_row,
+            )
+            .optional()?
+            .map(finish_message)
+            .transpose()
+    }
+
+    /// Incoming messages of a group up to `up_to` that are not yet read,
+    /// with their authors.
+    pub fn unread_group_incoming_up_to(&self, group: GroupRef, up_to: &MessageId) -> Result<Vec<(MessageId, ContactId)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.contact_id FROM messages m, messages u
+             WHERE u.id = ?2 AND u.group_ref = ?1 AND m.group_ref = ?1 AND m.outgoing = 0 AND m.contact_id IS NOT NULL
+               AND m.status != ?3 AND m.kind != ?4 AND (m.sent_at_ms, m.id) <= (u.sent_at_ms, u.id)
+             ORDER BY m.sent_at_ms, m.id",
+        )?;
+        let rows = stmt.query_map(
+            params![group, up_to, DeliveryStatus::Read.code(), MessageKind::System.code()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Unread incoming messages in a group.
+    pub fn group_unread_count(&self, group: GroupRef) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM messages WHERE group_ref = ?1 AND outgoing = 0 AND status != ?2 AND kind != ?3",
+            params![group, DeliveryStatus::Read.code(), MessageKind::System.code()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A 1:1 conversation in display order `(sent_at_ms, id)` (§5.3).
     pub fn messages(&self, contact: ContactId) -> Result<Vec<MessageRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 ORDER BY sent_at_ms, id"
+            "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 AND group_ref IS NULL ORDER BY sent_at_ms, id"
         ))?;
         let rows = stmt.query_map([contact], message_row)?;
         rows.map(|r| finish_message(r?)).collect()
@@ -296,7 +346,22 @@ impl<'c> Db<'c> {
     /// Advance a message's status if the state machine allows it. Returns the
     /// new status when it changed. `contact` must match, so one contact's
     /// receipt can't touch another conversation.
+    ///
+    /// For our own group messages `contact` is one member: their status is
+    /// tracked in `group_status`, and the message shows the lowest status
+    /// over every member it was sent to (§5.5.7).
     pub fn advance_status(&self, id: &MessageId, contact: ContactId, to: DeliveryStatus) -> Result<Option<DeliveryStatus>> {
+        let group_outgoing: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT outgoing FROM messages WHERE id = ?1 AND group_ref IS NOT NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if group_outgoing == Some(true) {
+            return self.advance_group_status(id, contact, to);
+        }
         let current: Option<i64> = self
             .conn
             .query_row(
@@ -319,7 +384,7 @@ impl<'c> Db<'c> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id FROM messages m, messages u
              WHERE u.id = ?2 AND u.contact_id = ?1 AND m.contact_id = ?1 AND m.outgoing = 0
-               AND m.status != ?3 AND (m.sent_at_ms, m.id) <= (u.sent_at_ms, u.id)
+               AND m.group_ref IS NULL AND u.group_ref IS NULL AND m.status != ?3 AND (m.sent_at_ms, m.id) <= (u.sent_at_ms, u.id)
              ORDER BY m.sent_at_ms, m.id",
         )?;
         let rows = stmt.query_map(params![contact, up_to, DeliveryStatus::Read.code()], |r| r.get(0))?;
@@ -330,7 +395,7 @@ impl<'c> Db<'c> {
     pub fn incoming_ids(&self, contact: ContactId) -> Result<Vec<MessageId>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM messages WHERE contact_id = ?1 AND outgoing = 0 ORDER BY sent_at_ms, id")?;
+            .prepare("SELECT id FROM messages WHERE contact_id = ?1 AND outgoing = 0 AND group_ref IS NULL ORDER BY sent_at_ms, id")?;
         let rows = stmt.query_map([contact], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -338,10 +403,22 @@ impl<'c> Db<'c> {
     // ───────────── outbox ─────────────
 
     pub fn push_outbox(&self, contact: ContactId, message_id: Option<&MessageId>, envelope: &[u8], now_ms: u64) -> Result<i64> {
+        self.push_outbox_to(contact, None, message_id, envelope, now_ms)
+    }
+
+    /// Queue an envelope; with `group`, it goes to the member's inbox for that group.
+    pub fn push_outbox_to(
+        &self,
+        contact: ContactId,
+        group: Option<GroupRef>,
+        message_id: Option<&MessageId>,
+        envelope: &[u8],
+        now_ms: u64,
+    ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO outbox (contact_id, message_id, envelope, next_attempt_ms, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![contact, message_id, envelope, now_ms],
+            "INSERT INTO outbox (contact_id, message_id, envelope, next_attempt_ms, created_ms, group_ref)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![contact, message_id, envelope, now_ms, group],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -893,7 +970,7 @@ mod tests {
     fn msg(id: u8, contact: ContactId, outgoing: bool, sent_at_ms: u64) -> MessageRow {
         MessageRow {
             id: [id; 16],
-            contact_id: contact,
+            contact_id: Some(contact),
             outgoing,
             kind: MessageKind::Text,
             body: format!("m{id}").into_bytes(),
@@ -901,6 +978,7 @@ mod tests {
             sent_at_ms,
             received_at_ms: (!outgoing).then_some(sent_at_ms + 1),
             status: if outgoing { DeliveryStatus::Queued } else { DeliveryStatus::Delivered },
+            group: None,
         }
     }
 
@@ -1148,7 +1226,7 @@ mod tests {
         assert_eq!(db.chunk_progress(&out).unwrap().uploaded, 1);
         let due = db.media_due(0).unwrap();
         assert_eq!(due.len(), 1);
-        assert!(due[0].outgoing && due[0].upload == TransferState::Pending && due[0].contact_id == a);
+        assert!(due[0].outgoing && due[0].upload == TransferState::Pending && due[0].contact_id == Some(a));
 
         // Backoff: not due until next_attempt_ms; progress resets attempts.
         db.media_retry_later(&out, false, 500, "offline").unwrap();

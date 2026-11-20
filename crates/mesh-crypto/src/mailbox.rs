@@ -84,6 +84,28 @@ pub fn verify_chunk_deposit_token(inbox_id: &[u8], chunk_id: &[u8], token: &[u8]
     mac.verify_slice(token).is_ok()
 }
 
+/// HMAC context for a chunk read token (§5.5.8).
+pub const CHUNK_READ_CONTEXT: &[u8] = b"mesh/chunk-read";
+
+/// Read token for a `GetChunk` without MOK auth (§5.5.8):
+/// `HMAC-SHA256(inbox_id, "mesh/chunk-read" || chunk_id)`. Group members hold
+/// the sender's group inbox ID and so can compute it; the node serves the chunk
+/// only if it was put under that inbox.
+pub fn chunk_read_token(inbox_id: &[u8], chunk_id: &[u8; 32]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(inbox_id).expect("HMAC takes any key length");
+    mac.update(CHUNK_READ_CONTEXT);
+    mac.update(chunk_id);
+    mac.finalize().into_bytes().into()
+}
+
+/// Node side: check a read token in constant time.
+pub fn verify_chunk_read_token(inbox_id: &[u8], chunk_id: &[u8], token: &[u8]) -> bool {
+    let mut mac = Hmac::<Sha256>::new_from_slice(inbox_id).expect("HMAC takes any key length");
+    mac.update(CHUNK_READ_CONTEXT);
+    mac.update(chunk_id);
+    mac.verify_slice(token).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +163,22 @@ mod tests {
         assert!(!verify_chunk_deposit_token(&[1; 32], &[3; 32], &t));
         assert!(!verify_chunk_deposit_token(&[1; 32], &[2; 32], &t[..31]));
         assert_ne!(t, chunk_deposit_token(&[1; 32], &[3; 32]));
+    }
+
+    #[test]
+    fn chunk_read_token_binds_inbox_and_chunk() {
+        let t = chunk_read_token(&[1; 32], &[2; 32]);
+        assert!(verify_chunk_read_token(&[1; 32], &[2; 32], &t));
+        assert!(!verify_chunk_read_token(&[9; 32], &[2; 32], &t));
+        assert!(!verify_chunk_read_token(&[1; 32], &[3; 32], &t));
+        assert!(!verify_chunk_read_token(&[1; 32], &[2; 32], &t[..31]));
+        let mut flipped = t;
+        flipped[7] ^= 1;
+        assert!(!verify_chunk_read_token(&[1; 32], &[2; 32], &flipped));
+        // A deposit token never doubles as a read token, or the reverse.
+        let deposit = chunk_deposit_token(&[1; 32], &[2; 32]);
+        assert_ne!(t, deposit);
+        assert!(!verify_chunk_read_token(&[1; 32], &[2; 32], &deposit));
+        assert!(!verify_chunk_deposit_token(&[1; 32], &[2; 32], &t));
     }
 }

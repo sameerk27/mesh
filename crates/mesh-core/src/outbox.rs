@@ -35,6 +35,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
     let mut tasks: JoinSet<ContactId> = JoinSet::new();
     while !inner.is_stopping() {
         inner.flush_receipts();
+        inner.housekeeping();
         let now = now_ms();
         let mut next_due: Option<u64> = None;
         for head in inner.outbox_heads() {
@@ -45,7 +46,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
                 next_due = Some(next_due.map_or(head.next_attempt_ms, |d| d.min(head.next_attempt_ms)));
                 continue;
             }
-            let Some(mut route) = inner.route(head.contact_id) else { continue };
+            let Some(mut route) = inner.route(&head) else { continue };
             route.direct_only = head.held;
             in_flight.insert(head.contact_id);
             let inner = inner.clone();
@@ -138,7 +139,8 @@ impl Inner {
             self.media_wake.notify_one();
         }
         if let Some((id, status)) = changed {
-            self.emit_status(id, row.contact_id, status);
+            // Our group messages have no single contact (§5.5.7).
+            self.emit_status(id, if row.group.is_some() { 0 } else { row.contact_id }, status);
         }
     }
 }

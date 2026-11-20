@@ -172,7 +172,137 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     -- trying the contact directly. Held entries don't block the queue.
     ALTER TABLE outbox ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v6: group chats (P9, §5.5.9). Rebuilds `messages` so `contact_id` may
+    // be NULL (our own group messages and system lines), which SQLite can't
+    // change in place. Runs with foreign keys off, so dropping the old table
+    // doesn't cascade into `chunks` and `media`.
+    r#"
+    -- mesh:foreign_keys_off
+
+    -- One row per group we were invited to or are in. state: GroupState.
+    CREATE TABLE groups (
+        id              INTEGER PRIMARY KEY,
+        group_id        BLOB    NOT NULL UNIQUE,   -- 16 bytes
+        name            TEXT    NOT NULL,
+        epoch           INTEGER NOT NULL,
+        state_hash      BLOB    NOT NULL,
+        state           INTEGER NOT NULL,
+        invited_by      INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
+        muted           INTEGER NOT NULL DEFAULT 0,
+        out_of_sync     INTEGER NOT NULL DEFAULT 0,
+        created_at      INTEGER NOT NULL
+    );
+
+    -- Current roster. contact_id: the contact or group-peer row (NULL for us).
+    CREATE TABLE group_members (
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        identity_key    BLOB    NOT NULL,
+        contact_id      INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
+        role            INTEGER NOT NULL,          -- GroupRole wire value
+        card            BLOB    NOT NULL,          -- SignedGroupCard
+        joined_epoch    INTEGER NOT NULL,
+        PRIMARY KEY (group_ref, identity_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX group_members_by_ik ON group_members(identity_key);
+
+    -- Recent states (GroupSnapshot), for fork rollback and GroupSync.
+    CREATE TABLE group_states (
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        epoch           INTEGER NOT NULL,
+        state_hash      BLOB    NOT NULL,
+        snapshot        BLOB    NOT NULL,
+        PRIMARY KEY (group_ref, epoch)
+    ) WITHOUT ROWID;
+
+    -- Recent commits: applied, or waiting for a gap to fill.
+    CREATE TABLE group_commits (
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        commit_hash     BLOB    NOT NULL,
+        epoch           INTEGER NOT NULL,
+        body            BLOB    NOT NULL,          -- GroupCommit
+        applied         INTEGER NOT NULL DEFAULT 0,
+        received_ms     INTEGER NOT NULL,
+        PRIMARY KEY (group_ref, commit_hash)
+    ) WITHOUT ROWID;
+    CREATE INDEX group_commits_by_epoch ON group_commits(group_ref, epoch);
+
+    -- Our sending Megolm session per group (§5.5.5).
+    CREATE TABLE megolm_outbound (
+        group_ref       INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+        session_id      TEXT    NOT NULL,
+        pickle          TEXT    NOT NULL,
+        created_ms      INTEGER NOT NULL,
+        sent_count      INTEGER NOT NULL DEFAULT 0,
+        rotate          INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- The key each member was first given for each of our sessions.
+    CREATE TABLE megolm_shares (
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        session_id      TEXT    NOT NULL,
+        identity_key    BLOB    NOT NULL,
+        session_key     BLOB    NOT NULL,
+        PRIMARY KEY (group_ref, session_id, identity_key)
+    ) WITHOUT ROWID;
+
+    -- Other members' sessions.
+    CREATE TABLE megolm_inbound (
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        sender_ik       BLOB    NOT NULL,
+        session_id      TEXT    NOT NULL,
+        pickle          TEXT    NOT NULL,
+        received_ms     INTEGER NOT NULL,
+        retired_ms      INTEGER,
+        PRIMARY KEY (group_ref, sender_ik, session_id)
+    ) WITHOUT ROWID;
+
+    -- Group messages waiting for their key.
+    CREATE TABLE group_pending (
+        hash            BLOB    PRIMARY KEY,
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        sender_ik       BLOB    NOT NULL,
+        session_id      TEXT    NOT NULL,
+        ciphertext      BLOB    NOT NULL,
+        received_ms     INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX group_pending_by_session ON group_pending(group_ref, sender_ik, session_id);
+
+    CREATE TABLE messages_v6 (
+        id              BLOB    PRIMARY KEY,
+        contact_id      INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+        outgoing        INTEGER NOT NULL,
+        kind            INTEGER NOT NULL,
+        body            BLOB    NOT NULL,
+        reply_to        BLOB,
+        sent_at_ms      INTEGER NOT NULL,
+        received_at_ms  INTEGER,
+        status          INTEGER NOT NULL,
+        group_ref       INTEGER REFERENCES groups(id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    INSERT INTO messages_v6 (id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status)
+        SELECT id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status FROM messages;
+    DROP TABLE messages;
+    ALTER TABLE messages_v6 RENAME TO messages;
+    CREATE INDEX messages_by_conversation ON messages(contact_id, sent_at_ms, id);
+    CREATE INDEX messages_by_group ON messages(group_ref, sent_at_ms, id);
+
+    -- Per-member status of our group messages; the message shows the lowest.
+    CREATE TABLE group_status (
+        message_id      BLOB    NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        contact_id      INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+        status          INTEGER NOT NULL,
+        PRIMARY KEY (message_id, contact_id)
+    ) WITHOUT ROWID;
+
+    -- Our group inboxes, and which group an outbox entry is for (its route).
+    ALTER TABLE inboxes ADD COLUMN group_ref INTEGER REFERENCES groups(id) ON DELETE SET NULL;
+    ALTER TABLE outbox ADD COLUMN group_ref INTEGER REFERENCES groups(id) ON DELETE CASCADE;
+    "#,
 ];
+
+/// A step containing this marker runs with foreign keys off (SQLite's
+/// table-rebuild procedure) and must pass `foreign_key_check` to commit.
+const FOREIGN_KEYS_OFF: &str = "-- mesh:foreign_keys_off";
 
 /// The schema version this build writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -188,10 +318,28 @@ pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<()> {
         return Err(StoreError::TooNew { found: current, supported: steps.len() as u32 });
     }
     for (i, sql) in steps.iter().enumerate().skip(current as usize) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", (i + 1) as u32)?;
-        tx.commit()?;
+        let fk_off = sql.contains(FOREIGN_KEYS_OFF);
+        if fk_off {
+            // Only takes effect outside a transaction.
+            conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+        }
+        let result = (|| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            if fk_off {
+                let broken: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+                if broken > 0 {
+                    return Err(StoreError::Corrupt("foreign key check failed after migration"));
+                }
+            }
+            tx.pragma_update(None, "user_version", (i + 1) as u32)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if fk_off {
+            conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        }
+        result?;
     }
     Ok(())
 }

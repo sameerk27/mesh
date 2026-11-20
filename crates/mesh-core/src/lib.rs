@@ -4,7 +4,8 @@
 //! See docs/PROTOCOL.md §5.3–5.4 (payloads, envelopes), §6.4 (delivery and
 //! retry), §9 (storage) and §10.1 (API). The network is behind [`Transport`]:
 //! [`NetTransport`] runs §6.4 over libp2p (mesh-net) and [`Agent`] wires the
-//! whole client together; tests can use [`fake::FakeNet`] instead.
+//! whole client together; tests can use [`fake::FakeNet`] instead. Group
+//! chats (§5.5) live in `groups`.
 
 mod agent;
 mod backup;
@@ -12,6 +13,7 @@ mod core;
 mod error;
 mod event;
 pub mod fake;
+mod groups;
 mod media;
 mod outbox;
 mod transfer;
@@ -23,9 +25,12 @@ pub use crate::backup::restore_backup;
 pub use crate::core::{AllowEntry, Config, Inbound, MailboxAccount, MeshCore};
 pub use error::{CoreError, Result};
 pub use event::{Event, MediaStatus, MessageBody, MessageView};
+pub use groups::{GroupMemberView, GroupView};
 pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta};
+pub use mesh_proto::GroupRole;
 pub use mesh_store::{
-    ContactId, ContactRow, ContactState, DeliveryStatus, MessageId, NodeKind, NodeRow, Store, TransferState,
+    ContactId, ContactRow, ContactState, DeliveryStatus, GroupId, GroupRef, GroupState, MessageId, NodeKind, NodeRow,
+    Store, TransferState,
 };
 pub use outbox::backoff;
 pub use transport::{BoxFuture, Delivery, Offline, Route, Transport, TransportError};

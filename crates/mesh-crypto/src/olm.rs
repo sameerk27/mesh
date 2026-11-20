@@ -17,6 +17,8 @@ pub enum MessageType {
     PreKey = 0,
     /// Ordinary ratchet message.
     Normal = 1,
+    /// Not Olm: a Megolm `GroupCiphertext` (§5.5.6), sealed the same way.
+    Group = 2,
 }
 
 impl MessageType {
@@ -25,6 +27,7 @@ impl MessageType {
         match v {
             0 => Ok(Self::PreKey),
             1 => Ok(Self::Normal),
+            2 => Ok(Self::Group),
             _ => Err(CryptoError::Malformed("olm_message_type")),
         }
     }
@@ -39,6 +42,9 @@ fn curve(bytes: &[u8]) -> Result<Curve25519PublicKey> {
 }
 
 fn olm_message(kind: MessageType, ciphertext: &[u8]) -> Result<OlmMessage> {
+    if kind == MessageType::Group {
+        return Err(CryptoError::Malformed("not an Olm message"));
+    }
     OlmMessage::from_parts(kind as usize, ciphertext)
         .map_err(|_| CryptoError::Malformed("olm message"))
 }
@@ -295,7 +301,8 @@ mod tests {
     fn bad_keys_and_message_types() {
         let (alice, _, _) = pair();
         assert!(matches!(alice.create_outbound(&[1; 31], &[2; 32]), Err(CryptoError::InvalidKey)));
-        assert!(MessageType::from_wire(2).is_err());
+        assert!(MessageType::from_wire(3).is_err());
+        assert_eq!(MessageType::from_wire(2).unwrap(), MessageType::Group);
         assert_eq!(MessageType::from_wire(0).unwrap(), MessageType::PreKey);
         assert_eq!(MessageType::from_wire(1).unwrap(), MessageType::Normal);
         let mut bob = OlmAccount::new();

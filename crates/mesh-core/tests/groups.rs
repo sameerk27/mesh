@@ -1,0 +1,436 @@
+//! P9 group chats (PROTOCOL.md §5.5) over the in-memory fake network.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mesh_core::fake::{FakeNet, Faults};
+use mesh_core::*;
+use mesh_proto::Message;
+use tokio::task::JoinHandle;
+
+const NODE: &str = "/dns4/node.example/udp/4001/quic-v1/p2p/12D3KooWExample";
+
+fn fast() -> Config {
+    Config {
+        retry_base: Duration::from_millis(2),
+        retry_cap: Duration::from_millis(40),
+        event_capacity: 100_000,
+        ..Config::default()
+    }
+}
+
+struct Peer {
+    core: Arc<MeshCore>,
+    ik: [u8; 32],
+    pump: JoinHandle<()>,
+}
+
+impl Peer {
+    fn new(net: &FakeNet, name: &str) -> Self {
+        let store = Store::open_in_memory(&[0x5A; 32]).unwrap();
+        let core = Arc::new(MeshCore::open(store, net.transport(), fast()).unwrap());
+        core.create_identity(name).unwrap();
+        core.add_node(NODE).unwrap();
+        let ik = core.identity_key().unwrap();
+        let mut rx = net.register(ik, true);
+        let c = core.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(env) = rx.recv().await {
+                // Shuffled delivery may bring an envelope we can't use yet;
+                // the core holds what it can. Losses show up in the asserts.
+                if let Err(e) = c.receive(&env) {
+                    eprintln!("receive failed: {e}");
+                }
+            }
+        });
+        Self { core, ik, pump }
+    }
+
+    async fn stop(self) {
+        self.pump.abort();
+        self.core.shutdown().await;
+    }
+
+    /// This core's local row for the group with wire ID `gid`.
+    fn group(&self, gid: &GroupId) -> Option<GroupView> {
+        self.core.groups().unwrap().into_iter().find(|g| &g.group_id == gid)
+    }
+
+    fn texts(&self, g: GroupRef) -> Vec<String> {
+        self.core
+            .group_messages(g)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match m.body {
+                MessageBody::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Both peers scan each other's QR.
+fn pair(a: &Peer, b: &Peer) -> (ContactId, ContactId) {
+    let b_at_a = a.core.add_contact(&b.core.my_contact_card_qr().unwrap()).unwrap();
+    let a_at_b = b.core.add_contact(&a.core.my_contact_card_qr().unwrap()).unwrap();
+    (b_at_a, a_at_b)
+}
+
+async fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Every peer joined, with the same roster, epoch and state hash.
+fn converged(peers: &[&Peer], gid: &GroupId, members: u32) -> bool {
+    let views: Vec<Option<GroupView>> = peers.iter().map(|p| p.group(gid)).collect();
+    let Some(Some(first)) = views.first() else { return false };
+    views.iter().all(|v| {
+        v.as_ref().is_some_and(|v| {
+            v.state == GroupState::Joined
+                && v.member_count == members
+                && v.epoch == first.epoch
+                && v.state_hash == first.state_hash
+        })
+    })
+}
+
+/// Converged, with nothing left to send.
+fn settled(_net: &FakeNet, peers: &[&Peer], gid: &GroupId, members: u32) -> bool {
+    converged(peers, gid, members) && peers.iter().all(|p| p.core.outbox_len().unwrap() == 0)
+}
+
+/// `admin` (who has every other peer as a contact) makes a group and
+/// everyone accepts. Returns the group's wire ID and each peer's local ref.
+async fn form_group(admin: &Peer, others: &[&Peer], name: &str) -> (GroupId, Vec<GroupRef>) {
+    let mut ids = Vec::new();
+    for p in others {
+        let (id, _) = pair(admin, p);
+        ids.push(id);
+    }
+    let g = admin.core.create_group(name, &ids).unwrap();
+    let gid = admin.core.group(g).unwrap().group_id;
+    for p in others {
+        until("invite arrives", 30, || p.group(&gid).is_some_and(|v| v.state == GroupState::Invited)).await;
+        let local = p.group(&gid).unwrap();
+        assert_eq!(local.name, name);
+        // The invite lists who is in the group before we join (§5.5.4 step 3).
+        assert!(p.core.group_members(local.id).unwrap().iter().any(|m| m.identity_key == admin.ik));
+        p.core.accept_group_invite(local.id).unwrap();
+    }
+    let all: Vec<&Peer> = std::iter::once(admin).chain(others.iter().copied()).collect();
+    until("everyone joined", 60, || converged(&all, &gid, all.len() as u32)).await;
+    let refs = all.iter().map(|p| p.group(&gid).unwrap().id).collect();
+    (gid, refs)
+}
+
+/// BUILD_PLAN.md P9 "done when" 1, scaled: five cores, where only the
+/// admin knows everyone; every core sends 40 messages while the fake net
+/// shuffles delivery, drops sends and loses ACKs. Everyone ends with every
+/// message once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_members_shuffled_no_loss_no_duplicates() {
+    const N: usize = 40;
+    let net = FakeNet::new(0x6E0, Faults { drop: 0.1, lost_ack: 0.1, reorder: 0.3 });
+    let names = ["Alice", "Bob", "Carol", "Dave", "Erin"];
+    let peers: Vec<Peer> = names.iter().map(|n| Peer::new(&net, n)).collect();
+    let others: Vec<&Peer> = peers[1..].iter().collect();
+    let (gid, refs) = form_group(&peers[0], &others, "Hikers").await;
+
+    // Bob and Carol aren't contacts: each holds the other as a group peer,
+    // invisible in the contact list and refused for 1:1 messages (§5.5.2).
+    assert_eq!(peers[1].core.contacts().unwrap().len(), 1);
+    let members = peers[1].core.group_members(refs[1]).unwrap();
+    assert_eq!(members.len(), 5);
+    let carol = members.iter().find(|m| m.identity_key == peers[2].ik).unwrap();
+    assert!(!carol.is_contact && !carol.is_me && carol.display_name == "Carol");
+    assert!(matches!(
+        peers[1].core.send_text(carol.contact.unwrap(), "psst", None),
+        Err(CoreError::ContactNotAccepted)
+    ));
+
+    let mut senders = Vec::new();
+    for (i, p) in peers.iter().enumerate() {
+        let (core, g, name) = (p.core.clone(), refs[i], names[i]);
+        senders.push(tokio::spawn(async move {
+            let mut ids = Vec::new();
+            for k in 0..N {
+                ids.push(core.send_group_text(g, &format!("{name} {k}"), None).unwrap());
+                if k % 5 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            ids
+        }));
+    }
+    let mut sent = Vec::new();
+    for s in senders {
+        sent.push(s.await.unwrap());
+    }
+
+    let want: HashSet<String> = names.iter().flat_map(|n| (0..N).map(move |k| format!("{n} {k}"))).collect();
+    until("every message everywhere", 120, || {
+        peers.iter().zip(&refs).all(|(p, g)| p.texts(*g).len() >= want.len())
+    })
+    .await;
+    for (p, g) in peers.iter().zip(&refs) {
+        let texts = p.texts(*g);
+        assert_eq!(texts.len(), want.len(), "duplicates");
+        assert_eq!(texts.into_iter().collect::<HashSet<_>>(), want);
+        let incoming = p.core.group_messages(*g).unwrap();
+        // Incoming messages carry their author's name.
+        assert!(incoming.iter().filter(|m| !m.outgoing && m.group.is_some()).all(|m| {
+            matches!(m.body, MessageBody::System(_)) || m.sender_name.is_some()
+        }));
+    }
+
+    // Delivery receipts go to each author and lift the aggregate status (§5.5.7).
+    until("all delivered", 120, || {
+        peers.iter().zip(&sent).all(|(p, ids)| {
+            ids.iter().all(|id| {
+                let s = p.core.message(id).unwrap().unwrap().status;
+                s == DeliveryStatus::Delivered || s == DeliveryStatus::Read
+            })
+        })
+    })
+    .await;
+    let per_member = peers[3].core.message_receipts(&sent[3][0]).unwrap();
+    assert_eq!(per_member.len(), 4);
+    assert!(per_member.iter().all(|(_, s)| *s == DeliveryStatus::Delivered));
+
+    // Read receipts in a group, too.
+    let last = peers[1].core.group_messages(refs[1]).unwrap().into_iter().rfind(|m| m.contact == peers[1].core.contacts().unwrap()[0].id).unwrap();
+    peers[1].core.mark_group_read(refs[1], last.id).unwrap();
+    until("Bob's read receipt", 60, || {
+        peers[0].core.message_receipts(&last.id).unwrap().iter().any(|(_, s)| *s == DeliveryStatus::Read)
+    })
+    .await;
+    assert!(net.stats().reordered > 50, "{:?}", net.stats());
+    assert!(converged(&peers.iter().collect::<Vec<_>>(), &gid, 5));
+    for p in peers {
+        p.stop().await;
+    }
+}
+
+/// §5.5.4 step 7: a removed member learns it, gets nothing afterwards, and
+/// can't read what is sent after the removal with the sessions it kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_member_reads_nothing_after_removal() {
+    let net = FakeNet::new(0xBAD, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    let e = Peer::new(&net, "Erin");
+    let (gid, refs) = form_group(&a, &[&b, &c, &e], "Book club").await;
+    let (ga, gb, gc, ge) = (refs[0], refs[1], refs[2], refs[3]);
+
+    net.set_capture(&e.ik, true);
+    a.core.send_group_text(ga, "before", None).unwrap();
+    until("everyone has 'before'", 30, || [(&b, gb), (&c, gc), (&e, ge)].iter().all(|(p, g)| p.texts(*g).contains(&"before".to_string()))).await;
+    let old: Vec<Vec<u8>> =
+        net.captured(&e.ik).iter().filter_map(|env| e.core.debug_open_group_envelope(env).unwrap()).collect();
+    let old = old.first().expect("a group envelope for Erin").clone();
+    let old_sid = String::from_utf8(mesh_proto::GroupCiphertext::decode(old.as_slice()).unwrap().session_id).unwrap();
+    assert!(e.core.debug_decrypt_group(ge, &a.ik, &old_sid, &old).unwrap());
+    net.set_capture(&e.ik, false);
+
+    a.core.remove_group_member(ga, &e.ik).unwrap();
+    until("Erin sees she was removed", 30, || e.group(&gid).is_some_and(|v| v.state == GroupState::Removed)).await;
+    until("the rest converge", 30, || converged(&[&a, &b, &c], &gid, 3)).await;
+    assert!(e.core.group_messages(ge).unwrap().iter().any(|m| m.body == MessageBody::System("Alice removed you".into())));
+    assert!(matches!(e.core.send_group_text(ge, "let me in", None), Err(CoreError::NotInGroup)));
+
+    net.set_capture(&b.ik, true);
+    a.core.send_group_text(ga, "after from Alice", None).unwrap();
+    b.core.send_group_text(gb, "after from Bob", None).unwrap();
+    c.core.send_group_text(gc, "after from Carol", None).unwrap();
+    for (p, g) in [(&a, ga), (&b, gb), (&c, gc)] {
+        until("the rest get 'after'", 30, || p.texts(g).iter().filter(|t| t.starts_with("after")).count() == 3).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(e.texts(ge).iter().all(|t| !t.starts_with("after")), "{:?}", e.texts(ge));
+
+    // Alice rotated on the removal: her new session isn't the one Erin holds.
+    let new: Vec<Vec<u8>> = net
+        .captured(&b.ik)
+        .iter()
+        .filter_map(|env| b.core.debug_open_group_envelope(env).unwrap())
+        .filter(|gct| {
+            let x = mesh_proto::GroupCiphertext::decode(gct.as_slice()).unwrap();
+            b.core.debug_decrypt_group(gb, &a.ik, &String::from_utf8(x.session_id).unwrap(), gct).unwrap()
+        })
+        .collect();
+    let new = new.first().expect("Alice's post-removal message to Bob").clone();
+    let new_sid = String::from_utf8(mesh_proto::GroupCiphertext::decode(new.as_slice()).unwrap().session_id).unwrap();
+    assert_ne!(new_sid, old_sid);
+    assert!(!e.core.debug_decrypt_group(ge, &a.ik, &old_sid, &new).unwrap());
+    assert!(!e.core.debug_decrypt_group(ge, &a.ik, &new_sid, &new).unwrap());
+
+    for p in [a, b, c, e] {
+        p.stop().await;
+    }
+}
+
+/// §5.5.3: two admins commit on the same epoch; the smaller commit hash
+/// wins everywhere, the loser re-issues, and every core ends on one state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commits_converge() {
+    let net = FakeNet::new(0xF0, Faults { drop: 0.0, lost_ack: 0.0, reorder: 0.3 });
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    let (gid, refs) = form_group(&a, &[&b, &c], "Plans").await;
+    let (ga, gb) = (refs[0], refs[1]);
+    a.core.set_group_role(ga, &b.ik, GroupRole::Admin).unwrap();
+    until("Bob is an admin everywhere", 30, || {
+        converged(&[&a, &b, &c], &gid, 3) && b.group(&gid).unwrap().role == Some(GroupRole::Admin)
+    })
+    .await;
+    let epoch = a.group(&gid).unwrap().epoch;
+
+    // Bob is asleep while Alice commits, so both build on the same epoch.
+    net.set_online(&b.ik, false);
+    a.core.rename_group(ga, "Alice's plans").unwrap();
+    b.core.rename_group(gb, "Bob's plans").unwrap();
+    a.core.remove_group_member(ga, &c.ik).ok();
+    net.set_online(&b.ik, true);
+
+    until("one state everywhere", 60, || settled(&net, &[&a, &b], &gid, 2)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(settled(&net, &[&a, &b], &gid, 2));
+    let (va, vb) = (a.group(&gid).unwrap(), b.group(&gid).unwrap());
+    assert_eq!(va.name, vb.name);
+    assert!(va.epoch >= epoch + 2);
+    until("Carol learns she was removed", 30, || c.group(&gid).unwrap().state == GroupState::Removed).await;
+    // Both renames survived as commits, in some order.
+    for p in [&a, &b] {
+        let lines: Vec<String> = p
+            .core
+            .group_messages(p.group(&gid).unwrap().id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match m.body {
+                MessageBody::System(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.iter().any(|l| l.contains("Alice's plans")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Bob's plans")), "{lines:?}");
+    }
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// Two admins commit on the same epoch with all three members online and
+/// shuffled delivery: every core still ends on one state hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commits_converge_three_ways() {
+    let net = FakeNet::new(0xF1, Faults { drop: 0.05, lost_ack: 0.05, reorder: 0.5 });
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    let (gid, refs) = form_group(&a, &[&b, &c], "Race").await;
+    a.core.set_group_role(refs[0], &b.ik, GroupRole::Admin).unwrap();
+    until("Bob is an admin", 30, || converged(&[&a, &b, &c], &gid, 3) && b.group(&gid).unwrap().role.is_some_and(|r| r == GroupRole::Admin)).await;
+    let epoch = a.group(&gid).unwrap().epoch;
+    for round in 0..3 {
+        a.core.rename_group(refs[0], &format!("A{round}")).unwrap();
+        b.core.rename_group(refs[1], &format!("B{round}")).unwrap();
+    }
+    until("one state everywhere", 60, || {
+        settled(&net, &[&a, &b, &c], &gid, 3) && a.group(&gid).unwrap().epoch >= epoch + 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(settled(&net, &[&a, &b, &c], &gid, 3));
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// §5.5.5: a message that overtakes its key waits for it, then shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_before_its_key_waits_for_it() {
+    let net = FakeNet::new(0xD, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    let (_, refs) = form_group(&a, &[&b, &c], "Order").await;
+
+    net.hold(&c.ik);
+    b.core.send_group_text(refs[1], "key comes second", None).unwrap();
+    until("Bob's key and message to Carol are held", 30, || net.held(&c.ik) >= 2).await;
+    let mut events = c.core.subscribe();
+    net.release(&c.ik, true);
+    until("Carol shows it", 30, || c.texts(refs[2]).contains(&"key comes second".to_string())).await;
+    let mut shown = 0;
+    while let Ok(ev) = events.try_recv() {
+        if let Event::Message(m) = ev {
+            assert_eq!(m.group, Some(refs[2]));
+            assert_eq!(m.sender_name.as_deref(), Some("Bob"));
+            shown += 1;
+        }
+    }
+    assert_eq!(shown, 1);
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// §5.5.2: a contact whose card lacks the groups bit (an older app) can't
+/// be put in a group.
+#[tokio::test]
+async fn contacts_without_groups_are_refused() {
+    use mesh_crypto::{DeviceKey, IdentityKey, OlmAccount, encode_qr, sign_card};
+    use mesh_proto::{ContactCard, MailboxRef, PROTOCOL_VERSION};
+
+    let net = FakeNet::new(0xE, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let (bob, _) = pair(&a, &b);
+
+    let ik = IdentityKey::generate();
+    let mut olm = OlmAccount::new();
+    let fallback = olm.rotate_fallback_key();
+    let card = ContactCard {
+        version: PROTOCOL_VERSION,
+        identity_key: ik.public().to_vec(),
+        display_name: "Old phone".into(),
+        device_key: DeviceKey::generate().public().to_vec(),
+        olm_curve25519: olm.curve25519().to_vec(),
+        olm_ed25519: olm.ed25519().to_vec(),
+        fallback_key: fallback.to_vec(),
+        locator_secret: vec![3; 32],
+        mailboxes: vec![MailboxRef { node_addrs: vec![NODE.into()], inbox_id: vec![1; 32], availability: 0 }],
+        issued_at: 1,
+        features: 0,
+    };
+    let old = a.core.add_contact(&encode_qr(&sign_card(&ik, &card).unwrap())).unwrap();
+
+    assert!(matches!(a.core.create_group("x", &[bob, old]), Err(CoreError::NoGroupSupport)));
+    assert!(a.core.groups().unwrap().is_empty(), "nothing created");
+    let g = a.core.create_group("x", &[bob]).unwrap();
+    assert!(matches!(a.core.invite_to_group(g, &[old]), Err(CoreError::NoGroupSupport)));
+    // Nobody has joined yet, so there is no one to send to.
+    assert!(matches!(a.core.send_group_text(g, "hello?", None), Err(CoreError::GroupEmpty)));
+    // Only admins invite.
+    let gid = a.core.group(g).unwrap().group_id;
+    until("invite arrives", 30, || b.group(&gid).is_some()).await;
+    let gb = b.group(&gid).unwrap().id;
+    b.core.accept_group_invite(gb).unwrap();
+    until("Bob joined", 30, || converged(&[&a, &b], &gid, 2)).await;
+    assert!(matches!(b.core.invite_to_group(gb, &[b.core.contacts().unwrap()[0].id]), Err(CoreError::NotGroupAdmin)));
+    assert!(matches!(b.core.rename_group(gb, "mine"), Err(CoreError::NotGroupAdmin)));
+    // A member may leave; the group goes on with the admin.
+    b.core.leave_group(gb).unwrap();
+    assert_eq!(b.core.group(gb).unwrap().state, GroupState::Left);
+    until("Alice sees Bob leave", 30, || a.core.group(g).unwrap().member_count == 1).await;
+    for p in [a, b] {
+        p.stop().await;
+    }
+}

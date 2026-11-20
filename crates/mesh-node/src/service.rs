@@ -13,12 +13,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use libp2p::PeerId;
-use mesh_crypto::verify_friend_proof;
+use mesh_crypto::{verify_chunk_read_token, verify_friend_proof};
 use mesh_net::mailbox::{verify_keys, verify_mailbox};
 use mesh_proto::{
-    Envelope, KeyUpdate, KeysRequest, KeysResponse, MailboxItem, MailboxRequest, MailboxResponse, MbxPutChunk, MbxStatus,
-    Message, NodeScope,
-    PROTOCOL_VERSION, SignedOneTimeKey, keys_request, mailbox_request,
+    Envelope, KeyUpdate, KeysRequest, KeysResponse, MailboxItem, MailboxRequest, MailboxResponse, MbxGetChunk, MbxPutChunk,
+    MbxStatus, Message, NodeScope, PROTOCOL_VERSION, SignedOneTimeKey, keys_request, mailbox_request, node_features,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -62,6 +61,10 @@ pub struct Quotas {
     pub max_tracked: usize,
     /// Accounts on this node (§7.6.2: 50 on a helper phone).
     pub max_accounts: u64,
+    /// Token chunk reads (§5.5.8) per inbox per minute (§11.1: 600).
+    pub token_reads_per_inbox_per_min: u32,
+    /// Token chunk reads per source IP per minute (§11.1: 1,200).
+    pub token_reads_per_ip_per_min: u32,
 }
 
 impl Default for Quotas {
@@ -86,6 +89,8 @@ impl Default for Quotas {
             max_total_bytes: 16 * 1024 * 1024 * 1024,
             max_tracked: 100_000,
             max_accounts: u64::MAX,
+            token_reads_per_inbox_per_min: 600,
+            token_reads_per_ip_per_min: 1200,
         }
     }
 }
@@ -229,6 +234,8 @@ pub struct Service {
     registrations: Windows<IpAddr>,
     per_account: Windows<[u8; 32]>,
     claims_per_ip: Windows<IpAddr>,
+    token_reads: Windows<Vec<u8>>,
+    token_reads_per_ip: Windows<IpAddr>,
     /// Bytes of envelopes and chunks stored, all accounts. Exact after
     /// [`Service::expire`]; between sweeps it may run high, never low.
     stored: u64,
@@ -299,6 +306,8 @@ impl Service {
             registrations: Windows::default(),
             per_account: Windows::default(),
             claims_per_ip: Windows::default(),
+            token_reads: Windows::default(),
+            token_reads_per_ip: Windows::default(),
             stored,
             push: PushPolicy::default(),
             wakes: Vec::new(),
@@ -439,6 +448,12 @@ impl Service {
         if let Op::PutChunk(c) = op {
             return self.put_chunk(c, ip, now);
         }
+        if let Op::GetChunk(g) = op
+            && req.auth.is_none()
+            && !g.inbox_id.is_empty()
+        {
+            return self.get_chunk_by_token(g, ip, now);
+        }
         let Some(mok) = verify_mailbox(&req, &self.node, now) else {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad signature or clock"));
         };
@@ -481,9 +496,10 @@ impl Service {
                      ik = coalesce(excluded.ik, accounts.ik)",
                 params![mok, r.push_endpoint, now, ik],
             )?;
-            // Tell the client whether it can rely on push from this node.
+            // Tell the client whether it can rely on push from this node, and
+            // that it serves token chunk reads (§5.5.8).
             let push = self.push.enabled && !r.push_endpoint.is_empty();
-            return Ok(MailboxResponse { push, ..ok() });
+            return Ok(MailboxResponse { push, features: node_features::TOKEN_CHUNK_READ, ..ok() });
         }
         if !self.registered(&mok)? {
             return Ok(resp(MbxStatus::MbxNotRegistered, "register first"));
@@ -714,6 +730,45 @@ impl Service {
         Ok(ok())
     }
 
+    /// §5.5.8: serve a chunk without MOK auth to whoever holds the inbox ID it
+    /// was put under (the uploader's group members), proven by its read token.
+    /// Every refusal is the same answer, so it never tells whether the inbox
+    /// or the chunk exists.
+    fn get_chunk_by_token(&mut self, g: &MbxGetChunk, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<MailboxResponse> {
+        // Checked before any rate-limit table sees it, so keys stay 32 bytes.
+        if g.inbox_id.len() != 32 || g.chunk_id.len() != 32 {
+            return Ok(resp(MbxStatus::MbxBadRequest, "inbox and chunk ids must be 32 bytes"));
+        }
+        let max = self.quotas.max_tracked;
+        if let Some(ip) = ip
+            && !self.token_reads_per_ip.hit(ip, now, 60, self.quotas.token_reads_per_ip_per_min, max)
+        {
+            return Ok(resp(MbxStatus::MbxRateLimited, "too many chunk reads from this address"));
+        }
+        // Wrong tokens and unknown IDs count too, so the node is no free file host.
+        if !self.token_reads.hit(g.inbox_id.clone(), now, 60, self.quotas.token_reads_per_inbox_per_min, max) {
+            return Ok(resp(MbxStatus::MbxRateLimited, "too many chunk reads for this inbox"));
+        }
+        let refused = || resp(MbxStatus::MbxUnauthorized, "no such chunk for this token");
+        if !verify_chunk_read_token(&g.inbox_id, &g.chunk_id, &g.token) {
+            return Ok(refused());
+        }
+        let row: Option<(Vec<u8>, [u8; 32])> = self
+            .conn
+            .query_row(
+                "SELECT data, mok FROM chunks WHERE chunk_id = ?1 AND inbox_id = ?2",
+                params![g.chunk_id, g.inbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((chunk, owner)) = row else { return Ok(refused()) };
+        // In `friends` scope the uploader must still be allowed to use the node.
+        if !self.account_allowed(&owner)? {
+            return Ok(refused());
+        }
+        Ok(MailboxResponse { status: MbxStatus::MbxOk as i32, chunk, ..Default::default() })
+    }
+
     /// Answer one `/mesh/keys` request.
     pub fn keys(&mut self, req: KeysRequest, ip: Option<IpAddr>, now: u64) -> KeysResponse {
         if !self.mailbox_enabled {
@@ -821,6 +876,8 @@ impl Service {
         self.registrations.prune(now, 3600);
         self.per_account.prune(now, 60);
         self.claims_per_ip.prune(now, 3600);
+        self.token_reads.prune(now, 60);
+        self.token_reads_per_ip.prune(now, 60);
         let n = self.conn.execute("DELETE FROM envelopes WHERE deposited_at < ?1", [cutoff as i64])?;
         let n = n + self.conn.execute("DELETE FROM chunks WHERE stored_at < ?1", [chunk_cutoff as i64])?;
         self.stored = stored_bytes(&self.conn)?;
@@ -978,7 +1035,7 @@ mod tests {
 
     fn get(s: &mut Service, node: &PeerId, mok: &MailboxKey, data: &[u8]) -> MailboxResponse {
         let id = mesh_crypto::chunk_id(data).to_vec();
-        call(s, node, mok, Op::GetChunk(MbxGetChunk { chunk_id: id }))
+        call(s, node, mok, Op::GetChunk(MbxGetChunk { chunk_id: id, ..Default::default() }))
     }
 
     #[test]
@@ -1003,7 +1060,7 @@ mod tests {
         call(&mut s, &node, &eve, Op::DeleteChunks(MbxDeleteChunks { chunk_ids: ids.clone() }));
         assert_eq!(get(&mut s, &node, &mok, &data).chunk, data);
         // Unsigned reads are refused.
-        let unsigned = MailboxRequest { auth: None, op: Some(Op::GetChunk(MbxGetChunk { chunk_id: ids[0].clone() })) };
+        let unsigned = MailboxRequest { auth: None, op: Some(Op::GetChunk(MbxGetChunk { chunk_id: ids[0].clone(), ..Default::default() })) };
         assert_eq!(s.mailbox(unsigned, None, NOW).status(), MbxStatus::MbxUnauthorized);
         call(&mut s, &node, &mok, Op::DeleteChunks(MbxDeleteChunks { chunk_ids: ids }));
         assert!(get(&mut s, &node, &mok, &data).chunk.is_empty());
@@ -1262,9 +1319,14 @@ mod tests {
         assert_eq!(deposit(&mut s, &huge, env(1, 10)), MbxStatus::MbxBadRequest);
         assert_eq!(deposit(&mut s, &[1; 31], env(1, 10)), MbxStatus::MbxBadRequest);
         assert_eq!(put(&mut s, &huge, &[1; 10], "10.0.0.1"), MbxStatus::MbxBadRequest);
-        let claim = KeysRequest { auth: None, op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: huge })) };
+        let claim = KeysRequest { auth: None, op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: huge.clone() })) };
         assert_eq!(s.keys(claim, None, NOW).status(), MbxStatus::MbxBadRequest);
+        assert_eq!(read(&mut s, &huge, b"x", "10.0.0.1").status(), MbxStatus::MbxBadRequest);
+        let short_chunk = MbxGetChunk { chunk_id: vec![1; 31], inbox_id: vec![1; 32], token: vec![] };
+        let req = MailboxRequest { auth: None, op: Some(Op::GetChunk(short_chunk)) };
+        assert_eq!(s.mailbox(req, ip("10.0.0.1"), NOW).status(), MbxStatus::MbxBadRequest);
         assert!(s.per_inbox.map.is_empty() && s.claims.map.is_empty(), "nothing was tracked");
+        assert!(s.token_reads.map.is_empty() && s.token_reads_per_ip.map.is_empty());
     }
 
     #[test]
@@ -1321,5 +1383,124 @@ mod tests {
         let mut swapped = signed_mailbox_request(&mok, &node, Op::List(MbxList::default()), NOW);
         swapped.op = Some(Op::Delete(MbxDelete { ids: vec![1] }));
         assert_eq!(s.mailbox(swapped, None, NOW).status(), MbxStatus::MbxUnauthorized);
+    }
+
+    // ---- P9 token chunk reads (§5.5.8, §11.1). ----
+
+    fn read_req(inbox: &[u8], token_inbox: &[u8], data: &[u8]) -> MailboxRequest {
+        let id = mesh_crypto::chunk_id(data);
+        let op = MbxGetChunk {
+            chunk_id: id.to_vec(),
+            inbox_id: inbox.to_vec(),
+            token: mesh_crypto::chunk_read_token(token_inbox, &id).to_vec(),
+        };
+        MailboxRequest { auth: None, op: Some(Op::GetChunk(op)) }
+    }
+
+    /// An unsigned `GetChunk` with the read token for `inbox`.
+    fn read(s: &mut Service, inbox: &[u8], data: &[u8], from: &str) -> MailboxResponse {
+        s.mailbox(read_req(inbox, inbox, data), ip(from), NOW)
+    }
+
+    #[test]
+    fn register_advertises_token_chunk_reads() {
+        let (mut s, node, mok) = setup();
+        let r = call(&mut s, &node, &mok, Op::Register(MbxRegister::default()));
+        assert_eq!(r.status(), MbxStatus::MbxOk);
+        assert_eq!(r.features & node_features::TOKEN_CHUNK_READ, node_features::TOKEN_CHUNK_READ);
+    }
+
+    #[test]
+    fn token_read_serves_only_chunks_put_under_that_inbox() {
+        let (mut s, node, mok) = setup();
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        let r = call(&mut s, &node, &mok, Op::CreateInbox(MbxCreateInbox { inbox_id: vec![2; 32] }));
+        assert_eq!(r.status(), MbxStatus::MbxOk);
+        let data = vec![7u8; 1000];
+        assert_eq!(put(&mut s, &[1; 32], &data, "10.0.0.1"), MbxStatus::MbxOk);
+
+        // A group member holding the inbox ID reads it without any MOK.
+        let r = read(&mut s, &[1; 32], &data, "10.0.0.2");
+        assert_eq!((r.status(), r.chunk), (MbxStatus::MbxOk, data.clone()));
+
+        // Every refusal is the same answer: a flipped token, the deposit token,
+        // a token for another inbox, the owner's other inbox, an unknown
+        // inbox, a chunk that isn't stored.
+        let id = mesh_crypto::chunk_id(&data);
+        let mut flipped = read_req(&[1; 32], &[1; 32], &data);
+        if let Some(Op::GetChunk(g)) = flipped.op.as_mut() {
+            g.token[0] ^= 1;
+        }
+        let mut deposit_token = read_req(&[1; 32], &[1; 32], &data);
+        if let Some(Op::GetChunk(g)) = deposit_token.op.as_mut() {
+            g.token = mesh_crypto::chunk_deposit_token(&[1; 32], &id).to_vec();
+        }
+        let from = ip("10.0.0.2");
+        let refusals = [
+            s.mailbox(flipped, from, NOW),
+            s.mailbox(deposit_token, from, NOW),
+            s.mailbox(read_req(&[1; 32], &[2; 32], &data), from, NOW),
+            read(&mut s, &[2; 32], &data, "10.0.0.2"),
+            read(&mut s, &[9; 32], &data, "10.0.0.2"),
+            read(&mut s, &[1; 32], b"never stored", "10.0.0.2"),
+        ];
+        for (i, r) in refusals.iter().enumerate() {
+            assert_eq!(r.status(), MbxStatus::MbxUnauthorized, "case {i}");
+            assert_eq!(r.error, "no such chunk for this token", "case {i}");
+            assert!(r.chunk.is_empty(), "case {i}");
+        }
+
+        // The signed owner path is unchanged, and an unsigned read without an
+        // inbox ID is still refused.
+        assert_eq!(get(&mut s, &node, &mok, &data).chunk, data);
+        let bare = MbxGetChunk { chunk_id: id.to_vec(), ..Default::default() };
+        let r = s.mailbox(MailboxRequest { auth: None, op: Some(Op::GetChunk(bare)) }, None, NOW);
+        assert_eq!(r.status(), MbxStatus::MbxUnauthorized);
+
+        // A deleted chunk is gone for token readers too.
+        call(&mut s, &node, &mok, Op::DeleteChunks(MbxDeleteChunks { chunk_ids: vec![id.to_vec()] }));
+        assert_eq!(read(&mut s, &[1; 32], &data, "10.0.0.2").status(), MbxStatus::MbxUnauthorized);
+    }
+
+    #[test]
+    fn token_reads_are_rate_limited_per_inbox_and_per_address() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { token_reads_per_inbox_per_min: 3, token_reads_per_ip_per_min: 5, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let mok = MailboxKey::generate();
+        register_with_inbox(&mut s, &node, &mok, [1; 32]);
+        let data = vec![7u8; 100];
+        assert_eq!(put(&mut s, &[1; 32], &data, "10.0.0.1"), MbxStatus::MbxOk);
+
+        // Per inbox: 3 a minute, whichever address asks.
+        for from in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+            assert_eq!(read(&mut s, &[1; 32], &data, from).status(), MbxStatus::MbxOk);
+        }
+        assert_eq!(read(&mut s, &[1; 32], &data, "10.0.0.5").status(), MbxStatus::MbxRateLimited);
+
+        // Per address: spread over unknown inbox IDs, so only the address limit stops it.
+        for i in 10..15u8 {
+            assert_eq!(read(&mut s, &[i; 32], &data, "10.0.0.9").status(), MbxStatus::MbxUnauthorized);
+        }
+        assert_eq!(read(&mut s, &[20; 32], &data, "10.0.0.9").status(), MbxStatus::MbxRateLimited);
+        assert_eq!(read(&mut s, &[20; 32], &data, "10.0.0.8").status(), MbxStatus::MbxUnauthorized);
+
+        // The next window resets both.
+        let r = s.mailbox(read_req(&[1; 32], &[1; 32], &data), ip("10.0.0.9"), NOW + 60);
+        assert_eq!((r.status(), r.chunk), (MbxStatus::MbxOk, data));
+    }
+
+    #[test]
+    fn token_read_tables_stay_bounded() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { max_tracked: 50, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        for i in 0..500u32 {
+            let mut id = [0xEE; 32];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            let st = read(&mut s, &id, b"x", "10.0.0.1").status();
+            assert!(matches!(st, MbxStatus::MbxUnauthorized | MbxStatus::MbxRateLimited), "{st:?}");
+        }
+        assert!(s.token_reads.map.len() <= 50);
     }
 }

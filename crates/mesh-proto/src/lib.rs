@@ -30,6 +30,21 @@ pub mod availability {
     pub const INTERMITTENT: u32 = 2;
 }
 
+/// `ContactCard.features` bits (§5.5.2).
+pub mod card_features {
+    /// The app understands group chats (§5.5).
+    pub const GROUPS: u32 = 1;
+}
+
+/// `MailboxResponse.features` bits a node announces on Register.
+pub mod node_features {
+    /// `GetChunk` by read token over an inbox ID (§5.5.8).
+    pub const TOKEN_CHUNK_READ: u32 = 1;
+}
+
+/// Largest group, members included (D9).
+pub const MAX_GROUP_MEMBERS: usize = 50;
+
 /// libp2p protocol IDs (§6.1, §6.2).
 pub mod protocols {
     pub const KAD: &str = "/mesh/kad/1.0.0";
@@ -51,6 +66,7 @@ mod tests {
             message_id: vec![7; 16],
             sent_at_ms: 1_700_000_000_000,
             reply_to: None,
+            group: None,
             body: Some(payload::Body::Text(Text { body: "hi".into() })),
             padding: vec![],
         };

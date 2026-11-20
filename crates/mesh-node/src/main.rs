@@ -49,6 +49,12 @@ struct Args {
     /// Disk budget for envelopes and chunks of all accounts together, in GiB.
     #[arg(long, env = "MESH_NODE_STORAGE_GIB", default_value_t = 16)]
     storage_gib: u64,
+    /// Unsigned group chunk reads by token (§5.5.8) per inbox per minute.
+    #[arg(long, default_value_t = 600)]
+    token_reads_per_inbox: u32,
+    /// Unsigned group chunk reads by token per source address per minute.
+    #[arg(long, default_value_t = 1200)]
+    token_reads_per_ip: u32,
     /// Turn on the UnifiedPush wake sender: POST an empty body to an account's
     /// push endpoint when mail arrives, at most once a minute (§7.5).
     #[arg(long, env = "MESH_NODE_PUSH")]
@@ -83,6 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_chunk_bytes: args.chunk_quota_mib * 1024 * 1024,
         chunk_ttl: Duration::from_secs(args.chunk_ttl_days * 86_400),
         max_total_bytes: args.storage_gib * 1024 * 1024 * 1024,
+        token_reads_per_inbox_per_min: args.token_reads_per_inbox,
+        token_reads_per_ip_per_min: args.token_reads_per_ip,
         ..Quotas::default()
     };
     let push = PushPolicy { enabled: args.push && !args.no_mailbox, allow_local: args.push_allow_local, ..PushPolicy::default() };

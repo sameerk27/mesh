@@ -24,6 +24,21 @@ fn check_len(bytes: &[u8], what: &'static str) -> Result<()> {
 
 /// Structural checks that apply to every card, signed or not.
 fn validate(card: &ContactCard) -> Result<()> {
+    validate_fields(card)?;
+    check_len(&card.locator_secret, "locator_secret")
+}
+
+/// A group card (§5.5.2): a contact card with no locator secret.
+pub(crate) fn validate_group_card(card: &ContactCard) -> Result<()> {
+    validate_fields(card)?;
+    if card.locator_secret.is_empty() {
+        Ok(())
+    } else {
+        Err(CryptoError::Malformed("group card carries a locator secret"))
+    }
+}
+
+fn validate_fields(card: &ContactCard) -> Result<()> {
     if card.version != PROTOCOL_VERSION {
         return Err(CryptoError::UnsupportedVersion(card.version));
     }
@@ -32,7 +47,6 @@ fn validate(card: &ContactCard) -> Result<()> {
     check_len(&card.olm_curve25519, "olm_curve25519")?;
     check_len(&card.olm_ed25519, "olm_ed25519")?;
     check_len(&card.fallback_key, "fallback_key")?;
-    check_len(&card.locator_secret, "locator_secret")?;
     if card.display_name.len() > MAX_DISPLAY_NAME {
         return Err(CryptoError::Malformed("display_name too long"));
     }
@@ -107,6 +121,7 @@ mod tests {
                 availability: 0,
             }],
             issued_at: 1_700_000_000,
+            features: 0,
         }
     }
 

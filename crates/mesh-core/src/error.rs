@@ -26,6 +26,22 @@ pub enum CoreError {
     NotMedia,
     #[error("push endpoint must be an http(s) URL of at most 2048 bytes")]
     BadPushEndpoint,
+    #[error("no such group")]
+    NoSuchGroup,
+    #[error("you are not in this group")]
+    NotInGroup,
+    #[error("only a group admin can do that")]
+    NotGroupAdmin,
+    #[error("this contact's app does not support groups")]
+    NoGroupSupport,
+    #[error("a group has at most {} members", mesh_proto::MAX_GROUP_MEMBERS)]
+    GroupFull,
+    #[error("group name is longer than 64 bytes")]
+    GroupNameTooLong,
+    #[error("nobody else is in this group yet")]
+    GroupEmpty,
+    #[error("not a member of this group")]
+    NoSuchMember,
     #[error("file: {0}")]
     Io(#[from] std::io::Error),
     #[error("envelope rejected: {0}")]

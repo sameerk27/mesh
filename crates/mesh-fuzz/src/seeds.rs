@@ -18,6 +18,7 @@ fn payload() -> Payload {
         message_id: vec![1; 16],
         sent_at_ms: 1_700_000_000_000,
         reply_to: None,
+        group: None,
         body: Some(payload::Body::Text(Text { body: "hello, fuzzer".into() })),
         padding: vec![],
     }
@@ -45,6 +46,7 @@ fn card() -> SignedContactCard {
             availability: 1,
         }],
         display_name: "Alice".into(),
+        features: 0,
     };
     mesh_crypto::sign_card(&f.ik, &c).expect("sign card")
 }
@@ -76,7 +78,7 @@ pub fn for_target(name: &str) -> Vec<Vec<u8>> {
                 tagged(9, &ChunkRequest { chunk_id: vec![3; 32] }),
                 tagged(10, &ChunkResponse { found: true, data: vec![4; 100] }),
                 tagged(11, &mbx),
-                tagged(12, &MailboxResponse { status: 0, items: vec![item], more: true, ..Default::default() }),
+                tagged(12, &MailboxResponse { status: 0, items: vec![item], more: true, features: 1, ..Default::default() }),
                 tagged(13, &KeysRequest { auth: None, op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: vec![1; 32] })) }),
                 tagged(14, &KeysResponse { one_time_key: Some(otk.clone()), fallback: Some(ku.clone()), ..Default::default() }),
                 tagged(15, &ku),

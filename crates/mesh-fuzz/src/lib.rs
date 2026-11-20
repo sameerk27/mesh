@@ -117,6 +117,11 @@ pub fn envelope_open(data: &[u8]) {
             let mut s = OlmSession::from_pickle(&f.bob_session, &PICKLE_KEY).expect("fixture pickle");
             s.decrypt(kind, &ct).ok()
         }
+        // A Megolm group message (§5.5.6): only the GroupCiphertext framing is parsed here.
+        MessageType::Group => {
+            let _ = <mesh_proto::GroupCiphertext as mesh_proto::Message>::decode(ct.as_slice());
+            None
+        }
     };
     if let Some(p) = plaintext {
         let _ = mesh_crypto::unpad_payload(&p);

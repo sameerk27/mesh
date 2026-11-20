@@ -8,6 +8,7 @@
 mod backup;
 mod card;
 mod error;
+mod group;
 mod identity;
 mod locator;
 mod mailbox;
@@ -28,6 +29,11 @@ pub use card::{
     verify_card,
 };
 pub use error::{CryptoError, Result};
+pub use group::{
+    GROUP_CARD_CONTEXT, GROUP_COMMIT_CONTEXT, GROUP_ID_LEN, GROUP_STATE_CONTEXT, MAX_GROUP_NAME, MegolmInbound,
+    MegolmOutbound, commit_hash, group_id_of, new_group_id, sign_commit, sign_group_card, state_hash, verify_commit,
+    verify_group_card,
+};
 pub use identity::{
     DEVICE_CERT_CONTEXT, DeviceKey, FALLBACK_KEY_CONTEXT, IdentityKey, MailboxKey, certify_device,
     sign_key_update, verify, verify_device_certificate, verify_key_update,
@@ -37,8 +43,9 @@ pub use locator::{
     locator_record_key, open_locator, seal_locator, sign_locator, verify_locator,
 };
 pub use mailbox::{
-    MAILBOX_CONTEXT, MAILBOX_SKEW_SECS, ONE_TIME_KEY_CONTEXT, chunk_deposit_token, sign_mailbox_request,
-    sign_one_time_key, verify_chunk_deposit_token, verify_mailbox_request, verify_one_time_key,
+    CHUNK_READ_CONTEXT, MAILBOX_CONTEXT, MAILBOX_SKEW_SECS, ONE_TIME_KEY_CONTEXT, chunk_deposit_token,
+    chunk_read_token, sign_mailbox_request, sign_one_time_key, verify_chunk_deposit_token, verify_chunk_read_token,
+    verify_mailbox_request, verify_one_time_key,
 };
 pub use media::{
     CHUNK_SIZE, EncryptedMedia, chunk_count, chunk_id, decrypt_chunk, decrypt_media,

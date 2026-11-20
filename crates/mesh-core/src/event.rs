@@ -2,7 +2,7 @@
 //! (P4) drains one receiver into the Kotlin `EventListener` (§10.1).
 
 use mesh_proto::{MediaManifest, Message};
-use mesh_store::{ContactId, DeliveryStatus, MessageId, MessageKind, MessageRow, TransferState};
+use mesh_store::{ContactId, DeliveryStatus, GroupRef, MessageId, MessageKind, MessageRow, TransferState};
 
 use crate::{CoreError, Result};
 
@@ -11,6 +11,8 @@ use crate::{CoreError, Result};
 pub enum MessageBody {
     Text(String),
     Media(MediaManifest),
+    /// A group system line made on this device ("Alice added Bob", §5.5.4 step 8).
+    System(String),
 }
 
 /// Where a media message's bytes are (§8.3).
@@ -33,7 +35,14 @@ pub struct MediaStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageView {
     pub id: MessageId,
+    /// The other side of a 1:1 chat, or the author of an incoming group
+    /// message (a contact or group-peer row). 0 for our own group messages
+    /// and system lines.
     pub contact: ContactId,
+    /// Set for messages in a group conversation (§5.5).
+    pub group: Option<GroupRef>,
+    /// The author's display name, for incoming group messages.
+    pub sender_name: Option<String>,
     pub outgoing: bool,
     pub body: MessageBody,
     pub reply_to: Option<MessageId>,
@@ -53,10 +62,15 @@ impl TryFrom<MessageRow> for MessageView {
                 String::from_utf8(m.body).map_err(|_| CoreError::Rejected("stored text is not UTF-8"))?,
             ),
             MessageKind::Media => MessageBody::Media(MediaManifest::decode(m.body.as_slice())?),
+            MessageKind::System => MessageBody::System(
+                String::from_utf8(m.body).map_err(|_| CoreError::Rejected("stored text is not UTF-8"))?,
+            ),
         };
         Ok(Self {
             id: m.id,
-            contact: m.contact_id,
+            contact: m.contact_id.unwrap_or(0),
+            group: m.group,
+            sender_name: None,
             outgoing: m.outgoing,
             body,
             reply_to: m.reply_to,
@@ -71,14 +85,25 @@ impl TryFrom<MessageRow> for MessageView {
 /// Something the UI should react to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// A new incoming message from an accepted contact.
+    /// A new incoming message from an accepted contact, or in a group we
+    /// are in (then `group` is set).
     Message(Box<MessageView>),
-    /// An outgoing message changed status.
+    /// An outgoing message changed status. For our group messages `contact`
+    /// is 0 and `status` is the lowest over the members (§5.5.7); read the
+    /// message for its group, and [`crate::MeshCore::message_receipts`] for
+    /// each member.
     Status { id: MessageId, contact: ContactId, status: DeliveryStatus },
     /// Media transfer progress (§10.1 `on_transfer_progress`), in plaintext
     /// bytes. Sent while chunks move, throttled, and once more when the
     /// download or upload finishes or fails: then re-read the message.
+    /// `contact` is 0 for our own group media.
     Transfer { id: MessageId, contact: ContactId, done: u64, total: u64 },
     /// Someone we don't know sent their card (§4.2); accept or block.
     ContactRequest { contact: ContactId, display_name: String },
+    /// A contact invited us to a group (§5.5.4 step 3); show its members
+    /// with [`crate::MeshCore::group_members`], then accept or decline.
+    GroupInvite { group: GroupRef, name: String, invited_by: ContactId },
+    /// A group's roster, name, roles, our state in it or its out-of-sync
+    /// flag changed: re-read it.
+    GroupChanged { group: GroupRef },
 }

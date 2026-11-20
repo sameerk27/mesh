@@ -91,7 +91,7 @@ fn texts(core: &MeshCore, contact: ContactId, outgoing: bool) -> Vec<String> {
         .filter(|m| m.outgoing == outgoing)
         .map(|m| match m.body {
             MessageBody::Text(t) => t,
-            MessageBody::Media(_) => panic!("unexpected media"),
+            MessageBody::Media(_) | MessageBody::System(_) => panic!("unexpected media"),
         })
         .collect()
 }
@@ -111,7 +111,7 @@ fn all_at_least(core: &MeshCore, contact: ContactId, status: DeliveryStatus) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thousand_messages_each_way_no_loss_no_duplicates() {
     const N: usize = 1000;
-    let net = FakeNet::new(0xC0FFEE, Faults { drop: 0.20, lost_ack: 0.15 });
+    let net = FakeNet::new(0xC0FFEE, Faults { drop: 0.20, lost_ack: 0.15, reorder: 0.0 });
     let mut alice = Peer::mem(&net, "Alice");
     let mut bob = Peer::mem(&net, "Bob");
     let (bob_id, alice_id) = pair(&alice, &bob);

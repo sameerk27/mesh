@@ -11,9 +11,13 @@ use std::path::Path;
 
 use mesh_crypto::{CHUNK_SIZE, chunk_count, decrypt_chunk, encrypt_stream};
 use mesh_proto::{MailboxChunkRef, MediaManifest, Message, payload::Body};
-use mesh_store::{ChunkProgress, ContactId, ContactState, Db, DeliveryStatus, MediaRow, MessageId, MessageKind, MessageRow, TransferState};
+use mesh_store::{
+    ChunkProgress, ContactId, ContactState, Db, DeliveryStatus, GroupRef, GroupState, MediaRow, MessageId, MessageKind,
+    MessageRow, TransferState,
+};
 
-use crate::core::{State, card_of, enqueue, id16, now_ms, payload};
+use crate::core::{State, card_of, check_direct, enqueue, id16, now_ms, payload};
+use crate::groups::Cx;
 use crate::event::{Event, MediaStatus, MessageView};
 use crate::{CoreError, MeshCore, Result};
 
@@ -58,10 +62,15 @@ fn bytes_of(n: u32, total: u32, size: u64) -> u64 {
     if n >= total { size } else { (u64::from(n) * CHUNK_SIZE as u64).min(size) }
 }
 
-/// A message row as the UI sees it, with transfer state for media.
+/// A message row as the UI sees it, with transfer state for media and the
+/// author's name for incoming group messages.
 pub(crate) fn view(db: &Db<'_>, row: MessageRow) -> Result<MessageView> {
     let id = row.id;
+    let author = if row.group.is_some() && !row.outgoing { row.contact_id } else { None };
     let mut v = MessageView::try_from(row)?;
+    if let Some(c) = author {
+        v.sender_name = db.contact(c)?.map(|c| c.display_name);
+    }
     if let crate::MessageBody::Media(m) = &v.body
         && let Some(x) = db.media(&id)?
     {
@@ -121,18 +130,14 @@ impl MeshCore {
         let id = id16(&p.message_id, "message_id")?;
         {
             let mut st = self.inner.lock();
-            let State { store, me } = &mut *st;
+            let State { store, me, .. } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
             store.write(|db| {
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
-                match c.state {
-                    ContactState::Accepted => {}
-                    ContactState::Blocked => return Err(CoreError::ContactBlocked),
-                    ContactState::Request => return Err(CoreError::ContactNotAccepted),
-                }
+                check_direct(&c)?;
                 db.insert_message(&MessageRow {
                     id,
-                    contact_id: contact,
+                    contact_id: Some(contact),
                     outgoing: true,
                     kind: MessageKind::Media,
                     body: manifest.encode_to_vec(),
@@ -140,6 +145,7 @@ impl MeshCore {
                     sent_at_ms: p.sent_at_ms,
                     received_at_ms: None,
                     status: DeliveryStatus::Queued,
+                    group: None,
                 })?;
                 db.put_chunks(&id, &chunks)?;
                 db.insert_media(&id, TransferState::Done)?;
@@ -148,6 +154,73 @@ impl MeshCore {
         }
         self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         self.wake();
+        Ok(id)
+    }
+
+    /// Encrypt a prepared file once and send its manifest to a group
+    /// (§5.5.8). Members fetch the chunks from this device, or from our own
+    /// mailbox inboxes for the group, which the manifest lists as sources:
+    /// when a copy goes through a mailbox we upload each chunk once, there.
+    /// Blocking: call off the UI thread.
+    pub fn send_group_media(&self, group: GroupRef, path: &Path, mime: &str, meta: MediaMeta) -> Result<MessageId> {
+        if meta.thumbnail.len() > MAX_THUMBNAIL {
+            return Err(CoreError::Rejected("thumbnail larger than 8 KiB"));
+        }
+        let file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        if size > MAX_MEDIA_BYTES {
+            return Err(CoreError::MediaTooLarge);
+        }
+        let sources = {
+            let st = self.inner.lock();
+            let db = st.store.db();
+            let g = db.group(group)?.ok_or(CoreError::NoSuchGroup)?;
+            if g.state != GroupState::Joined {
+                return Err(CoreError::NotInGroup);
+            }
+            let nodes = db.nodes()?;
+            db.group_inboxes(group)?
+                .into_iter()
+                .filter_map(|(inbox, node)| {
+                    nodes
+                        .iter()
+                        .find(|n| n.id == node)
+                        .map(|n| MailboxChunkRef { node_addrs: vec![n.addr.clone()], inbox_id: inbox.to_vec() })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut chunks = Vec::with_capacity(chunk_count(size) as usize);
+        let mut manifest = encrypt_stream(BufReader::new(file), size, mime, |id, ct| {
+            chunks.push((id, ct));
+            Ok(())
+        })?;
+        manifest.width = meta.width;
+        manifest.height = meta.height;
+        manifest.duration_ms = meta.duration_ms;
+        manifest.thumbnail = meta.thumbnail;
+        manifest.sources = sources;
+
+        let p = payload(Body::Media(manifest.clone()), None);
+        let mut events = Vec::new();
+        let id = {
+            let mut st = self.inner.lock();
+            let State { store, me, groups } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            store.write(|db| {
+                let id = Cx::new(db, me, groups, &mut events).send_message(
+                    group,
+                    p,
+                    MessageKind::Media,
+                    manifest.encode_to_vec(),
+                )?;
+                db.put_chunks(&id, &chunks)?;
+                db.insert_media(&id, TransferState::Done)?;
+                Ok::<_, CoreError>(id)
+            })?
+        };
+        self.after(events);
+        self.emit(Event::Status { id, contact: 0, status: DeliveryStatus::Queued });
         Ok(id)
     }
 
@@ -219,12 +292,23 @@ impl MeshCore {
         let db = st.store.db();
         let mut jobs = Vec::new();
         for row in db.media_due(now_ms())? {
-            // Nothing moves for contacts we haven't accepted or have blocked.
-            let accepted = db.contact(row.contact_id)?.is_some_and(|c| c.state == ContactState::Accepted);
-            if !accepted {
+            let Some(m) = db.message(&row.message_id)? else { continue };
+            // Nothing moves for contacts we haven't accepted or have blocked;
+            // in a group, for authors we blocked or groups we're not in.
+            let contact = match row.contact_id {
+                Some(c) => db.contact(c)?,
+                None => None,
+            };
+            let allowed = match m.group {
+                Some(g) => {
+                    db.group(g)?.is_some_and(|g| g.state == GroupState::Joined)
+                        && contact.is_none_or(|c| c.state != ContactState::Blocked)
+                }
+                None => contact.is_some_and(|c| c.state == ContactState::Accepted),
+            };
+            if !allowed {
                 continue;
             }
-            let Some(m) = db.message(&row.message_id)? else { continue };
             jobs.push(Job { row, manifest: MediaManifest::decode(m.body.as_slice())? });
         }
         Ok((jobs, db.media_next_due()?))
@@ -274,8 +358,9 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().account_for_inbox(inbox_id)?)
     }
 
-    pub(crate) fn emit_transfer(&self, id: MessageId, contact: ContactId, done: u64, total: u64) {
-        self.emit(Event::Transfer { id, contact, done, total });
+    /// `contact` is `None` for our own group media (reported as 0).
+    pub(crate) fn emit_transfer(&self, id: MessageId, contact: Option<ContactId>, done: u64, total: u64) {
+        self.emit(Event::Transfer { id, contact: contact.unwrap_or(0), done, total });
     }
 
     /// Wait until media transfers may have changed.

@@ -2,8 +2,9 @@
 //!
 //! - **Download** (incoming, once requested): fetch missing chunks from the
 //!   sender's device over `/mesh/chunk`, then from the mailbox chunk stores
-//!   named in the manifest's `sources`. Afterwards the mailbox copies are
-//!   deleted.
+//!   named in the manifest's `sources`: our own inboxes with our mailbox key,
+//!   a group sender's inboxes with a read token (§5.5.8). Afterwards the
+//!   copies in our own mailboxes are deleted.
 //! - **Upload** (outgoing, when the manifest went through a mailbox or a
 //!   relay): `PutChunk` every chunk into the recipient's mailbox, authorised
 //!   by its deposit token.
@@ -19,11 +20,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_crypto::{MailboxKey, chunk_deposit_token, decrypt_chunk};
+use mesh_crypto::{MailboxKey, chunk_deposit_token, chunk_read_token, decrypt_chunk};
 use mesh_net::mailbox::signed_mailbox_request;
 use mesh_net::{Multiaddr, PeerId, peer_of};
 use mesh_proto::{ChunkRequest, MailboxRequest, MbxDeleteChunks, MbxGetChunk, MbxPutChunk, MbxStatus, mailbox_request};
-use mesh_store::{MessageId, TransferState};
+use mesh_store::{ContactId, MessageId, TransferState};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -142,7 +143,7 @@ async fn run_job(s: &Shared, job: Job) {
 struct Progress<'a> {
     s: &'a Shared,
     id: MessageId,
-    contact: i64,
+    contact: Option<ContactId>,
     total_chunks: u32,
     size: u64,
     done: u32,
@@ -271,9 +272,10 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
 
     // 1. Direct from the sender's device.
     if !missing.is_empty() {
-        let peer = match s.core.contact_route(job.row.contact_id) {
-            Ok(route) => s.transport.connect(&route).await,
-            Err(_) => None,
+        // A group peer has no locator secret: only an open connection works (D10).
+        let peer = match job.row.contact_id.map(|c| s.core.contact_route(c)) {
+            Some(Ok(route)) => s.transport.connect(&route).await,
+            _ => None,
         };
         if let Some((peer, _relayed)) = peer {
             let net = s.net.clone();
@@ -298,20 +300,49 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
         }
     }
 
-    // 2. The mailbox chunk stores the sender uploaded to (our own inboxes).
+    // 2. The mailbox chunk stores the sender uploaded to: our own inboxes
+    // (1:1), read with our mailbox key, or the sender's own inboxes for a
+    // group, read with a token (§5.5.8).
     for src in &m.sources {
         if missing.is_empty() {
             break;
         }
-        let Ok(Some((addr, mok))) = s.core.account_for_inbox(&src.inbox_id) else { continue };
+        let ours = match s.core.account_for_inbox(&src.inbox_id) {
+            Ok(Some((addr, mok))) => Some((addr, Arc::new(MailboxKey::from_secret_bytes(&mok)))),
+            Ok(None) => None,
+            Err(_) => continue,
+        };
+        let addr = match &ours {
+            Some((addr, _)) => addr.clone(),
+            None => match src.node_addrs.first() {
+                Some(a) => a.clone(),
+                None => continue,
+            },
+        };
         let Some((node, addr)) = node_of(&addr) else { continue };
-        let mok = Arc::new(MailboxKey::from_secret_bytes(&mok));
+        let mok = ours.map(|(_, k)| k);
+        let inbox = src.inbox_id.clone();
         let net = s.net.clone();
         let fetch = move |cid: [u8; 32]| {
-            let (net, mok, addr) = (net.clone(), mok.clone(), addr.clone());
+            let (net, mok, addr, inbox) = (net.clone(), mok.clone(), addr.clone(), inbox.clone());
             async move {
-                let op = mailbox_request::Op::GetChunk(MbxGetChunk { chunk_id: cid.to_vec() });
-                let req = signed_mailbox_request(&mok, &node, op, unix_now());
+                let req = match &mok {
+                    Some(mok) => {
+                        let op = mailbox_request::Op::GetChunk(MbxGetChunk {
+                            chunk_id: cid.to_vec(),
+                            ..Default::default()
+                        });
+                        signed_mailbox_request(mok, &node, op, unix_now())
+                    }
+                    None => MailboxRequest {
+                        auth: None,
+                        op: Some(mailbox_request::Op::GetChunk(MbxGetChunk {
+                            chunk_id: cid.to_vec(),
+                            token: chunk_read_token(&inbox, &cid).to_vec(),
+                            inbox_id: inbox,
+                        })),
+                    },
+                };
                 match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
                     Ok(Ok(r)) if r.status() == MbxStatus::MbxOk && !r.chunk.is_empty() => Got::Data(r.chunk),
                     Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => Got::Missing,
