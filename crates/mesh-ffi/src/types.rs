@@ -1,8 +1,10 @@
 //! Records and enums that cross the FFI boundary, and their conversions.
 
 use mesh_core::{
-    ContactRow, ContactState, CoreError, DeliveryStatus, MediaStatus, MessageBody, MessageId, MessageView, Path, TransferState,
+    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaStatus,
+    MessageBody, MessageId, MessageView, Path, TransferState,
 };
+use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
 
 /// Errors Kotlin sees. `msg` is a human-readable English reason.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -40,7 +42,7 @@ impl From<CoreError> for MeshError {
         match e {
             CoreError::NoIdentity => Self::NoIdentity { msg },
             CoreError::NoMailboxNode => Self::NoNode { msg },
-            CoreError::NoSuchContact => Self::NotFound { msg },
+            CoreError::NoSuchContact | CoreError::NoSuchGroup | CoreError::NoSuchMember => Self::NotFound { msg },
             CoreError::Store(_) | CoreError::Io(_) => Self::Storage { msg },
             CoreError::NotMedia => Self::NotFound { msg },
             CoreError::Net(_) => Self::Network { msg },
@@ -53,6 +55,12 @@ impl From<CoreError> for MeshError {
             | CoreError::MediaIncomplete
             | CoreError::BadPushEndpoint
             | CoreError::Rejected(_)
+            | CoreError::NotInGroup
+            | CoreError::NotGroupAdmin
+            | CoreError::NoGroupSupport
+            | CoreError::GroupFull
+            | CoreError::GroupNameTooLong
+            | CoreError::GroupEmpty
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },
         }
@@ -92,6 +100,8 @@ pub enum ContactStatus {
     Request,
     Accepted,
     Blocked,
+    /// Not a contact: someone we only share a group with (§5.5.2).
+    GroupPeer,
 }
 
 impl From<ContactState> for ContactStatus {
@@ -100,6 +110,7 @@ impl From<ContactState> for ContactStatus {
             ContactState::Request => Self::Request,
             ContactState::Accepted => Self::Accepted,
             ContactState::Blocked => Self::Blocked,
+            ContactState::GroupPeer => Self::GroupPeer,
         }
     }
 }
@@ -132,6 +143,16 @@ pub struct ContactItem {
     pub verified: bool,
     /// Unix seconds.
     pub added_at: u64,
+    /// Their app understands groups (`ContactCard.features`), so they can be
+    /// invited (§5.5.2).
+    pub supports_groups: bool,
+}
+
+fn supports_groups(card: &[u8]) -> bool {
+    SignedContactCard::decode(card)
+        .ok()
+        .and_then(|s| ContactCard::decode(s.card.as_slice()).ok())
+        .is_some_and(|c| c.features & card_features::GROUPS != 0)
 }
 
 impl From<&ContactRow> for ContactItem {
@@ -143,6 +164,7 @@ impl From<&ContactRow> for ContactItem {
             status: c.state.into(),
             verified: c.verified,
             added_at: c.card_issued_at.max(c.added_at),
+            supports_groups: supports_groups(&c.card),
         }
     }
 }
@@ -193,10 +215,18 @@ pub struct MediaItem {
 pub struct MessageItem {
     /// 32 lowercase hex characters.
     pub id: String,
+    /// The other side of a 1:1 chat, or the author of an incoming group
+    /// message. 0 for our own group messages and system lines.
     pub contact: i64,
     pub outgoing: bool,
-    /// `None` for media.
+    /// `None` for media. For a system line, the line itself.
     pub text: Option<String>,
+    /// The group this message belongs to, if any (§5.5).
+    pub group: Option<i64>,
+    /// The author's name, for incoming group messages.
+    pub sender_name: Option<String>,
+    /// A group system line ("Alice added Bob"), shown centred.
+    pub is_system: bool,
     pub is_media: bool,
     pub media: Option<MediaItem>,
     pub sent_at_ms: u64,
@@ -207,7 +237,7 @@ pub struct MessageItem {
 impl From<&MessageView> for MessageItem {
     fn from(m: &MessageView) -> Self {
         let (text, media) = match &m.body {
-            MessageBody::Text(t) => (Some(t.clone()), None),
+            MessageBody::Text(t) | MessageBody::System(t) => (Some(t.clone()), None),
             MessageBody::Media(x) => {
                 let st = m.media.unwrap_or(MediaStatus {
                     download: TransferState::Idle,
@@ -236,6 +266,9 @@ impl From<&MessageView> for MessageItem {
             contact: m.contact,
             outgoing: m.outgoing,
             text,
+            group: m.group,
+            sender_name: m.sender_name.clone(),
+            is_system: matches!(m.body, MessageBody::System(_)),
             is_media: media.is_some(),
             media,
             sent_at_ms: m.sent_at_ms,
@@ -243,6 +276,122 @@ impl From<&MessageView> for MessageItem {
             status: m.status.into(),
         }
     }
+}
+
+/// Our standing in a group (§5.5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupStatus {
+    /// Invited: show the invite, then accept or decline.
+    Invited,
+    /// Accepted; waiting for the admin to add us.
+    Joining,
+    Joined,
+    Left,
+    Removed,
+    Declined,
+}
+
+impl From<GroupState> for GroupStatus {
+    fn from(s: GroupState) -> Self {
+        match s {
+            GroupState::Invited => Self::Invited,
+            GroupState::Joining => Self::Joining,
+            GroupState::Joined => Self::Joined,
+            GroupState::Left => Self::Left,
+            GroupState::Removed => Self::Removed,
+            GroupState::Declined => Self::Declined,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MemberRole {
+    Member,
+    Admin,
+}
+
+impl From<GroupRole> for MemberRole {
+    fn from(r: GroupRole) -> Self {
+        if r == GroupRole::Admin { Self::Admin } else { Self::Member }
+    }
+}
+
+impl From<MemberRole> for GroupRole {
+    fn from(r: MemberRole) -> Self {
+        match r {
+            MemberRole::Member => GroupRole::Member,
+            MemberRole::Admin => GroupRole::Admin,
+        }
+    }
+}
+
+/// A group, for the chats list and the group info screen.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GroupItem {
+    pub id: i64,
+    pub name: String,
+    pub status: GroupStatus,
+    /// Our role; `None` while we aren't a member.
+    pub my_role: Option<MemberRole>,
+    pub member_count: u32,
+    pub muted: bool,
+    /// Members disagree about who is in the group (§5.5.3).
+    pub out_of_sync: bool,
+    pub invited_by: Option<i64>,
+    pub unread: u32,
+    pub last: Option<MessageItem>,
+}
+
+impl From<&GroupView> for GroupItem {
+    fn from(g: &GroupView) -> Self {
+        Self {
+            id: g.id,
+            name: g.name.clone(),
+            status: g.state.into(),
+            my_role: g.role.map(Into::into),
+            member_count: g.member_count,
+            muted: g.muted,
+            out_of_sync: g.out_of_sync,
+            invited_by: g.invited_by,
+            unread: g.unread,
+            last: g.last_message.as_ref().map(MessageItem::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GroupMemberItem {
+    /// 64 lowercase hex characters; pass back to remove or change role.
+    pub identity_key: String,
+    pub short_id: String,
+    pub contact: Option<i64>,
+    pub display_name: String,
+    pub role: MemberRole,
+    /// An accepted contact; otherwise show "not a contact" (unless `is_me`).
+    pub is_contact: bool,
+    pub is_me: bool,
+}
+
+impl From<&GroupMemberView> for GroupMemberItem {
+    fn from(m: &GroupMemberView) -> Self {
+        Self {
+            identity_key: hex(&m.identity_key),
+            short_id: short_id(&m.identity_key),
+            contact: m.contact,
+            display_name: m.display_name.clone(),
+            role: m.role.into(),
+            is_contact: m.is_contact,
+            is_me: m.is_me,
+        }
+    }
+}
+
+/// One member's status for one of our group messages (the info sheet).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MemberReceipt {
+    pub contact: i64,
+    pub display_name: String,
+    pub status: MessageStatus,
 }
 
 /// One row of the chats list (screen 2).
@@ -450,6 +599,19 @@ pub struct PushStatus {
 
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A 32-byte identity key from 64 hex characters.
+pub(crate) fn parse_identity_key(s: &str) -> Result<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 || !s.is_ascii() {
+        return Err(MeshError::invalid("identity key must be 64 hex characters"));
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| MeshError::invalid("identity key is not hex"))?;
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_message_id(s: &str) -> Result<MessageId> {

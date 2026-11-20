@@ -48,6 +48,11 @@ pub trait EventListener: Send + Sync {
     /// Events were dropped (the listener fell behind) or the session
     /// restarted: reload whatever is on screen.
     fn on_resync(&self);
+    /// A contact invited us to a group (§5.5.4): show the invite with its
+    /// members (`group_members`), then accept or decline.
+    fn on_group_invite(&self, group: i64, name: String, invited_by: i64);
+    /// A group's members, name, roles or our standing in it changed: reload it.
+    fn on_group_changed(&self, group: i64);
 }
 
 enum Session {
@@ -250,6 +255,8 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::Status { id, contact, status } => l.on_status(hex(&id), contact, status.into()),
         Event::ContactRequest { contact, display_name } => l.on_contact_request(contact, display_name),
         Event::Transfer { id, contact, done, total } => l.on_transfer_progress(hex(&id), contact, done, total),
+        Event::GroupInvite { group, name, invited_by } => l.on_group_invite(group, name, invited_by),
+        Event::GroupChanged { group } => l.on_group_changed(group),
     }
 }
 
@@ -997,6 +1004,141 @@ impl MeshClient {
         let id = parse_message_id(&message_id)?;
         self.core(|c| c.mark_read(contact, id))
     }
+
+    // ───────────── groups (§5.5) ─────────────
+
+    /// Every group we are in or invited to, newest activity first.
+    pub fn groups(&self) -> Result<Vec<GroupItem>> {
+        let mut out: Vec<GroupItem> = self.core(|c| c.groups())?.iter().map(GroupItem::from).collect();
+        out.sort_by_key(|g| std::cmp::Reverse(g.last.as_ref().map_or(0, |m| m.sent_at_ms)));
+        Ok(out)
+    }
+
+    pub fn group(&self, group: i64) -> Result<GroupItem> {
+        self.core(|c| c.group(group)).map(|g| GroupItem::from(&g))
+    }
+
+    /// The roster, also for an invite we haven't answered yet.
+    pub fn group_members(&self, group: i64) -> Result<Vec<GroupMemberItem>> {
+        self.core(|c| c.group_members(group)).map(|v| v.iter().map(GroupMemberItem::from).collect())
+    }
+
+    /// Make a group and invite `members` (accepted contacts whose app
+    /// supports groups). Returns the new group's id.
+    pub fn create_group(&self, name: String, members: Vec<i64>) -> Result<i64> {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(MeshError::invalid("group name is empty"));
+        }
+        self.core(|c| c.create_group(&name, &members))
+    }
+
+    pub fn invite_to_group(&self, group: i64, members: Vec<i64>) -> Result<()> {
+        self.core(|c| c.invite_to_group(group, &members))
+    }
+
+    pub fn accept_group_invite(&self, group: i64) -> Result<()> {
+        self.core(|c| c.accept_group_invite(group))
+    }
+
+    pub fn decline_group_invite(&self, group: i64) -> Result<()> {
+        self.core(|c| c.decline_group_invite(group))
+    }
+
+    pub fn leave_group(&self, group: i64) -> Result<()> {
+        self.core(|c| c.leave_group(group))
+    }
+
+    /// Admins only. `identity_key` as in `GroupMemberItem`.
+    pub fn remove_group_member(&self, group: i64, identity_key: String) -> Result<()> {
+        let ik = parse_identity_key(&identity_key)?;
+        self.core(|c| c.remove_group_member(group, &ik))
+    }
+
+    /// Admins only.
+    pub fn set_group_role(&self, group: i64, identity_key: String, role: MemberRole) -> Result<()> {
+        let ik = parse_identity_key(&identity_key)?;
+        self.core(|c| c.set_group_role(group, &ik, role.into()))
+    }
+
+    pub fn rename_group(&self, group: i64, name: String) -> Result<()> {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(MeshError::invalid("group name is empty"));
+        }
+        self.core(|c| c.rename_group(group, &name))
+    }
+
+    pub fn set_group_muted(&self, group: i64, muted: bool) -> Result<()> {
+        self.core(|c| c.set_group_muted(group, muted))
+    }
+
+    pub fn group_messages(&self, group: i64) -> Result<Vec<MessageItem>> {
+        self.core(|c| c.group_messages(group)).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    pub fn send_group_text(&self, group: i64, text: String) -> Result<MessageItem> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(MeshError::invalid("message is empty"));
+        }
+        self.core(|c| {
+            let id = c.send_group_text(group, text, None)?;
+            c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
+        })
+    }
+
+    /// Like `send_media`, to everyone in a group.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_media(
+        &self,
+        group: i64,
+        path: String,
+        mime: String,
+        width: u32,
+        height: u32,
+        duration_ms: u32,
+        thumbnail: Vec<u8>,
+    ) -> Result<MessageItem> {
+        self.run(move |s| async move {
+            let session = s.session()?;
+            tokio::task::spawn_blocking(move || {
+                let core = session.core();
+                let meta = MediaMeta { width, height, duration_ms, thumbnail };
+                let id = core.send_group_media(group, std::path::Path::new(&path), &mime, meta)?;
+                let m = core.message(&id)?.ok_or(CoreError::Rejected("message vanished"))?;
+                Ok(MessageItem::from(&m))
+            })
+            .await
+            .map_err(|e| MeshError::internal(e.to_string()))?
+        })
+        .await
+    }
+
+    /// Mark every incoming message in a group read; receipts go to each author.
+    pub fn mark_group_read(&self, group: i64) -> Result<()> {
+        self.core(|c| {
+            let last_in = c.group_messages(group)?.into_iter().rev().find(|m| !m.outgoing && m.contact != 0);
+            match last_in {
+                Some(m) if m.status != mesh_core::DeliveryStatus::Read => c.mark_group_read(group, m.id),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// Each member's status for one of our group messages (the info sheet).
+    pub fn message_receipts(&self, message_id: String) -> Result<Vec<MemberReceipt>> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| {
+            c.message_receipts(&id)?
+                .into_iter()
+                .map(|(contact, status)| {
+                    let display_name = c.contact(contact).map(|r| r.display_name).unwrap_or_default();
+                    Ok(MemberReceipt { contact, display_name, status: status.into() })
+                })
+                .collect()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1021,6 +1163,12 @@ mod tests {
         }
         fn on_transfer_progress(&self, _: String, _: i64, done: u64, total: u64) {
             self.log.lock().unwrap().push(format!("transfer {done}/{total}"));
+        }
+        fn on_group_invite(&self, _: i64, name: String, _: i64) {
+            self.log.lock().unwrap().push(format!("group invite {name}"));
+        }
+        fn on_group_changed(&self, group: i64) {
+            self.log.lock().unwrap().push(format!("group changed {group}"));
         }
         fn on_resync(&self) {
             self.log.lock().unwrap().push("resync".into());
@@ -1189,5 +1337,39 @@ mod tests {
         a.block_contact(bob.id).unwrap();
         assert_eq!(a.contact(bob.id).unwrap().status, ContactStatus::Blocked);
         assert!(a.chats().unwrap().is_empty());
+    }
+
+    /// The group calls work offline: create, list, roster, input checks (§5.5).
+    #[test]
+    fn create_a_group_offline() {
+        let node = "/ip4/127.0.0.1/udp/9/quic-v1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = MeshClient::open(da.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        let b = MeshClient::open(db.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        for (c, name) in [(&a, "Alice"), (&b, "Bob")] {
+            c.core(|core| core.create_identity(name)).unwrap();
+            c.core(|core| core.add_node(node)).unwrap();
+        }
+        let bob = block(a.add_contact(block(b.my_card()).unwrap(), true)).unwrap();
+        assert!(bob.supports_groups, "this build's cards announce groups");
+
+        assert!(matches!(a.create_group("  ".into(), vec![bob.id]), Err(MeshError::InvalidInput { .. })));
+        let g = a.create_group("Hikers".into(), vec![bob.id]).unwrap();
+        let item = a.group(g).unwrap();
+        assert_eq!((item.name.as_str(), item.status, item.my_role), ("Hikers", GroupStatus::Joined, Some(MemberRole::Admin)));
+        assert_eq!(a.groups().unwrap().len(), 1);
+        // Bob is only invited until he accepts: the roster is just us.
+        let members = a.group_members(g).unwrap();
+        assert_eq!(members.len(), 1);
+        assert!(members[0].is_me && members[0].role == MemberRole::Admin);
+        // Nobody else is in it yet, so there is no one to send to.
+        assert!(a.send_group_text(g, "hi".into()).is_err());
+        assert!(a.send_group_text(g, "  ".into()).is_err());
+        assert!(matches!(a.group(9999), Err(MeshError::NotFound { .. })));
+        assert!(matches!(a.remove_group_member(g, "zz".into()), Err(MeshError::InvalidInput { .. })));
+        assert!(a.contacts().unwrap().iter().all(|c| c.status != ContactStatus::GroupPeer));
+        a.set_group_muted(g, true).unwrap();
+        assert!(a.group(g).unwrap().muted);
+        a.mark_group_read(g).unwrap();
     }
 }
