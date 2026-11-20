@@ -48,7 +48,14 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NodeRole
+import org.mesh.android.core.groupKey
 import org.mesh.android.ui.screens.AddContactScreen
+import org.mesh.android.ui.screens.AddGroupMembersScreen
+import org.mesh.android.ui.screens.GroupConversationScreen
+import org.mesh.android.ui.screens.GroupInfoScreen
+import org.mesh.android.ui.screens.GroupInviteScreen
+import org.mesh.android.ui.screens.NewGroupScreen
+import org.mesh.ffi.GroupStatus
 import org.mesh.android.ui.screens.ChatsScreen
 import org.mesh.android.ui.screens.ContactInfoScreen
 import org.mesh.android.ui.screens.ContactsScreen
@@ -83,6 +90,13 @@ object Routes {
     fun safety(id: Long) = "safety/$id"
     fun scan(mode: ScanMode, contact: Long = 0) = "scan/${mode.name}/$contact"
     fun media(contact: Long, message: String) = "media/$contact/$message"
+    const val NEW_GROUP = "new-group"
+    fun group(id: Long) = "group/$id"
+    fun groupInfo(id: Long) = "group-info/$id"
+    fun groupInvite(id: Long) = "group-invite/$id"
+    fun groupAdd(id: Long) = "group-add/$id"
+    /** The media viewer for a group message: groups use negative ids there. */
+    fun groupMedia(group: Long, message: String) = "media/${-group}/$message"
 }
 
 /** Load something from the core and reload it on every core event. */
@@ -112,6 +126,14 @@ fun MeshNav(repo: MeshRepository) {
         val id = pending ?: return@LaunchedEffect
         repo.chatShown()
         if (repo.me.value == null) return@LaunchedEffect
+        if (id < 0) {
+            // A group (negative key, see groupKey).
+            val g = runCatching { repo.io { group(-id) } }.getOrNull() ?: return@LaunchedEffect
+            nav.navigate(if (g.status == GroupStatus.INVITED) Routes.groupInvite(g.id) else Routes.group(g.id)) {
+                launchSingleTop = true
+            }
+            return@LaunchedEffect
+        }
         val c = runCatching { repo.io { contact(id) } }.getOrNull() ?: return@LaunchedEffect
         nav.navigate(if (c.status == ContactStatus.REQUEST) Routes.request(id) else Routes.chat(id)) {
             launchSingleTop = true
@@ -138,6 +160,18 @@ fun MeshNav(repo: MeshRepository) {
             }
             ConversationScreen(repo, nav, id)
         }
+        composable(Routes.NEW_GROUP) { NewGroupScreen(repo, nav) }
+        composable("group/{id}", idArg) {
+            val id = it.arguments!!.getLong("id")
+            DisposableEffect(id) {
+                repo.chatOpened(groupKey(id))
+                onDispose { repo.chatClosed(groupKey(id)) }
+            }
+            GroupConversationScreen(repo, nav, id)
+        }
+        composable("group-info/{id}", idArg) { GroupInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("group-invite/{id}", idArg) { GroupInviteScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("group-add/{id}", idArg) { AddGroupMembersScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable(Routes.SETTINGS) { SettingsScreen(repo, nav) }
         composable(Routes.NODE_SETUP) { NodeSetupScreen(repo, nav) }
         composable(Routes.NODE_STATUS) { NodeStatusScreen(repo, nav) }

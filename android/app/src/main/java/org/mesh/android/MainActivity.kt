@@ -70,8 +70,9 @@ class MainActivity : ComponentActivity() {
 
     /** A notification tap carries the chat to open. */
     private fun openFrom(intent: Intent?) {
-        val contact = intent?.getLongExtra(EXTRA_CONTACT, -1L) ?: -1L
-        if (contact >= 0) repo.openChatLater(contact)
+        // Contacts are positive ids, groups negative (groupKey); 0 means none.
+        val contact = intent?.getLongExtra(EXTRA_CONTACT, 0L) ?: 0L
+        if (contact != 0L) repo.openChatLater(contact)
     }
 
     /** Ask for a fingerprint, face or the device credential. */

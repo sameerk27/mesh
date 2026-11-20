@@ -106,7 +106,8 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (contact != null) intent.putExtra(MainActivity.EXTRA_CONTACT, contact)
         val open = PendingIntent.getActivity(
-            context, (contact ?: -1L).toInt(), intent,
+            // One PendingIntent per chat: contacts positive, groups negative, none 0.
+            context, (contact ?: 0L).toInt(), intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(context, channel)

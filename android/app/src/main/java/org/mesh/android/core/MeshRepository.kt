@@ -343,12 +343,44 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onMessage(message: MessageItem) {
         if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
-        if (!message.outgoing && !(uiVisible && openChat == message.contact)) {
+        val group = message.group
+        if (group != null) {
+            // Groups share the per-chat notifications under a negative key.
+            val key = groupKey(group)
+            if (!message.outgoing && !message.isSystem && !(uiVisible && openChat == key)) {
+                val g = runCatching { client.group(group) }.getOrNull()
+                if (g != null && !g.muted) {
+                    val who = message.senderName ?: "Someone"
+                    notifier.message(key, g.name, "$who: ${preview(message)}")
+                }
+            }
+        } else if (!message.outgoing && !(uiVisible && openChat == message.contact)) {
             val name = runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
             notifier.message(message.contact, name, preview(message))
         }
         refresh()
     }
+
+    /** Like [sendMedia], to everyone in a group. */
+    suspend fun sendGroupMedia(group: Long, uri: Uri, kind: MediaKind, original: Boolean): MessageItem {
+        val p = MediaPrep.prepare(app, uri, kind, original)
+        try {
+            return client.sendGroupMedia(
+                group, p.file.absolutePath, p.mime,
+                p.width.toUInt(), p.height.toUInt(), p.durationMs.toUInt(), p.thumbnail,
+            ).also { refresh() }
+        } finally {
+            p.file.delete()
+        }
+    }
+
+    override fun onGroupInvite(group: Long, name: String, invitedBy: Long) {
+        val who = runCatching { client.contact(invitedBy).displayName }.getOrDefault("A contact")
+        notifier.message(groupKey(group), name, "$who invited you to this group")
+        refresh()
+    }
+
+    override fun onGroupChanged(group: Long) = refresh()
 
     private fun preview(m: MessageItem): String {
         m.text?.let { return it }
@@ -389,6 +421,12 @@ class MeshRepository(context: Context) : EventListener {
         private const val STARTING_WAIT_MS = 15_000L
     }
 }
+
+/**
+ * Chat keys for notifications, [MeshRepository.chatOpened] and
+ * [MeshRepository.pendingChat]: contacts are positive ids, groups negative.
+ */
+fun groupKey(group: Long): Long = -group
 
 /** The core is between sessions (see `STARTING` in mesh-ffi): retry shortly. */
 fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is starting")

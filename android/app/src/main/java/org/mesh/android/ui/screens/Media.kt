@@ -318,7 +318,10 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
 fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: Long, messageId: String) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val messages by rememberLoad(repo, contactId) { messages(contactId) }
+    // A negative id is a group (see Routes.groupMedia).
+    val messages by rememberLoad(repo, contactId) {
+        if (contactId < 0) groupMessages(-contactId) else messages(contactId)
+    }
     val m = messages?.getOrNull()?.find { it.id == messageId }
     val media = m?.media
     var file by remember { mutableStateOf<File?>(null) }

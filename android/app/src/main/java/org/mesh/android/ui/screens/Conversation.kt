@@ -293,11 +293,32 @@ private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
     }
 }
 
+/**
+ * One message bubble. In a group, [sender] names the author of an incoming
+ * message and [onInfo] opens the per-member status sheet of our own.
+ */
 @Composable
-private fun Bubble(m: MessageItem, name: String, progress: TransferProgress?, onOpen: () -> Unit, onDownload: () -> Unit) {
+internal fun Bubble(
+    m: MessageItem,
+    name: String,
+    progress: TransferProgress?,
+    onOpen: () -> Unit,
+    onDownload: () -> Unit,
+    sender: String? = null,
+    onInfo: (() -> Unit)? = null,
+) {
     val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (m.outgoing) Alignment.End else Alignment.Start) {
+    Column(
+        Modifier.fillMaxWidth().then(if (onInfo != null) Modifier.clickable(onClick = onInfo) else Modifier),
+        horizontalAlignment = if (m.outgoing) Alignment.End else Alignment.Start,
+    ) {
+        if (sender != null && !m.outgoing) {
+            Text(
+                sender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.TealDark,
+                modifier = Modifier.padding(start = 10.dp, bottom = 2.dp),
+            )
+        }
         val shape = if (m.outgoing) RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp) else RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp)
         val (bg, fg, meta) = when {
             queued -> Triple(Mesh.QueuedBg, Mesh.Ink, Mesh.Muted)

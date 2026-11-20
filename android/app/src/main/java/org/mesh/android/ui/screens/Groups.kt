@@ -1,0 +1,666 @@
+package org.mesh.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
+import org.mesh.android.core.MediaKind
+import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.userMessage
+import org.mesh.android.ui.Routes
+import org.mesh.android.ui.components.Avatar
+import org.mesh.android.ui.components.BackButton
+import org.mesh.android.ui.components.Notice
+import org.mesh.android.ui.components.PrimaryButton
+import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.components.dayLabel
+import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactItem
+import org.mesh.ffi.ContactStatus
+import org.mesh.ffi.GroupItem
+import org.mesh.ffi.GroupMemberItem
+import org.mesh.ffi.GroupStatus
+import org.mesh.ffi.MemberReceipt
+import org.mesh.ffi.MemberRole
+import org.mesh.ffi.MessageItem
+import org.mesh.ffi.MessageStatus
+
+/** Largest group, members included (PROTOCOL §5.5, D9). */
+private const val MAX_MEMBERS = 50
+
+// ───────────── new group ─────────────
+
+/** Pick contacts whose app supports groups, then a name (§5.5.4 steps 1–2). */
+@Composable
+fun NewGroupScreen(repo: MeshRepository, nav: NavHostController) {
+    val scope = rememberCoroutineScope()
+    val contacts by rememberLoad(repo) { contacts().filter { it.status == ContactStatus.ACCEPTED } }
+    var name by remember { mutableStateOf("") }
+    var picked by remember { mutableStateOf(setOf<Long>()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("New group", style = MaterialTheme.typography.headlineSmall)
+        }
+        OutlinedTextField(
+            value = name,
+            onValueChange = { if (it.toByteArray().size <= 64) name = it; error = null },
+            label = { Text("Group name") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+        )
+        Text(
+            "Everyone you add sees every member's name and ID, even people who aren't their contacts.",
+            fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+        )
+        ContactPicker(
+            contacts?.getOrNull().orEmpty(), picked, exclude = emptySet(), limit = MAX_MEMBERS - 1,
+            modifier = Modifier.weight(1f),
+        ) { picked = it }
+        error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
+        PrimaryButton(
+            if (busy) "Creating…" else "Create group and invite ${picked.size}",
+            enabled = !busy && name.isNotBlank() && picked.isNotEmpty(),
+            modifier = Modifier.padding(20.dp),
+            onClick = {
+                busy = true
+                scope.launch {
+                    runCatching { repo.io { createGroup(name.trim(), picked.toList()) } }
+                        .onSuccess { id ->
+                            repo.refresh()
+                            nav.navigate(Routes.group(id)) { popUpTo(Routes.NEW_GROUP) { inclusive = true } }
+                        }
+                        .onFailure { error = it.userMessage(); busy = false }
+                }
+            },
+        )
+    }
+}
+
+/** Invite more contacts to a group (admins only). */
+@Composable
+fun AddGroupMembersScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
+    val scope = rememberCoroutineScope()
+    val contacts by rememberLoad(repo) { contacts().filter { it.status == ContactStatus.ACCEPTED } }
+    val members by rememberLoad(repo, groupId) { groupMembers(groupId) }
+    var picked by remember { mutableStateOf(setOf<Long>()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val inGroup = members?.getOrNull().orEmpty().mapNotNull { it.contact }.toSet()
+    val room = MAX_MEMBERS - (members?.getOrNull()?.size ?: 0)
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Add members", style = MaterialTheme.typography.headlineSmall)
+        }
+        ContactPicker(contacts?.getOrNull().orEmpty(), picked, inGroup, room, Modifier.weight(1f)) { picked = it }
+        error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
+        PrimaryButton(
+            "Invite ${picked.size}",
+            enabled = picked.isNotEmpty(),
+            modifier = Modifier.padding(20.dp),
+            onClick = {
+                scope.launch {
+                    runCatching { repo.io { inviteToGroup(groupId, picked.toList()) } }
+                        .onSuccess { repo.refresh(); nav.popBackStack() }
+                        .onFailure { error = it.userMessage() }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ContactPicker(
+    contacts: List<ContactItem>,
+    picked: Set<Long>,
+    exclude: Set<Long>,
+    limit: Int,
+    modifier: Modifier,
+    onChange: (Set<Long>) -> Unit,
+) {
+    val list = contacts.filter { it.id !in exclude }.sortedBy { it.displayName.lowercase() }
+    if (list.isEmpty()) {
+        Text(
+            "No contacts to add. Scan someone's QR code first.",
+            color = Mesh.Muted, textAlign = TextAlign.Center,
+            modifier = modifier.fillMaxWidth().padding(32.dp),
+        )
+        return
+    }
+    LazyColumn(modifier) {
+        items(list, key = { it.id }) { c ->
+            val on = c.id in picked
+            val can = c.supportsGroups && (on || picked.size < limit)
+            Row(
+                Modifier.fillMaxWidth().clickable(enabled = can) { onChange(if (on) picked - c.id else picked + c.id) }
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Avatar(c.id, c.displayName, 40.dp)
+                Column(Modifier.weight(1f)) {
+                    Text(c.displayName, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!c.supportsGroups) Text("Their app needs an update for groups", fontSize = 12.sp, color = Mesh.Muted)
+                }
+                Checkbox(
+                    checked = on, enabled = can, onCheckedChange = { onChange(if (on) picked - c.id else picked + c.id) },
+                    colors = CheckboxDefaults.colors(checkedColor = Mesh.Teal),
+                )
+            }
+        }
+    }
+}
+
+// ───────────── invite ─────────────
+
+/** An invite (§5.5.4 step 3): who invited us and every member, before we join. */
+@Composable
+fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
+    val scope = rememberCoroutineScope()
+    val group by rememberLoad(repo, groupId) { group(groupId) }
+    val members by rememberLoad(repo, groupId) { groupMembers(groupId) }
+    val inviter by rememberLoad(repo, groupId) { group(groupId).invitedBy?.let { contact(it).displayName } }
+    var error by remember { mutableStateOf<String?>(null) }
+    val g = group?.getOrNull() ?: return
+
+    fun answer(accept: Boolean) = scope.launch {
+        runCatching { repo.io { if (accept) acceptGroupInvite(groupId) else declineGroupInvite(groupId) } }
+            .onSuccess {
+                repo.refresh()
+                nav.popBackStack()
+                if (accept) nav.navigate(Routes.group(groupId))
+            }
+            .onFailure { error = it.userMessage() }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Group invite", style = MaterialTheme.typography.headlineSmall)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Avatar(-g.id, g.name, 80.dp)
+                Text(g.name, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 22.sp)
+                Text(
+                    "${inviter?.getOrNull() ?: "A contact"} invited you",
+                    fontSize = 14.sp, color = Mesh.Muted,
+                )
+            }
+            if (g.status != GroupStatus.INVITED) {
+                Notice(Mesh.TealTint, Mesh.TealDark) {
+                    Text(if (g.status == GroupStatus.JOINING) "You accepted. Waiting for an admin to add you." else "This invite was answered.")
+                }
+            }
+            Notice(Mesh.AmberBg, Mesh.AmberInk) {
+                Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text(
+                    "If you join, everyone below sees your name and ID and can message you through the group, even if they aren't your contacts.",
+                    fontSize = 13.sp, lineHeight = 18.sp,
+                )
+            }
+            Text("MEMBERS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp)
+            members?.getOrNull().orEmpty().forEach { MemberRow(it) }
+        }
+        error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp)) }
+        if (g.status == GroupStatus.INVITED) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                PrimaryButton("Join group", onClick = { answer(true) })
+                SecondaryButton("Decline", onClick = { answer(false) }, danger = true)
+            }
+        }
+    }
+}
+
+// ───────────── conversation ─────────────
+
+/** A group conversation: sender names, system lines, per-member status. */
+@Composable
+fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
+    val scope = rememberCoroutineScope()
+    val group by rememberLoad(repo, groupId) { group(groupId) }
+    val messages by rememberLoad(repo, groupId) { groupMessages(groupId) }
+    val net by repo.net.collectAsState()
+    val rules by repo.mediaRules.rules.collectAsState()
+    val transfers by repo.transfers.collectAsState()
+    var draft by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<PendingMedia?>(null) }
+    var preparing by remember { mutableStateOf<MediaKind?>(null) }
+    var info by remember { mutableStateOf<String?>(null) }
+    val list = messages?.getOrNull().orEmpty()
+    val g = group?.getOrNull()
+    val listState = rememberLazyListState()
+    val canSend = g?.status == GroupStatus.JOINED
+
+    LaunchedEffect(list.size, list.lastOrNull()?.id) {
+        if (list.any { !it.outgoing && !it.isSystem && it.status != MessageStatus.READ }) {
+            runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
+        }
+        if (list.isNotEmpty()) listState.animateScrollToItem(0)
+    }
+    LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
+
+    fun send() {
+        val text = draft.trim()
+        if (text.isEmpty()) return
+        draft = ""
+        scope.launch {
+            runCatching { repo.io { sendGroupText(groupId, text) } }
+                .onSuccess { repo.refresh() }
+                .onFailure { error = it.userMessage(); draft = text }
+        }
+    }
+
+    fun sendMedia(p: PendingMedia, original: Boolean) {
+        pending = null
+        preparing = p.kind
+        scope.launch {
+            runCatching { repo.sendGroupMedia(groupId, p.uri, p.kind, original) }.onFailure { error = it.userMessage() }
+            preparing = null
+        }
+    }
+
+    Column(Modifier.fillMaxSize().imePadding()) {
+        Row(
+            Modifier.fillMaxWidth().background(Mesh.Surface).statusBarsPadding().padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            BackButton("Back to chats") { nav.popBackStack() }
+            Avatar(-groupId, g?.name ?: "", 40.dp)
+            Column(
+                Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).clickable { nav.navigate(Routes.groupInfo(groupId)) }
+                    .padding(start = 6.dp, top = 2.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(g?.name ?: "", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(g?.let { "${it.memberCount} members" } ?: "", fontSize = 12.sp, color = Mesh.Muted)
+            }
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "Group options", tint = Mesh.Ink)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Group info") }, onClick = { menu = false; nav.navigate(Routes.groupInfo(groupId)) })
+                }
+            }
+        }
+        HorizontalDivider(color = Mesh.Line)
+        if (g?.outOfSync == true) OutOfSyncBanner()
+
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
+            state = listState,
+            reverseLayout = true,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val reversed = list.asReversed()
+            items(reversed.size, key = { reversed[it].id }) { i ->
+                val m = reversed[i]
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val older = reversed.getOrNull(i + 1)
+                    if (older == null || dayLabel(older.sentAtMs.toLong()) != dayLabel(m.sentAtMs.toLong())) {
+                        Text(
+                            dayLabel(m.sentAtMs.toLong()), fontSize = 12.sp, color = Mesh.Muted2,
+                            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                    if (m.isSystem) {
+                        SystemLine(m)
+                    } else {
+                        // The previous message by the same author needs no name above it.
+                        val sameAuthor = older != null && !older.isSystem && !older.outgoing && older.contact == m.contact
+                        Bubble(
+                            m, "a member", transfers[m.id],
+                            onOpen = { nav.navigate(Routes.groupMedia(groupId, m.id)) },
+                            onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
+                            sender = if (sameAuthor) null else (m.senderName ?: "Someone"),
+                            onInfo = if (m.outgoing) ({ info = m.id }) else null,
+                        )
+                    }
+                }
+            }
+            if (messages != null && list.isEmpty()) {
+                item {
+                    Text(
+                        "Group messages are end-to-end encrypted. Only members can read them.",
+                        color = Mesh.Muted, fontSize = 13.sp, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    )
+                }
+            }
+        }
+
+        error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+        preparing?.let {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(color = Mesh.Teal, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                Text("Preparing…", fontSize = 13.sp, color = Mesh.Muted)
+            }
+        }
+        pending?.let { p -> SendMediaDialog(p, g?.name ?: "", onSend = { sendMedia(p, it) }, onDismiss = { pending = null }) }
+        info?.let { id -> ReceiptsDialog(repo, id) { info = null } }
+
+        HorizontalDivider(color = Mesh.Line)
+        Row(
+            Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AttachButton(enabled = canSend && preparing == null) { pending = it; error = null }
+            TextField(
+                value = draft,
+                onValueChange = { draft = it; error = null },
+                enabled = canSend,
+                placeholder = {
+                    Text(
+                        when (g?.status) {
+                            GroupStatus.JOINED -> "Message"
+                            GroupStatus.JOINING -> "Waiting for an admin to add you"
+                            GroupStatus.REMOVED -> "You were removed from this group"
+                            GroupStatus.LEFT -> "You left this group"
+                            else -> ""
+                        },
+                    )
+                },
+                modifier = Modifier.weight(1f).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
+                shape = RoundedCornerShape(22.dp),
+                maxLines = 5,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Mesh.Ground, unfocusedContainerColor = Mesh.Ground, disabledContainerColor = Mesh.Ground,
+                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
+                ),
+            )
+            IconButton(
+                onClick = ::send,
+                enabled = draft.isNotBlank() && canSend,
+                modifier = Modifier.size(44.dp).clip(CircleShape).background(if (draft.isNotBlank() && canSend) Mesh.Teal else Mesh.Outline),
+            ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun SystemLine(m: MessageItem) {
+    Text(
+        m.text ?: "", fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 2.dp),
+    )
+}
+
+@Composable
+private fun OutOfSyncBanner() {
+    Notice(Mesh.AmberBg, Mesh.AmberInk, Modifier.padding(12.dp)) {
+        Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
+        Text(
+            "Members disagree about who is in this group. An admin may have sent different changes to different people.",
+            fontSize = 13.sp, lineHeight = 18.sp,
+        )
+    }
+}
+
+/** Each member's status for one of our messages (§5.5.7). */
+@Composable
+private fun ReceiptsDialog(repo: MeshRepository, messageId: String, onDismiss: () -> Unit) {
+    val receipts by rememberLoad(repo, messageId) { messageReceipts(messageId) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        title = { Text("Message info") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val list = receipts?.getOrNull().orEmpty()
+                if (receipts != null && list.isEmpty()) Text("No members to show.", color = Mesh.Muted)
+                list.sortedBy { it.displayName.lowercase() }.forEach { ReceiptRow(it) }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ReceiptRow(r: MemberReceipt) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(r.displayName.ifEmpty { "Member" }, fontSize = 15.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            when (r.status) {
+                MessageStatus.QUEUED -> "Queued"
+                MessageStatus.MAILBOX -> "In their mailbox"
+                MessageStatus.SENT -> "Sent"
+                MessageStatus.DELIVERED -> "Delivered"
+                MessageStatus.READ -> "Read"
+                MessageStatus.FAILED -> "Not sent"
+            },
+            fontSize = 13.sp, color = if (r.status == MessageStatus.FAILED) Mesh.Red else Mesh.Muted,
+        )
+    }
+}
+
+// ───────────── info ─────────────
+
+/** Members and roles; add, remove, make admin, rename, mute, leave (§5.5.4). */
+@Composable
+fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
+    val scope = rememberCoroutineScope()
+    val group by rememberLoad(repo, groupId) { group(groupId) }
+    val members by rememberLoad(repo, groupId) { groupMembers(groupId) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var renaming by remember { mutableStateOf(false) }
+    var confirmLeave by remember { mutableStateOf(false) }
+    var acting by remember { mutableStateOf<GroupMemberItem?>(null) }
+    val g = group?.getOrNull() ?: return
+    val admin = g.myRole == MemberRole.ADMIN
+    val joined = g.status == GroupStatus.JOINED
+    val list = members?.getOrNull().orEmpty().sortedWith(compareBy({ !it.isMe }, { it.role != MemberRole.ADMIN }, { it.displayName.lowercase() }))
+
+    fun act(block: suspend () -> Unit) = scope.launch {
+        runCatching { block() }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Group info", style = MaterialTheme.typography.headlineSmall)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Avatar(-g.id, g.name, 80.dp)
+                Text(g.name, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 22.sp)
+                Text("${g.memberCount} members", fontSize = 14.sp, color = Mesh.Muted)
+                if (admin && joined) TextButton(onClick = { renaming = true }) { Text("Rename", color = Mesh.Teal) }
+            }
+            if (g.outOfSync) OutOfSyncBanner()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Mute notifications", fontSize = 16.sp, modifier = Modifier.weight(1f))
+                Switch(checked = g.muted, onCheckedChange = { on -> act { repo.io { setGroupMuted(groupId, on) } } })
+            }
+            HorizontalDivider(color = Mesh.Line)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("MEMBERS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp, modifier = Modifier.weight(1f))
+                if (admin && joined) TextButton(onClick = { nav.navigate(Routes.groupAdd(groupId)) }) { Text("Add members", color = Mesh.Teal) }
+            }
+            list.forEach { m ->
+                MemberRow(m, onClick = if (admin && joined && !m.isMe) ({ acting = m }) else null)
+            }
+            error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
+        }
+        if (joined) {
+            SecondaryButton("Leave group", onClick = { confirmLeave = true }, danger = true, modifier = Modifier.padding(20.dp))
+        }
+    }
+
+    if (renaming) {
+        var name by remember { mutableStateOf(g.name) }
+        AlertDialog(
+            onDismissRequest = { renaming = false },
+            title = { Text("Rename group") },
+            text = {
+                OutlinedTextField(name, { if (it.toByteArray().size <= 64) name = it }, singleLine = true, label = { Text("Group name") })
+            },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank(), onClick = {
+                    renaming = false
+                    act { repo.io { renameGroup(groupId, name.trim()) } }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+        )
+    }
+    if (confirmLeave) {
+        val lastAdmin = admin && list.count { it.role == MemberRole.ADMIN } == 1 && list.size > 1
+        AlertDialog(
+            onDismissRequest = { confirmLeave = false },
+            title = { Text("Leave ${g.name}?") },
+            text = {
+                Text(
+                    if (lastAdmin) "You're the only admin, so another member becomes admin when you leave. You'll keep the messages on this phone."
+                    else "You'll stop getting messages from this group. You'll keep the messages on this phone.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLeave = false
+                    act { repo.io { leaveGroup(groupId) }; nav.popBackStack() }
+                }) { Text("Leave", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("Cancel") } },
+        )
+    }
+    acting?.let { m ->
+        AlertDialog(
+            onDismissRequest = { acting = null },
+            title = { Text(m.displayName) },
+            text = { Text("ID ${m.shortId}") },
+            confirmButton = {
+                Column {
+                    if (m.role == MemberRole.ADMIN) {
+                        TextButton(onClick = { acting = null; act { repo.io { setGroupRole(groupId, m.identityKey, MemberRole.MEMBER) } } }) {
+                            Text("Remove as admin")
+                        }
+                    } else {
+                        TextButton(onClick = { acting = null; act { repo.io { setGroupRole(groupId, m.identityKey, MemberRole.ADMIN) } } }) {
+                            Text("Make admin")
+                        }
+                    }
+                    TextButton(onClick = { acting = null; act { repo.io { removeGroupMember(groupId, m.identityKey) } } }) {
+                        Text("Remove from group", color = Mesh.Red)
+                    }
+                    TextButton(onClick = { acting = null }) { Text("Cancel") }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun MemberRow(m: GroupMemberItem, onClick: (() -> Unit)? = null) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Avatar(m.contact ?: 0L, m.displayName, 40.dp)
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (m.isMe) "You" else m.displayName,
+                fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            val note = when {
+                m.isMe -> null
+                !m.isContact -> "Not a contact · ID ${m.shortId}"
+                else -> null
+            }
+            note?.let { Text(it, fontSize = 12.sp, color = Mesh.AmberInk) }
+        }
+        if (m.role == MemberRole.ADMIN) {
+            Row(
+                Modifier.clip(RoundedCornerShape(8.dp)).background(Mesh.TealTint).padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.Outlined.Group, contentDescription = null, tint = Mesh.TealDark, modifier = Modifier.size(12.dp))
+                Text("Admin", fontSize = 12.sp, color = Mesh.TealDark, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}

@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -48,11 +50,14 @@ import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ChatSummary
 import org.mesh.ffi.ConnectionInfo
+import org.mesh.ffi.GroupItem
+import org.mesh.ffi.GroupStatus
 
 /** Screen 2: chats list with the connection strip. */
 @Composable
 fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     val chats by rememberLoad(repo) { chats() }
+    val groups by rememberLoad(repo) { groups() }
     val requests by rememberLoad(repo) { contacts().count { it.status == org.mesh.ffi.ContactStatus.REQUEST } }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
@@ -64,6 +69,9 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Chats", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                IconButton(onClick = { nav.navigate(Routes.NEW_GROUP) }) {
+                    Icon(Icons.Outlined.GroupAdd, contentDescription = "New group", tint = Mesh.Ink)
+                }
                 IconButton(onClick = { nav.navigate(Routes.ADD) }) {
                     Icon(Icons.Outlined.QrCode2, contentDescription = "My QR code", tint = Mesh.Ink)
                 }
@@ -82,12 +90,27 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                     )
                 }
             }
-            val list = chats?.getOrNull().orEmpty()
+            // 1:1 chats and groups in one list, newest activity first. Groups we
+            // left or declined drop out; a left group's history stays reachable
+            // only while it still has messages.
+            val list: List<ChatEntry> = buildList {
+                chats?.getOrNull().orEmpty().forEach { add(ChatEntry.Direct(it)) }
+                groups?.getOrNull().orEmpty()
+                    .filter { it.status != GroupStatus.DECLINED && (it.status != GroupStatus.LEFT || it.last != null) }
+                    .forEach { add(ChatEntry.Group(it)) }
+            }.sortedByDescending { it.sortKey }
             if (chats != null && list.isEmpty()) {
                 Empty(Modifier.weight(1f)) { nav.navigate(Routes.ADD) }
             } else {
                 LazyColumn(Modifier.weight(1f)) {
-                    items(list, key = { it.contact.id }) { ChatRow(it) { nav.navigate(Routes.chat(it.contact.id)) } }
+                    items(list, key = { it.key }) { e ->
+                        when (e) {
+                            is ChatEntry.Direct -> ChatRow(e.s) { nav.navigate(Routes.chat(e.s.contact.id)) }
+                            is ChatEntry.Group -> GroupChatRow(e.g) {
+                                nav.navigate(if (e.g.status == GroupStatus.INVITED) Routes.groupInvite(e.g.id) else Routes.group(e.g.id))
+                            }
+                        }
+                    }
                     item { Spacer(Modifier.height(96.dp)) }
                 }
             }
@@ -173,6 +196,70 @@ private fun ChatRow(s: ChatSummary, onClick: () -> Unit) {
                         Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp).background(Mesh.Teal, CircleShape).padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) { Text("${s.unread}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+        }
+    }
+}
+
+/** One row of the chats list: a contact or a group. */
+private sealed class ChatEntry {
+    abstract val key: String
+    abstract val sortKey: Long
+
+    data class Direct(val s: ChatSummary) : ChatEntry() {
+        override val key get() = "c${s.contact.id}"
+        override val sortKey get() = s.last?.sentAtMs?.toLong() ?: (s.contact.addedAt.toLong() * 1000)
+    }
+
+    data class Group(val g: GroupItem) : ChatEntry() {
+        override val key get() = "g${g.id}"
+        override val sortKey get() = g.last?.sentAtMs?.toLong() ?: Long.MAX_VALUE // new invites on top
+    }
+}
+
+@Composable
+private fun GroupChatRow(g: GroupItem, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Avatar(-g.id, g.name)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Outlined.Group, contentDescription = "Group", tint = Mesh.Muted, modifier = Modifier.size(16.dp))
+                Text(g.name, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                g.last?.let { Text(timeLabel(it.sentAtMs.toLong()), fontSize = 12.sp, color = Mesh.Muted2) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val preview = when (g.status) {
+                    GroupStatus.INVITED -> "You're invited · tap to see who's in it"
+                    GroupStatus.JOINING -> "Joining · waiting for an admin to add you"
+                    GroupStatus.REMOVED -> "You were removed from this group"
+                    GroupStatus.LEFT -> "You left this group"
+                    else -> g.last?.let { m ->
+                        val body = m.text ?: m.media?.mime.let { mime ->
+                            when {
+                                mime == null -> "Media"
+                                mime.startsWith("image/") -> "Photo"
+                                mime.startsWith("video/") -> "Video"
+                                else -> "File"
+                            }
+                        }
+                        when {
+                            m.isSystem -> body
+                            m.outgoing -> "You: $body"
+                            else -> "${m.senderName ?: "Someone"}: $body"
+                        }
+                    } ?: "${g.memberCount} members · say hello"
+                }
+                Text(preview, fontSize = 14.sp, color = Mesh.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (g.unread > 0u && !g.muted) {
+                    Box(
+                        Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp).background(Mesh.Teal, CircleShape).padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("${g.unread}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
                 }
             }
         }
