@@ -27,7 +27,7 @@ pub use service::{LOCAL_SOURCE, Quotas, Service};
 /// How a phone runs its node (§7.6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhoneMode {
-    /// The owner's everyday phone, while charging on Wi-Fi.
+    /// The owner's everyday phone, while plugged in on Wi-Fi.
     Helper,
     /// A spare phone that is only a node. `storage_bytes`: its disk budget.
     Dedicated { storage_bytes: u64 },
@@ -211,6 +211,24 @@ impl RunningNode {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Vec::new()
+    }
+
+    /// The one address to put in our contact cards for a helper node
+    /// (§7.6.1, §7.6.9): a confirmed public address if there is one, else a
+    /// relay circuit (how an unreachable node serves mail, §7.6.3), else a
+    /// LAN address for contacts on the same network. Never loopback or
+    /// Android's 464XLAT shim, which no other device can dial. `None` until
+    /// the node listens on something usable.
+    pub async fn card_addr(&self) -> Option<Multiaddr> {
+        let a = self.net.addresses().await.ok()?;
+        let with_peer = |m: Multiaddr| if peer_of(&m).is_some() { m } else { m.with(Protocol::P2p(self.peer_id)) };
+        a.external
+            .iter()
+            .find(|m| mesh_net::is_public_addr(m))
+            .or_else(|| a.relayed.first())
+            .or_else(|| a.listen.iter().find(|m| mesh_net::is_lan_dialable(m) && !is_unspecified(m)))
+            .cloned()
+            .map(with_peer)
     }
 
     /// Whether others can dial this node (§7.6.3).

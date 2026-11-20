@@ -274,6 +274,9 @@ fn bad_contact_code(e: CoreError) -> MeshError {
 /// How often a helper node re-reads our contacts into its allowlist.
 const HELPER_ALLOWLIST_REFRESH: Duration = Duration::from_secs(60);
 
+/// How long after a network change to re-read the helper's addresses.
+const NETWORK_SETTLE: Duration = Duration::from_secs(3);
+
 impl Shared {
     /// Bootstrap nodes for the node on this phone: our own nodes and our
     /// contacts' (§7.6.7). A dedicated phone has neither, and relies on
@@ -304,6 +307,31 @@ impl Shared {
             }
             Err(CoreError::NoIdentity) => {}
             Err(e) => tracing::warn!(error = %e, "cannot read contacts for the helper node"),
+        }
+    }
+
+    /// List the helper in our cards (§7.6.1) at the address contacts can use
+    /// now ([`RunningNode::card_addr`]). Called when the helper starts, when
+    /// the network changes (new Wi-Fi, new IP) and every minute after, so a
+    /// changed address replaces the old one. Cards handed out earlier keep
+    /// the address they were made with (`MailboxUpdate` isn't sent yet, §7.6.9).
+    async fn refresh_own_node(&self, node: &RunningNode) {
+        let Some(addr) = node.card_addr().await else { return };
+        let Ok(session) = self.session() else { return };
+        let addr = addr.to_string();
+        let known = session.core().nodes().unwrap_or_default().into_iter().any(|n| n.kind == mesh_core::NodeKind::Own && n.addr == addr);
+        if known {
+            return;
+        }
+        match session.core().set_own_node(&addr) {
+            Ok(_) => {
+                tracing::info!(%addr, "helper node listed at a new address");
+                if let Session::Online(a) = session.as_ref() {
+                    a.allowlist_changed();
+                }
+            }
+            Err(CoreError::NoIdentity) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot list the helper node"),
         }
     }
 }
@@ -442,6 +470,17 @@ impl MeshClient {
     /// Connectivity changed (ConnectivityManager): retry the outbox now and
     /// republish our locator (§6.4 step 4).
     pub fn on_network_changed(&self) -> Result<()> {
+        // A new Wi-Fi gives the helper node new addresses: list it at the
+        // new one once its listeners have caught up (if-watch takes a moment).
+        let shared = Arc::downgrade(&self.shared);
+        self.rt().spawn(async move {
+            tokio::time::sleep(NETWORK_SETTLE).await;
+            let Some(s) = shared.upgrade() else { return };
+            let guard = s.node.lock().await;
+            if let Some((NodeMode::Helper, node, _)) = guard.as_ref() {
+                s.refresh_own_node(node).await;
+            }
+        });
         match self.shared.session()?.as_ref() {
             Session::Online(a) => Ok(a.on_network_changed()?),
             Session::Offline(c) => Ok(c.on_network_changed()?),
@@ -614,6 +653,7 @@ impl MeshClient {
                         let guard = s.node.lock().await;
                         if let Some((_, node, _)) = guard.as_ref() {
                             s.sync_helper_allowlist(node);
+                            s.refresh_own_node(node).await;
                         }
                     }
                 })
@@ -621,18 +661,7 @@ impl MeshClient {
             let info = local_node_info(mode, &node).await;
             if mode == NodeMode::Helper {
                 // List the helper in our cards (§7.6.1) so contacts can use it.
-                let addr = node.addrs().await.into_iter().find(|a| !mesh_net::is_relayed(a)).or(node.addrs().await.into_iter().next());
-                if let (Some(addr), Ok(session)) = (addr, s.session()) {
-                    match session.core().set_own_node(&addr.to_string()) {
-                        Ok(_) => {
-                            if let Session::Online(a) = session.as_ref() {
-                                a.allowlist_changed();
-                            }
-                        }
-                        Err(CoreError::NoIdentity) => {}
-                        Err(e) => tracing::warn!(error = %e, "cannot list the helper node"),
-                    }
-                }
+                s.refresh_own_node(&node).await;
             }
             *slot = Some((mode, node, task));
             info

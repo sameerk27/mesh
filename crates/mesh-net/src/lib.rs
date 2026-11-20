@@ -14,7 +14,8 @@ pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Ro
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use net::{
-    Addresses, ConnInfo, NetEvent, NetHandle, Responder, ip_of, is_relayed, peer_id_from_device_key, peer_of, spawn,
+    Addresses, ConnInfo, NetEvent, NetHandle, Responder, ip_of, is_lan_dialable, is_public_addr, is_public_ip, is_relayed,
+    peer_id_from_device_key, peer_of, spawn,
 };
 
 /// Errors from the network layer.

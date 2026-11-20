@@ -219,6 +219,65 @@ pub fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
 }
 
+/// Whether `ip` is a public unicast address (std's `is_global` is unstable).
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            let s = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80 // link local fe80::/10
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 can reach v4 private space
+                || s[..6] == [0; 6]) // v4-compatible and other ::/96 forms
+        }
+    }
+}
+
+fn is_public_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // shared address space 100.64/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments, incl. Android's 464XLAT 192.0.0.0/29
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18/15
+        || o[0] >= 240) // reserved
+}
+
+/// A direct (not relayed) address with a public IP: one that peers on
+/// other networks can dial (§7.6.3).
+pub fn is_public_addr(addr: &Multiaddr) -> bool {
+    !is_relayed(addr) && ip_of(addr).is_some_and(is_public_ip)
+}
+
+/// An address other devices on the same network might dial: not loopback,
+/// unspecified, link-local, or Android's 464XLAT shim (192.0.0.0/29, which
+/// sits on the mobile link even while Wi-Fi is the default network).
+pub fn is_lan_dialable(addr: &Multiaddr) -> bool {
+    match ip_of(addr) {
+        Some(IpAddr::V4(v4)) => {
+            let o = v4.octets();
+            !(v4.is_unspecified() || v4.is_loopback() || v4.is_link_local() || (o[0] == 192 && o[1] == 0 && o[2] == 0))
+        }
+        Some(IpAddr::V6(v6)) => {
+            !(v6.is_unspecified() || v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+        None => false,
+    }
+}
+
 /// The libp2p PeerId for a 32-byte Ed25519 device key.
 pub fn peer_id_from_device_key(dk: &[u8]) -> Result<PeerId> {
     let pk = identity::ed25519::PublicKey::try_from_bytes(dk).map_err(|_| NetError::InvalidKey)?;
@@ -678,7 +737,10 @@ impl Driver {
     /// and UPnP mappings on a router with a global address. `deadline`: the
     /// grace period is over, so "nothing yet" now means unreachable.
     fn update_reachability(&mut self, deadline: bool) {
-        let public = self.static_public || self.swarm.external_addresses().any(|a| !is_relayed(a));
+        // Only a public IP counts: a private address can be "confirmed" by a
+        // peer on the same LAN or in the same app (the phone's own helper
+        // node dialling back), which says nothing about the internet.
+        let public = self.static_public || self.swarm.external_addresses().any(is_public_addr);
         let next = match self.reachability {
             _ if public => Reachability::Public,
             Reachability::Unknown if !deadline && !self.upnp_failed => Reachability::Unknown,
@@ -738,6 +800,31 @@ mod tests {
         let kp = identity::Keypair::ed25519_from_bytes(&mut seed).unwrap();
         assert_eq!(peer_id_from_device_key(&dk.public()).unwrap(), kp.public().to_peer_id());
         assert!(peer_id_from_device_key(&[0u8; 5]).is_err());
+    }
+
+    /// Only public IPs make a node "public"; a helper's card never gets
+    /// loopback or Android's 464XLAT shim (192.0.0.0/29).
+    #[test]
+    fn address_classes() {
+        let a = |s: &str| s.parse::<Multiaddr>().unwrap();
+        assert!(is_public_addr(&a("/ip4/8.8.8.8/udp/4001/quic-v1")));
+        assert!(is_public_addr(&a("/ip6/2409:40c1:5a:bd00::1/tcp/4001")));
+        for private in [
+            "/ip4/192.0.0.8/udp/4001/quic-v1",
+            "/ip4/172.16.2.102/tcp/4001",
+            "/ip4/127.0.0.1/tcp/4001",
+            "/ip4/100.64.1.1/tcp/4001",
+            "/ip6/fe80::1/tcp/4001",
+            "/ip6/fd00::1/tcp/4001",
+            "/ip4/8.8.8.8/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit",
+        ] {
+            assert!(!is_public_addr(&a(private)), "{private}");
+        }
+        assert!(is_lan_dialable(&a("/ip4/172.16.2.102/tcp/4001")));
+        assert!(is_lan_dialable(&a("/ip6/2409:40c1:5a:bd00::1/tcp/4001")));
+        for bad in ["/ip4/192.0.0.8/tcp/4001", "/ip4/127.0.0.1/tcp/4001", "/ip4/0.0.0.0/tcp/4001", "/ip6/fe80::1/tcp/4001", "/dns4/x.example/tcp/1"] {
+            assert!(!is_lan_dialable(&a(bad)), "{bad}");
+        }
     }
 
     /// §7.6.3: a phone node that nobody confirms is reported unreachable
