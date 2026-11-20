@@ -499,6 +499,17 @@ impl Db<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// `(inbox_id, node_id)` of the live inboxes bound to a contact (§7.2),
+    /// oldest first: the ones in the card they hold.
+    pub fn contact_inboxes(&self, contact: ContactId) -> Result<Vec<([u8; 32], i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT inbox_id, node_id FROM inboxes WHERE contact_id = ?1 AND group_ref IS NULL AND sync_state != ?2
+             ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![contact, InboxSync::DeletePending.code()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// We left: delete the group's inboxes on their nodes.
     pub fn retire_group_inboxes(&self, group: GroupRef) -> Result<usize> {
         Ok(self.conn.execute(

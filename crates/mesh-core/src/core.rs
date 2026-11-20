@@ -123,18 +123,32 @@ impl Me {
         })
     }
 
-    /// A fresh signed card with one new inbox on each of up to 3 nodes
-    /// (§7.2), bound to `contact` when we know who it is for. Nodes are
-    /// picked by [`pick_mailboxes`] (§7.6.6).
+    /// A signed card on up to 3 nodes picked by [`pick_mailboxes`] (§7.6.6),
+    /// with our nodes' current addresses. For a card shown as a QR code
+    /// (`contact` = `None`) every inbox is new (§7.2). For a known contact,
+    /// each node reuses the inbox already bound to them there, and only a
+    /// node they have none on gets a new one: so a contact keeps one inbox
+    /// per node, and a card re-sent because a node moved (§7.6.9) changes
+    /// only the address.
     fn make_card(&self, db: &Db<'_>, contact: Option<ContactId>) -> Result<SignedContactCard> {
         let now = now_ms() / 1000;
+        let bound = match contact {
+            Some(c) => db.contact_inboxes(c)?,
+            None => Vec::new(),
+        };
         let mut mailboxes = Vec::new();
         for node in pick_mailboxes(db.nodes()?) {
-            let inbox_id: [u8; 32] = random();
-            db.add_inbox(&inbox_id, node.id, now)?;
-            if let Some(c) = contact {
-                db.bind_inbox(&inbox_id, c)?;
-            }
+            let inbox_id = match bound.iter().find(|(_, n)| *n == node.id) {
+                Some((id, _)) => *id,
+                None => {
+                    let id: [u8; 32] = random();
+                    db.add_inbox(&id, node.id, now)?;
+                    if let Some(c) = contact {
+                        db.bind_inbox(&id, c)?;
+                    }
+                    id
+                }
+            };
             let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
             mailboxes.push(MailboxRef { node_addrs: vec![node.addr], inbox_id: inbox_id.to_vec(), availability });
         }
@@ -686,8 +700,50 @@ impl MeshCore {
 
     /// The helper node on this phone is at `addr` (§7.6.1). It goes into our
     /// cards as an intermittent mailbox, so contacts can take it.
+    ///
+    /// When the helper's address changes (new Wi-Fi, new IP, a relay
+    /// instead of a LAN address), every accepted contact with an inbox there
+    /// gets our card again with the new address (§7.6.9), so their messages
+    /// keep reaching it. Old app versions take it like any newer card.
     pub fn set_own_node(&self, addr: &str) -> Result<i64> {
-        Ok(self.inner.lock().store.db().upsert_own_node(addr, now_ms() / 1000)?)
+        let sent = {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            store.write(|db| {
+                let before = db.nodes()?.into_iter().find(|n| n.kind == NodeKind::Own);
+                let id = db.upsert_own_node(addr, now_ms() / 1000)?;
+                let moved = before.is_some_and(|n| n.id == id && n.addr != addr);
+                let mut sent = false;
+                if let (true, Some(me)) = (moved, me.as_mut()) {
+                    for c in db.contacts()? {
+                        if c.state != ContactState::Accepted {
+                            continue;
+                        }
+                        // Contacts with an inbox on the helper hold a card
+                        // naming it; so may those with only our QR card,
+                        // whose inboxes are bound to nobody. Their own card
+                        // (make_card) keeps their inboxes, new address.
+                        let bound = db.contact_inboxes(c.id)?;
+                        if !(bound.is_empty() || bound.iter().any(|(_, node)| *node == id)) {
+                            continue;
+                        }
+                        if db.sessions(c.id)?.is_empty() {
+                            // A new session opens with exactly that card.
+                            open_outbound(db, me, &c, None, &card_of(&c)?, None)?;
+                        } else {
+                            let card = me.make_card(db, Some(c.id))?;
+                            enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)?;
+                        }
+                        sent = true;
+                    }
+                }
+                Ok::<_, CoreError>((id, sent))
+            })?
+        };
+        if sent.1 {
+            self.wake();
+        }
+        Ok(sent.0)
     }
 
     /// Count one mailbox sync against a node's uptime (§7.6.6).
@@ -1272,8 +1328,12 @@ fn handle_payload(
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                 db.set_contact_state(c.id, ContactState::Request)?;
                 events.push(Event::ContactRequest { contact: c.id, display_name: card.display_name });
-            } else if card.issued_at > c.card_issued_at {
-                // A known contact re-sent their card (new session); keep the newer one.
+            } else if card.issued_at > c.card_issued_at
+                || (card.issued_at == c.card_issued_at && signed.encode_to_vec() != c.card)
+            {
+                // A known contact re-sent their card (new session, or their
+                // mailbox moved, §7.6.9); keep the newer one. Cards come over
+                // their Olm session in order, so within one second the later wins.
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
             }
             return Ok(());

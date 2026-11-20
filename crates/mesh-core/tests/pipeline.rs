@@ -535,3 +535,43 @@ async fn intermittent_mailbox_keeps_direct_retries() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// §7.6.9: when our helper node's address changes (new Wi-Fi), contacts get
+/// our card again with the new address and the same inbox IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contacts_learn_our_helpers_new_address() {
+    use mesh_proto::{ContactCard, Message, SignedContactCard};
+    const OLD: &str = "/ip4/172.16.2.102/tcp/4001/p2p/12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa";
+    const NEW: &str = "/ip4/192.168.1.50/tcp/4001/p2p/12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa";
+    let net = FakeNet::new(76, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let own = alice.core.set_own_node(OLD).unwrap();
+    let (bob_at_alice, alice_at_bob) = pair(&alice, &bob);
+    let card_at_bob = || {
+        let row = bob.core.contact(alice_at_bob).unwrap();
+        ContactCard::decode(SignedContactCard::decode(row.card.as_slice()).unwrap().card.as_slice()).unwrap()
+    };
+    assert!(card_at_bob().mailboxes.iter().any(|m| m.node_addrs == [OLD]), "Alice's QR card lists her helper");
+    let lists = |addr: &'static str| move || card_at_bob().mailboxes.iter().any(|m| m.node_addrs == [addr]);
+
+    // Same address again: nothing to announce.
+    assert_eq!(alice.core.set_own_node(OLD).unwrap(), own);
+    // Bob only has her QR card: he gets a card of his own at the new address.
+    assert_eq!(alice.core.set_own_node(NEW).unwrap(), own, "the helper keeps its node row");
+    until("Bob has Alice's new address", 10, lists(NEW)).await;
+    let first = card_at_bob();
+    assert!(!first.mailboxes.iter().any(|m| m.node_addrs == [OLD]));
+
+    // Moving back keeps those inboxes: only the address changes.
+    alice.core.set_own_node(OLD).unwrap();
+    until("Bob has the address again", 10, lists(OLD)).await;
+    let second = card_at_bob();
+    let inboxes = |c: &ContactCard| c.mailboxes.iter().map(|m| m.inbox_id.clone()).collect::<HashSet<_>>();
+    assert_eq!(inboxes(&second), inboxes(&first), "same inboxes, new address");
+    // And messages still flow.
+    alice.core.send_text(bob_at_alice, "still here", None).unwrap();
+    until("Bob got it", 10, || bob.core.messages(alice_at_bob).unwrap().iter().any(|m| m.body == MessageBody::Text("still here".into()))).await;
+    alice.stop().await;
+    bob.stop().await;
+}
