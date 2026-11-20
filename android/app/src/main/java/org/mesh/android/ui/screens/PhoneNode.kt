@@ -296,7 +296,7 @@ private fun duration(secs: Long): String = when {
 // ───────────── helper mode (§7.6.1, decision D5) ─────────────
 
 private const val HELPER_TEXT =
-    "While this phone is charging on Wi-Fi, it holds encrypted mail for your contacts when their phones are off " +
+    "While this phone is plugged in on Wi-Fi, it holds encrypted mail for your contacts when their phones are off " +
         "(up to 512 MB). It stops as soon as you unplug or leave Wi-Fi, and never uses mobile data."
 
 /** Suggested once after onboarding; off until accepted. */

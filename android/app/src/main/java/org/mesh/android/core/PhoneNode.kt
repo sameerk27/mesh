@@ -28,7 +28,7 @@ import androidx.work.WorkerParameters
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.mesh.android.MainActivity
@@ -40,7 +40,7 @@ import org.mesh.ffi.NodeMode
 enum class NodeRole {
     /** A plain client. */
     OFF,
-    /** Everyday phone: a mailbox for our contacts while charging on Wi-Fi. */
+    /** Everyday phone: a mailbox for our contacts while plugged in on Wi-Fi. */
     HELPER,
     /** A spare phone that is only a node, all the time. */
     DEDICATED,
@@ -141,25 +141,55 @@ class NodeService : Service() {
 
 /**
  * Helper mode (§7.6.1): the everyday phone serves our contacts only while it
- * is charging on unmetered Wi-Fi. WorkManager starts [HelperNodeWorker] when
- * both hold and stops it as soon as either ends; the node stops with it, and
- * WorkManager runs it again the next time both hold.
+ * is plugged in on unmetered Wi-Fi.
+ *
+ * "Plugged in", not "charging": many phones stop charging at a limit (80%,
+ * say) while still on the charger, and Android then reports them as not
+ * charging. WorkManager's charging constraint would stop the node there for
+ * as long as the phone sits on its charger. So WorkManager only waits for
+ * unmetered Wi-Fi, and [HelperNodeWorker] checks the power itself: it runs
+ * the node while the phone is plugged in, and when it isn't, comes back
+ * after [RECHECK_MINUTES] (sooner if [MeshApp] sees the charger connected).
  */
 object Helper {
-    private const val WORK = "helper-node"
+    private const val WORK = "helper-node-v2"
+    /** Older builds' work, which required "charging": drop it (KEEP would never replace it). */
+    private const val LEGACY_WORK = "helper-node"
+    const val RECHECK_MINUTES = 15L
 
     private val conditions = Constraints.Builder()
-        .setRequiresCharging(true)
         .setRequiredNetworkType(NetworkType.UNMETERED)
         .build()
 
+    /** Run now if nothing is queued (app start, switched on). */
     fun schedule(context: Context) {
-        val req = OneTimeWorkRequestBuilder<HelperNodeWorker>().setConstraints(conditions).build()
-        WorkManager.getInstance(context).enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, req)
+        WorkManager.getInstance(context).cancelUniqueWork(LEGACY_WORK)
+        enqueue(context, ExistingWorkPolicy.KEEP, 0)
+    }
+
+    /** The charger was just connected: check now, replacing a delayed recheck. */
+    fun powerConnected(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
+
+    /** Not plugged in: look again later. */
+    internal fun recheckLater(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, RECHECK_MINUTES)
+
+    private fun enqueue(context: Context, policy: ExistingWorkPolicy, delayMinutes: Long) {
+        val req = OneTimeWorkRequestBuilder<HelperNodeWorker>()
+            .setConstraints(conditions)
+            .setInitialDelay(delayMinutes, java.util.concurrent.TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(WORK, policy, req)
     }
 
     fun cancel(context: Context) {
         WorkManager.getInstance(context).cancelUniqueWork(WORK)
+        WorkManager.getInstance(context).cancelUniqueWork(LEGACY_WORK)
+    }
+
+    /** On a charger (AC, USB, wireless or dock), whether or not it is charging. */
+    fun pluggedIn(context: Context): Boolean {
+        val battery = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return (battery?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
     }
 }
 
@@ -167,6 +197,10 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
     override suspend fun doWork(): Result {
         val repo = (applicationContext as MeshApp).repo
         if (repo.settings.nodeRole.value != NodeRole.HELPER) return Result.success()
+        if (!Helper.pluggedIn(applicationContext)) {
+            Helper.recheckLater(applicationContext)
+            return Result.success()
+        }
         // A long-running worker needs a foreground service. Android 12+ only
         // allows that from the background when Mesh is exempt from battery
         // optimisation; otherwise WorkManager still gives us ~10 minutes,
@@ -176,9 +210,13 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
         locks.acquire()
         return try {
             repo.startNode(NodeMode.Helper)
-            awaitCancellation()
+            // Run until unplugged (Wi-Fi ending cancels us instead), then
+            // queue the next check before stopping.
+            while (Helper.pluggedIn(applicationContext)) delay(UNPLUG_POLL_MS)
+            Helper.recheckLater(applicationContext)
+            Result.success()
         } catch (e: CancellationException) {
-            throw e // conditions ended: WorkManager runs us again when they hold
+            throw e // Wi-Fi ended: WorkManager runs us again when it is back
         } catch (e: Exception) {
             // Failing would end the unique work for good; try again later.
             Log.w(TAG, "helper node failed", e)
@@ -200,6 +238,8 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
     private companion object {
         const val TAG = "MeshHelper"
         const val NOTIFICATION_ID = 4
+        /** How often a running helper checks it is still on the charger. */
+        const val UNPLUG_POLL_MS = 30_000L
     }
 }
 

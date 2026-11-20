@@ -632,7 +632,7 @@ FCM is not used. A user who wants to rely on Google can choose a UnifiedPush dis
 | Mode | Where | Runs when | Roles | Who may use it |
 |---|---|---|---|---|
 | **Off** | any phone | — | none (plain client) | — |
-| **Helper** | the user's everyday phone | Only while **charging and on unmetered Wi-Fi** | Mailbox always; DHT server and relay only while reachable (§7.6.3) | The owner's contacts (`friends` scope) |
+| **Helper** | the user's everyday phone | Only while **plugged in and on unmetered Wi-Fi** (charging or held at a charge limit) | Mailbox always; DHT server and relay only while reachable (§7.6.3) | The owner's contacts (`friends` scope) |
 | **Dedicated** | a spare phone left plugged in at home | Always, starting at boot | All roles of §7.1, push sender optional | `friends` (default) or `open` |
 
 A dedicated node is a separate install of the same APK. At first launch the user picks **"Use this phone as a node"** instead of creating an identity. That phone never holds an IK or any chats.

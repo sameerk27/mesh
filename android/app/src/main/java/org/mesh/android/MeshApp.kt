@@ -1,7 +1,12 @@
 package org.mesh.android
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Handler
+import androidx.core.content.ContextCompat
 import android.os.Looper
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -40,6 +45,19 @@ class MeshApp : Application() {
             NodeRole.DEDICATED -> NodeService.start(this)
             NodeRole.OFF -> {}
         }
+        // A helper waiting for the charger starts as soon as it is connected
+        // while the app is alive; otherwise its 15-minute recheck catches it.
+        // (Only a runtime receiver can hear this broadcast on Android 8+.)
+        ContextCompat.registerReceiver(
+            this,
+            object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (repo.settings.nodeRole.value == NodeRole.HELPER) Helper.powerConnected(context)
+                }
+            },
+            IntentFilter(Intent.ACTION_POWER_CONNECTED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 repo.lock.onForeground()
