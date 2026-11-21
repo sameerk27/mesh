@@ -63,9 +63,12 @@ const SYNC_AGAIN_MS: u64 = 30_000;
 const SPLIT_GRACE_MS: u64 = 60_000;
 /// A `GroupSync` answer carries at most this many commits, else a snapshot.
 const MAX_SYNC_COMMITS: usize = 32;
-/// Envelopes and payloads held for a roster we don't have yet.
-const MAX_HELD: usize = 512;
-const HELD_MS: u64 = HOUR_MS;
+/// Envelopes and payloads held for a roster (or contact) we don't have
+/// yet: kept on disk, at most this many per sender and overall, for as
+/// long as group messages wait for their key (§5.5.5).
+pub(crate) const HELD_PER_SENDER: usize = 32;
+pub(crate) const MAX_HELD: usize = 1024;
+pub(crate) const HELD_MS: u64 = PENDING_KEEP_MS;
 
 const ADMIN: i32 = GroupRole::Admin as i32;
 const MEMBER: i32 = GroupRole::Member as i32;
@@ -110,10 +113,6 @@ pub struct GroupMemberView {
 /// Group bookkeeping that lives only in memory, under the core mutex.
 #[derive(Default)]
 pub(crate) struct GroupMemory {
-    /// Envelopes from someone not in a roster yet: `(since, envelope)`.
-    held: Vec<(u64, Vec<u8>)>,
-    /// Pairwise group payloads from someone not in that roster yet.
-    held_payloads: Vec<(u64, ContactId, Body)>,
     /// Last `GroupKeyRequest` per `(group, sender, session)` (§5.5.5).
     key_requests: HashMap<(GroupRef, [u8; 32], String), u64>,
     /// Last `GroupSync` request per `(group, member)`: `(have_epoch, at)`.
@@ -124,32 +123,6 @@ pub(crate) struct GroupMemory {
     reissue: Vec<(GroupRef, Vec<GroupChange>)>,
     /// A roster changed since the held items were last tried.
     pub(crate) roster_changed: bool,
-}
-
-impl GroupMemory {
-    pub(crate) fn hold(&mut self, envelope: Vec<u8>, since: u64) {
-        if now_ms().saturating_sub(since) > HELD_MS {
-            return;
-        }
-        if self.held.len() >= MAX_HELD {
-            self.held.remove(0);
-        }
-        self.held.push((since, envelope));
-    }
-
-    /// Everything held and still fresh, to try again.
-    pub(crate) fn take_held(&mut self, now: u64) -> Vec<(u64, Vec<u8>)> {
-        let mut v = std::mem::take(&mut self.held);
-        v.retain(|(t, _)| now.saturating_sub(*t) <= HELD_MS);
-        v
-    }
-
-    fn hold_payload(&mut self, since: u64, from: ContactId, body: Body) {
-        if self.held_payloads.len() >= MAX_HELD {
-            self.held_payloads.remove(0);
-        }
-        self.held_payloads.push((since, from, body));
-    }
 }
 
 // ───────────── the rules (pure) ─────────────
@@ -781,11 +754,9 @@ impl<'a, 'c> Cx<'a, 'c> {
 
     /// Payloads held because their sender wasn't in the roster: try again.
     pub(crate) fn retry_payloads(&mut self, auto: bool) -> Result<()> {
-        let held = std::mem::take(&mut self.mem.held_payloads);
-        for (since, from, body) in held {
-            if self.now.saturating_sub(since) > HELD_MS {
-                continue;
-            }
+        let held = self.db.take_held_payloads(self.now.saturating_sub(HELD_MS))?;
+        for (from, since, bytes) in held {
+            let Some(body) = Payload::decode(bytes.as_slice()).ok().and_then(|p| p.body) else { continue };
             let Some(c) = self.db.contact(from)? else { continue };
             if c.state == ContactState::Blocked {
                 continue;
@@ -799,9 +770,10 @@ impl<'a, 'c> Cx<'a, 'c> {
         Ok(())
     }
 
-    fn hold_payload(&mut self, from: ContactId, body: Body) {
+    fn hold_payload(&mut self, from: ContactId, body: Body) -> Result<()> {
         let since = self.held_since.unwrap_or(self.now);
-        self.mem.hold_payload(since, from, body);
+        let bytes = Payload { body: Some(body), ..Default::default() }.encode_to_vec();
+        Ok(self.db.hold_payload(from, since, &bytes, HELD_PER_SENDER, MAX_HELD)?)
     }
 
     /// §5.5.4 steps 2–3: an admin among our contacts invites us. Nothing is
@@ -878,8 +850,7 @@ impl<'a, 'c> Cx<'a, 'c> {
         let ik = c.identity_key;
         if self.db.group_member(g.id, &ik)?.is_none() {
             // Their commit may still be on its way.
-            self.hold_payload(c.id, Body::GroupKey(k));
-            return Ok(());
+            return self.hold_payload(c.id, Body::GroupKey(k));
         }
         let sid = String::from_utf8(k.session_id).map_err(|_| CoreError::Rejected("session_id"))?;
         if self.db.megolm_inbound(g.id, &ik, &sid)?.is_some() {
