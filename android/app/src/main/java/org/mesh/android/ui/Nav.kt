@@ -1,5 +1,8 @@
 package org.mesh.android.ui
 
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -99,12 +102,26 @@ object Routes {
     fun groupMedia(group: Long, message: String) = "media/${-group}/$message"
 }
 
-/** Load something from the core and reload it on every core event. */
+/**
+ * Load something from the core and reload it after core events (R11).
+ * Bursts are coalesced: at most one load runs at a time, the latest change
+ * is always loaded after it, and loads are spaced [RELOAD_GAP_MS] apart.
+ * Before, every event cancelled and restarted the load; the cancelled FFI
+ * calls kept running and queued on the core's lock, so a burst of receipts
+ * stalled the screen.
+ */
 @Composable
 fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend MeshClient.() -> T): State<Result<T>?> {
-    val version by repo.version.collectAsState()
-    return produceState<Result<T>?>(null, version, *keys) { value = runCatching { repo.io(block) } }
+    val current by rememberUpdatedState(block)
+    return produceState<Result<T>?>(null, *keys) {
+        repo.version.conflate().collect {
+            value = runCatching { repo.io(current) }
+            delay(RELOAD_GAP_MS)
+        }
+    }
 }
+
+private const val RELOAD_GAP_MS = 100L
 
 @Composable
 fun MeshNav(repo: MeshRepository) {
