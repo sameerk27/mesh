@@ -25,9 +25,10 @@ The architecture is sound and the crypto choices are conservative: vodozemac for
 | R12 | Low | backup | The KDF parameter ceiling read from a backup file was 1 GiB of Argon2 memory, enough to get the app OOM-killed while opening a crafted file. | **Fixed**: 256 MiB ceiling. |
 | R13 | Low | groups | §5.5.5 says receivers track the highest Megolm index per session and drop replays. The index is ignored; `message_id` dedup hides this for display only. | Planned (P10-d) |
 | R14 | Low | core | `add_contact` on an existing *Request* contact sets Accepted without queuing the held delivery receipts that `accept_contact` sends. | Planned |
-| R15 | Low | hygiene | The SQLCipher key's hex `String` (store/lib.rs) and the Kotlin `ByteArray` key aren't wiped after use. `DbKey` writes its temp file without fsync. | Planned |
+| R15 | Low | hygiene | The Kotlin `ByteArray` holding the SQLCipher key isn't wiped after use, and `DbKey` writes its temp file without fsync. *Correction:* the review also listed the store's hex key string, but `Store::init` already wipes it (`Zeroizing`). | Planned |
 | R16 | Test | CI | `groups::message_before_its_key_waits_for_it` was flaky under parallel load (3 of 12 runs failed). It read the DB, which commits before events are emitted, then drained the event queue. | **Fixed**: waits for the event. 10 of 10 parallel runs passed after the fix. |
 | R17 | Medium | core events | Found by CI on this branch, already on `master`: events were emitted after the state lock was released, so a message's status could reach the UI out of order (`Mailbox` then `Queued`, `Delivered` then `Sent`). The group sends even woke the outbox worker before emitting `Queued`. It reproduced in 1 of 8 runs of the 1000-message test on 2 CPUs. | **Fixed**: every transaction emits its events before releasing the lock and wakes workers afterwards; 10 of 10 runs passed on 2 CPUs. |
+| R18 | Medium | store | Found by CI on this branch, already on `master`: SQLCipher adds `sqlcipher_export` while SQLite first initialises. A connection opened on another thread during that window comes up without it, so a backup export fails ("no such function: sqlcipher_export"). It reproduced 1 time in 80 runs of the core tests. | **Fixed**: the process's first open runs alone behind a `Once`; 0 failures in 200 runs. |
 
 ## Remediation phases
 

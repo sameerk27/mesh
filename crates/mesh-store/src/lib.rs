@@ -49,14 +49,28 @@ impl std::fmt::Debug for Store {
     }
 }
 
+/// Let the process's first SQLite initialisation finish before any other
+/// connection opens. SQLCipher adds its SQL functions (`sqlcipher_export`)
+/// while SQLite initialises, and a connection opened on another thread
+/// during that first initialisation can come up without them: backups then
+/// fail with "no such function: sqlcipher_export" (seen in CI, about 1 run
+/// in 80 locally). `Once` makes every opener wait for the first one.
+fn sqlite_ready() {
+    static READY: std::sync::Once = std::sync::Once::new();
+    // A failure here shows up again, with its error, on the real open.
+    READY.call_once(|| drop(Connection::open_in_memory()));
+}
+
 impl Store {
     /// Open (or create) the database at `path` with the raw 32-byte key.
     pub fn open(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<Self> {
+        sqlite_ready();
         Self::init(Connection::open(path)?, key, migrate::MIGRATIONS)
     }
 
     /// A private in-memory database, for tests and the fake-transport harness.
     pub fn open_in_memory(key: &[u8; 32]) -> Result<Self> {
+        sqlite_ready();
         Self::init(Connection::open_in_memory()?, key, migrate::MIGRATIONS)
     }
 
