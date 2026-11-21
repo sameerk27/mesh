@@ -338,6 +338,17 @@ pub fn start(cfg: NodeConfig) -> Result<RunningNode, NodeError> {
     Ok(RunningNode { peer_id, net, shared, tasks })
 }
 
+/// Requests whose database work may run at once (they queue on the service
+/// mutex). Past this the event loop waits: back-pressure instead of an
+/// unbounded pile of blocked threads.
+const MAX_IN_FLIGHT: usize = 32;
+
+/// The node's event loop. Mailbox, keys and admin requests do synchronous
+/// SQLite work, so each runs on the blocking pool (R9): a slow query holds
+/// up only the requests that need the database, never the event loop or the
+/// tokio workers driving the swarm. Database access stays serialised behind
+/// the service mutex, as a single SQLite writer wants. Each client waits for
+/// one reply before its next request, so per-client order is unchanged.
 async fn event_loop(
     net: NetHandle,
     peer_id: PeerId,
@@ -346,33 +357,61 @@ async fn event_loop(
     pusher: Option<push::Pusher>,
 ) {
     let mut sweep = tokio::time::interval(Duration::from_secs(600));
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     loop {
         tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else { break };
                 match ev {
                     NetEvent::Mailbox { remote, request, reply, .. } => {
-                        let mut s = shared.service();
-                        reply.send(s.mailbox(request, remote.as_ref().and_then(ip_of), now()));
-                        for w in s.take_wakes() {
-                            if let Some(p) = &pusher {
-                                p.wake(w);
+                        let Ok(permit) = permits.clone().acquire_owned().await else { break };
+                        let (shared, pusher) = (shared.clone(), pusher.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let (r, wakes) = {
+                                let mut s = shared.service();
+                                let r = s.mailbox(request, remote.as_ref().and_then(ip_of), now());
+                                (r, s.take_wakes())
+                            };
+                            reply.send(r);
+                            for w in wakes {
+                                if let Some(p) = &pusher {
+                                    p.wake(w);
+                                }
                             }
-                        }
+                        });
                     }
                     NetEvent::Keys { remote, request, reply, .. } => {
-                        let r = shared.service().keys(request, remote.as_ref().and_then(ip_of), now());
-                        reply.send(r);
+                        let Ok(permit) = permits.clone().acquire_owned().await else { break };
+                        let shared = shared.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let r = shared.service().keys(request, remote.as_ref().and_then(ip_of), now());
+                            reply.send(r);
+                        });
                     }
                     NetEvent::Admin { request, reply, .. } => {
-                        let mut r = shared.service().admin(request, now_ms());
-                        if r.status() == MbxStatus::MbxOk {
-                            shared.refresh_gate();
-                            if let Some(stats) = r.stats.take() {
+                        let Ok(permit) = permits.clone().acquire_owned().await else { break };
+                        let (shared, net) = (shared.clone(), net.clone());
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let worker = shared.clone();
+                            let r = tokio::task::spawn_blocking(move || {
+                                let r = worker.service().admin(request, now_ms());
+                                if r.status() == MbxStatus::MbxOk {
+                                    worker.refresh_gate();
+                                }
+                                r
+                            })
+                            .await;
+                            let Ok(mut r) = r else { return };
+                            if r.status() == MbxStatus::MbxOk
+                                && let Some(stats) = r.stats.take()
+                            {
                                 r.stats = Some(complete_stats(&net, peer_id, &shared, stats).await);
                             }
-                        }
-                        reply.send(r);
+                            reply.send(r);
+                        });
                     }
                     // Nodes don't take direct messages or serve chunks.
                     NetEvent::Envelope { reply, .. } => {
@@ -386,11 +425,14 @@ async fn event_loop(
                     _ => {}
                 }
             }
-            _ = sweep.tick() => match shared.service().expire(now()) {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(expired = n, "expired mailbox envelopes"),
-                Err(e) => tracing::warn!(error = %e, "expiry sweep failed"),
-            },
+            _ = sweep.tick() => {
+                let shared = shared.clone();
+                tokio::task::spawn_blocking(move || match shared.service().expire(now()) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(expired = n, "expired mailbox envelopes"),
+                    Err(e) => tracing::warn!(error = %e, "expiry sweep failed"),
+                });
+            }
         }
     }
 }
@@ -435,6 +477,54 @@ mod tests {
         cfg.net.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
         cfg.net.upnp = false;
         cfg
+    }
+
+    /// R9: while the database is busy (here: its mutex held, as during a
+    /// slow query), a mailbox request waits but the runtime keeps running.
+    /// Before, the event loop blocked a tokio worker on the mutex; on a
+    /// one-thread runtime that froze everything: timers, the swarm, other
+    /// requests. The request completes once the database is free.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_database_does_not_stall_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut net = mesh_net::NetConfig::node(0);
+        net.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        let node = start(NodeConfig { quotas: Quotas::default(), ..NodeConfig::new(dir.path(), net) }).unwrap();
+        let addrs = node.addrs().await;
+        let mut cfg = mesh_net::NetConfig::client();
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        cfg.mdns = false;
+        cfg.autonat = false;
+        let (client, _events) = mesh_net::spawn(&[7; 32], cfg).unwrap();
+        client.dial(node.peer_id, addrs.clone()).await.unwrap();
+
+        // Hold the database for 3 s on another thread.
+        let shared = node.shared.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = shared.service();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        held_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let busy = {
+            let (client, peer, addrs) = (client.clone(), node.peer_id, addrs.clone());
+            tokio::spawn(async move { client.mailbox(peer, addrs, mesh_proto::MailboxRequest::default()).await })
+        };
+        // Let the request reach the node's event loop, then use the runtime.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!node.addrs().await.is_empty());
+        assert!(!client.connections(node.peer_id).await.unwrap().is_empty());
+        let probe = started.elapsed();
+        assert!(probe < Duration::from_millis(1500), "the runtime stalled for {probe:?}");
+        // And the mailbox request completes once the database is free.
+        let r = timeout(Duration::from_secs(10), busy).await.unwrap().unwrap().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(2500), "it did wait for the database");
+        assert_eq!(r.status(), MbxStatus::MbxBadRequest, "no op");
+        holder.join().unwrap();
+        node.stop().await;
     }
 
     #[test]
