@@ -124,7 +124,11 @@ fun NewGroupScreen(repo: MeshRepository, nav: NavHostController) {
         ) { picked = it }
         error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
         PrimaryButton(
-            if (busy) "Creating…" else "Create group and invite ${picked.size}",
+            when {
+                busy -> "Creating…"
+                picked.isEmpty() -> "Pick people to invite"
+                else -> "Create group and invite ${picked.size}"
+            },
             enabled = !busy && name.isNotBlank() && picked.isNotEmpty(),
             modifier = Modifier.padding(20.dp),
             onClick = {
