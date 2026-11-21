@@ -1,6 +1,5 @@
 package org.mesh.android.ui
 
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.background
@@ -104,7 +103,8 @@ object Routes {
 
 /**
  * Load something from the core and reload it after core events (R11).
- * Bursts are coalesced: at most one load runs at a time, the latest change
+ * Bursts are coalesced (`version` is a StateFlow, so a busy collector only
+ * sees the latest value): at most one load runs at a time, the latest change
  * is always loaded after it, and loads are spaced [RELOAD_GAP_MS] apart.
  * Before, every event cancelled and restarted the load; the cancelled FFI
  * calls kept running and queued on the core's lock, so a burst of receipts
@@ -114,7 +114,9 @@ object Routes {
 fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend MeshClient.() -> T): State<Result<T>?> {
     val current by rememberUpdatedState(block)
     return produceState<Result<T>?>(null, *keys) {
-        repo.version.conflate().collect {
+        // A StateFlow is conflated already: while a load runs, newer
+        // versions collapse into the latest, which is loaded next.
+        repo.version.collect {
             value = runCatching { repo.io(current) }
             delay(RELOAD_GAP_MS)
         }
