@@ -6,6 +6,10 @@ Android installs an APK over an existing app only if both are signed with the sa
 
 > App not installed as package conflicts with an existing package.
 
+## Debug builds have their own package
+
+Debug builds use the application ID `org.mesh.android.debug`. If a clean install still says "package conflicts with an existing package", something on the phone still holds the old ID `org.mesh.android` with another key: a copy in Android 15's Private Space, a work profile, Secure Folder or a "second space", or an unrelated app with that package. The installer shows the same message for a conflicting permission or provider name, and every such name here derives from the application ID. A separate debug ID avoids all of that, and lets a debug build sit beside a release build.
+
 ## Fix: one fixed debug key, kept as a repository secret
 
 The `android` job in `.github/workflows/ci.yml` writes the secret `DEBUG_KEYSTORE_B64` to `~/.android/debug.keystore` before building. It skips that step while the secret doesn't exist.
