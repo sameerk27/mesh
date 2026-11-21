@@ -107,6 +107,20 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
         }
         if (renaming) RenameDialog(repo, me?.displayName ?: "") { renaming = false }
 
+        // ───── Network ID (§4.1, R6) ─────
+        var rotating by remember { mutableStateOf(false) }
+        Heading("NETWORK ID")
+        Card {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Body(
+                    "Relays and network nodes see a network ID, separate from who you are. Getting a new one stops " +
+                        "them linking your past and future connections. Your contacts and groups keep working.",
+                )
+                SecondaryButton("Get a new network ID", { rotating = true }, enabled = me != null)
+            }
+        }
+        if (rotating) RotateDeviceKeyDialog(repo) { rotating = false }
+
         // ───── Screen 13: staying reachable ─────
         Heading("STAYING REACHABLE")
         Card {
@@ -200,6 +214,41 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
         Heading("BACKUP")
         Card { BackupSettings(repo) }
     }
+}
+
+/** Rotate the device key after a confirmation; networking reconnects. */
+@Composable
+private fun RotateDeviceKeyDialog(repo: MeshRepository, onDone: () -> Unit) {
+    var error by remember { mutableStateOf<String?>(null) }
+    var working by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = { if (!working) onDone() },
+        title = { Text("Get a new network ID?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Mesh reconnects with the new ID. Messages may take a little longer until your contacts' apps hear about it.")
+                error?.let { Text(it, fontSize = 13.sp, color = Mesh.Red) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !working,
+                onClick = {
+                    working = true
+                    scope.launch {
+                        runCatching { repo.rotateDeviceKey() }
+                            .onSuccess { onDone() }
+                            .onFailure {
+                                error = it.message ?: "Couldn't get a new network ID"
+                                working = false
+                            }
+                    }
+                },
+            ) { Text(if (working) "Reconnecting…" else "Get new ID") }
+        },
+        dismissButton = { TextButton(onClick = onDone, enabled = !working) { Text("Cancel") } },
+    )
 }
 
 /** Change our display name; contacts and groups see it with our card. */

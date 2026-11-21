@@ -589,6 +589,20 @@ impl MeshClient {
         self.me()?.ok_or_else(|| MeshError::internal("identity was not saved"))
     }
 
+    /// Rotate our device key, our PeerId on the network (§4.1, Settings):
+    /// relays and DHT nodes can no longer link connections before and after.
+    /// Contacts and groups get the new key with our card. Networking
+    /// restarts on the new key if it was running, and our paired nodes get
+    /// the new key for relay reservations.
+    pub async fn rotate_device_key(&self) -> Result<()> {
+        self.core(|c| c.rotate_device_key().map(|_| ()))?;
+        if matches!(self.shared.session()?.as_ref(), Session::Online(_)) {
+            self.run(|s| async move { s.restart(true).await }).await?;
+        }
+        self.allowlist_changed();
+        Ok(())
+    }
+
     /// Rename ourselves (Settings). Contacts and groups get the new name
     /// with our card; the QR carries it from now on.
     pub fn set_display_name(&self, display_name: String) -> Result<MyIdentity> {

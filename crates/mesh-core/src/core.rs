@@ -869,6 +869,38 @@ impl MeshCore {
         self.inner.lock().me.as_ref().map(|m| m.ik.public())
     }
 
+    /// §4.1: rotate our device key (DK), which is our libp2p PeerId, so
+    /// relays and DHT nodes can no longer link our past and future
+    /// connections. Contacts get our card again over their sessions and each
+    /// group an `update_card` commit; contacts still holding the old card
+    /// find the new DK in our locator, or use our mailbox. The running
+    /// network keeps the old key until it restarts: the caller (the FFI)
+    /// restarts it. Returns the new DK public key.
+    pub fn rotate_device_key(&self) -> Result<[u8; 32]> {
+        let mut events = Vec::new();
+        let fresh = DeviceKey::generate();
+        let public = fresh.public();
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, groups } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            let previous = std::mem::replace(&mut me.dk, fresh);
+            let done = store.write(|db| {
+                db.set_device_key(&me.dk.secret_bytes())?;
+                send_card_to_contacts(db, me)?;
+                Cx::new(db, me, groups, &mut events).refresh_own_group_cards()
+            });
+            if let Err(e) = done {
+                me.dk = previous;
+                return Err(e);
+            }
+            self.emit_all(events);
+        }
+        tracing::info!("rotated our device key");
+        self.wake();
+        Ok(public)
+    }
+
     /// Rename ourselves. Contacts get our card again over their sessions and
     /// each group an `update_card` commit (§5.5.3), so everyone sees the new
     /// name; the name is also in the QR from now on.
@@ -1966,6 +1998,34 @@ mod tests {
         alice.inner.flush_receipts();
         assert!(drain(&alice, &bob).iter().all(Result::is_ok));
         assert_eq!(bob.message(&id).unwrap().unwrap().status, DeliveryStatus::Delivered);
+    }
+
+    /// §4.1 / R6: a DK rotation is stored, survives a restart and reaches
+    /// contacts in our card.
+    #[tokio::test]
+    async fn device_key_rotation_reaches_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let carol = offline_core(dir.path(), "Carol", 3);
+        let carol_at_alice = alice.add_contact(&carol.my_contact_card_qr().unwrap()).unwrap();
+        let alice_at_carol = carol.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        alice.send_text(carol_at_alice, "hi", None).unwrap();
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        let old = card_of(&carol.contact(alice_at_carol).unwrap()).unwrap().device_key;
+
+        let new = alice.rotate_device_key().unwrap();
+        assert_ne!(old, new.to_vec());
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        assert_eq!(card_of(&carol.contact(alice_at_carol).unwrap()).unwrap().device_key, new.to_vec());
+        assert_eq!(decode_qr(&alice.my_contact_card_qr().unwrap()).unwrap().1.device_key, new.to_vec());
+        // Locators are signed for the new DK too.
+        let (loc, _) = alice.signed_locator(vec![]).unwrap();
+        assert_eq!(loc.device_key, new.to_vec());
+
+        drop(alice);
+        let store = Store::open(dir.path().join("Alice.db"), &[1; 32]).unwrap();
+        let again = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
+        assert_eq!(decode_qr(&again.my_contact_card_qr().unwrap()).unwrap().1.device_key, new.to_vec());
     }
 
     /// R6: a rename reaches contacts in our card, survives a restart, and

@@ -93,7 +93,7 @@ Crates (one Cargo workspace):
 | Locator secret (LS) | 32 random bytes | Derives and encrypts DHT locator records (§6.3) | When a contact is removed |
 | Mailbox owner key (MOK) | Ed25519, one per mailbox | Authenticates the user to a mailbox without revealing IK | On mailbox change |
 
-**Why DK and IK are separate:** the PeerId is visible to every DHT node and relay the phone talks to. If the PeerId *were* the identity, any relay could link a user's IP history to their identity forever. With a separate DK, the user can rotate DK to break that link. Contacts follow the rotation because the new DK arrives in a `DeviceUpdate` message signed by IK.
+**Why DK and IK are separate:** the PeerId is visible to every DHT node and relay the phone talks to. If the PeerId *were* the identity, any relay could link a user's IP history to their identity forever. With a separate DK, the user can rotate DK to break that link. Contacts follow the rotation because the new DK arrives in our re-sent `ContactCard` (a `ContactIntro`, signed by IK) and groups get an `update_card` commit; until then, contacts find the new DK in our locator (§6.3), which IK also signs. A separate `DeviceUpdate` body isn't needed. Rotation is on demand (Settings → Network ID): the app restarts networking on the new key and re-pushes its paired nodes' allowlists. Contacts' own phone nodes in `friends` scope learn the new DK only at their next allowlist update, so until then a relay reservation there may be refused; mail is unaffected because mailboxes authenticate by IK.
 
 ### 4.2 Contact card
 

@@ -168,6 +168,12 @@ class MeshRepository(context: Context) : EventListener {
         error("unreachable") // while (true) only leaves through return or throw
     }
 
+    /** A new network ID (device key, §4.1); networking restarts on it. */
+    suspend fun rotateDeviceKey() {
+        io { this.rotateDeviceKey() }
+        refresh()
+    }
+
     /** Rename ourselves; contacts and groups get it with our card. */
     suspend fun setDisplayName(name: String): MyIdentity {
         val me = io { this.setDisplayName(name) }
