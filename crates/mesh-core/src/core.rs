@@ -524,7 +524,7 @@ pub(crate) fn enqueue_via(
     message_id: Option<&MessageId>,
 ) -> Result<()> {
     let card = card_of(c)?;
-    let mut session = match db.sessions(c.id)?.first() {
+    let mut session = match db.sending_session(c.id)? {
         Some(s) => OlmSession::from_pickle(&s.pickle, &me.pickle_key)?,
         None => open_outbound(db, me, c, group, &card, None)?,
     };
@@ -727,7 +727,7 @@ impl MeshCore {
                         if !(bound.is_empty() || bound.iter().any(|(_, node)| *node == id)) {
                             continue;
                         }
-                        if db.sessions(c.id)?.is_empty() {
+                        if db.sending_session(c.id)?.is_none() {
                             // A new session opens with exactly that card.
                             open_outbound(db, me, &c, None, &card_of(&c)?, None)?;
                         } else {
@@ -1099,7 +1099,7 @@ impl MeshCore {
                 if c.state != ContactState::Accepted {
                     return Err(CoreError::ContactNotAccepted);
                 }
-                if !db.sessions(contact)?.is_empty() {
+                if db.sending_session(contact)?.is_some() {
                     return Ok(false);
                 }
                 let card = card_of(&c)?;
@@ -1143,7 +1143,19 @@ impl MeshCore {
             let (sender_ik, kind, ct) = open_envelope(&me.olm, &envelope)?;
             let auto = self.inner.config.auto_download;
             let outcome =
-                store.write(|db| receive_in_tx(db, me, groups, &hash, sender_ik, kind, &ct, auto, &mut events))?;
+                match store.write(|db| receive_in_tx(db, me, groups, &hash, sender_ik, kind, &ct, auto, &mut events)) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        // The transaction rolled back, but decrypting a
+                        // pre-key message may already have used a one-time
+                        // key in memory: go back to the stored account so
+                        // memory and disk agree.
+                        if let Some(stored) = store.db().identity()? {
+                            me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
+                        }
+                        return Err(e);
+                    }
+                };
             if outcome == Inbound::Held {
                 groups.hold(bytes.to_vec(), held_since.unwrap_or_else(now_ms));
             }
@@ -1265,8 +1277,19 @@ fn receive_in_tx(
         db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
     }
     db.mark_seen(hash, now)?;
-    let p = unpad_payload(&plaintext)?;
-    handle_payload(db, me, mem, &contact, p, now, auto_download, events)?;
+    // The ratchet has moved on and is saved. A payload we can't use (bad
+    // padding, a field from a newer version) is dropped on its own; failing
+    // the whole envelope would roll the session back and lose it.
+    let before = events.len();
+    let handled = db.savepoint(|db| {
+        let p = unpad_payload(&plaintext)?;
+        handle_payload(db, me, mem, &contact, p, now, auto_download, events)
+    });
+    if let Err(e) = handled {
+        events.truncate(before);
+        tracing::info!(error = %e, contact = contact.id, "dropping an unusable payload");
+        return Ok(Inbound::Dropped);
+    }
     Ok(Inbound::Accepted)
 }
 
@@ -1408,6 +1431,56 @@ fn announce_incoming(db: &Db<'_>, c: &ContactRow, row: &MessageRow, events: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_core(dir: &std::path::Path, name: &str, key: u8) -> MeshCore {
+        let store = Store::open(dir.join(format!("{name}.db")), &[key; 32]).unwrap();
+        let core = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
+        core.add_node("/ip4/203.0.113.7/udp/4001/quic-v1/p2p/12D3KooWLRPJAA5o6Z6nYVWDNKN1wFC6ZhnL6p2bXW2t7ZKGRjvm").unwrap();
+        core.create_identity(name).unwrap();
+        core
+    }
+
+    /// Deliver everything queued at `from` to `to`, returning each outcome.
+    fn drain(from: &MeshCore, to: &MeshCore) -> Vec<Result<Inbound>> {
+        let mut out = Vec::new();
+        loop {
+            let heads = from.inner.lock().store.db().outbox_heads().unwrap();
+            let Some(h) = heads.into_iter().next() else { return out };
+            out.push(to.receive(&h.envelope));
+            from.inner.lock().store.db().outbox_remove(h.seq).unwrap();
+        }
+    }
+
+    /// R1: a payload we can't use (here a receipt kind from a newer client)
+    /// is dropped on its own. The envelope isn't an error, so the session it
+    /// carried is kept and the conversation carries on.
+    #[tokio::test]
+    async fn an_unusable_payload_is_dropped_without_losing_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob) = (offline_core(dir.path(), "Alice", 1), offline_core(dir.path(), "Bob", 2));
+        let bob_at_alice = alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
+        {
+            let mut st = alice.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().unwrap();
+            store
+                .write(|db| {
+                    let c = db.contact(bob_at_alice)?.unwrap();
+                    let future = Receipt { kind: 99, message_ids: vec![vec![0; 16]], ..Default::default() };
+                    enqueue(db, me, &c, payload(Body::Receipt(future), None), None)
+                })
+                .unwrap();
+        }
+        alice.send_text(bob_at_alice, "still here", None).unwrap();
+        let outcomes = drain(&alice, &bob);
+        assert_eq!(outcomes.len(), 3, "intro, future receipt, text");
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        assert!(matches!(outcomes[1], Ok(Inbound::Dropped)));
+        let alice_at_bob = bob.contacts().unwrap()[0].id;
+        assert_eq!(bob.inner.lock().store.db().sessions(alice_at_bob).unwrap().len(), 1);
+        let texts: Vec<_> = bob.messages(alice_at_bob).unwrap().into_iter().map(|m| m.body).collect();
+        assert!(texts.contains(&crate::MessageBody::Text("still here".into())), "{texts:?}");
+    }
 
     fn node(id: i64, kind: NodeKind, availability: u32, ok: u32, fail: u32) -> NodeRow {
         NodeRow {

@@ -1,0 +1,56 @@
+# Code Review and Remediation Plan
+
+Review date: 2026-11-20. Scope: the whole workspace at `caea255` (Rust core, node, FFI, Android app), read against PROTOCOL.md v0.1.
+Status markers: **Fixed** (on this branch, with a test), **Planned** (phase and owner TBC).
+
+## Summary
+
+The architecture is sound and the crypto choices are conservative: vodozemac for Olm/Megolm, sealed sender with a fresh ephemeral key per envelope, an Argon2id-wrapped backup, and SQLCipher keyed from the Android Keystore. Clippy is clean under `-D warnings`. Fuzz targets cover every untrusted decoder. Most defects are in **failure paths**: what happens when a receive fails halfway, when a restore happens, or when the disk is unhappy. Some are also places where the spec says MUST and the code doesn't yet.
+
+## Findings
+
+| # | Severity | Area | Finding | Status |
+|---|---|---|---|---|
+| R1 | High | core receive | After an Olm message decrypted, any payload-level error (bad padding, an unknown receipt kind from a newer client, a malformed `reply_to`) failed the whole transaction. The ratchet advance and a new inbound session were rolled back, and the mailbox then deleted the envelope. A new session could be lost entirely: the one-time key was already gone from the in-memory account, so the sender's later pre-key messages failed too. | **Fixed**: payload handling runs in a savepoint; the session and `seen` mark always persist; a bad payload is `Dropped`. |
+| R2 | High | core receive | `create_inbound` mutates the in-memory `OlmAccount` before the intro card is verified. On a rejected envelope the DB rolled back but memory didn't, so memory and disk diverged until the next account save. The `lock()` comment ("every write is a transaction, so carrying on is safe") isn't true for in-memory `Me`/`GroupMemory`. | **Fixed**: any failed receive reloads the account from the store. |
+| R3 | High | mailbox sync | `sync_account` deleted every fetched envelope whatever the error, including disk-full and SQLCipher errors. Transient local failure meant permanent message loss. | **Fixed**: store/IO/no-identity errors leave the envelope on the node and stop the batch. |
+| R4 | High | backup | Restoring rolls Olm sessions back; the next send reused sending-chain positions the old phone had already used (message-key reuse; the contact also drops them as replays). This was documented but not mitigated. | **Fixed**: migration v7 adds `sessions.receive_only`. Restore marks every session receive-only, so the first send opens a fresh session with our card. |
+| R5 | Medium | privacy | §6.3 requires rotating the locator secret when a contact is removed. Nothing rotates it: `block_contact` keeps LS, so a blocked contact can still find the user's current IP through the DHT. There is no remove-contact API. | Planned (P10-a) |
+| R6 | Medium | spec gaps | `DeviceUpdate`, `KeyUpdate`, `ProfileUpdate` and `MailboxUpdate` are ignored on receive. DK never rotates, which defeats the IK/DK split's stated purpose (§4.1). The fallback key never rotates after use or weekly (§5.2). | Planned (P10-b) |
+| R7 | Medium | crypto hygiene | `curve25519_secret()` serialises the whole Olm account to JSON on **every** received envelope to pull out one key. Copies of all account secrets (identity, fallback, one-time keys) are left unzeroised on the heap, and it costs O(account size) per message. The Olm identity key is also reused for sealed-sender ECDH (cross-protocol key reuse; HKDF domain separation mitigates it, but it is not ideal). | Planned (P10-c): cache the secret in `Me` behind `Zeroizing`; longer term, a dedicated sealing key in the card (protocol v2). |
+| R8 | Medium | reliability | "Held" envelopes (group traffic that arrives before its commit or intro) live only in memory for up to 1 h, after the mailbox copy is deleted. A process kill on Android loses them. Anyone holding a card can fill the 512-slot queue and evict legitimate entries. | Planned (P10-d): persist held envelopes; cap them per sender. |
+| R9 | Medium | node | All mailbox and keys requests run synchronously on SQLite under one `std::Mutex` inside the swarm event loop (no `spawn_blocking`). One slow query stalls every peer. The quota `sum(size)` read every envelope blob, because `size` sits after `data` in the row. | Partly fixed: covering indexes `(mok, size)`. Planned (P10-e): move service calls to a blocking pool; keep per-account byte counters. |
+| R10 | Medium | Android | `MeshRepository` (Keystore unwrap, SQLCipher open, migrations) is built on the main thread in `Application.onCreate`. That risks a cold-start ANR. If `DbKey.load` throws, the app crashes on every launch with no recovery screen. | Planned (P10-f) |
+| R11 | Low | Android | The UI reloads whole lists on every core event (`version` bump), including transfer progress. It is fine at small scale and gets janky with groups and media. | Planned (P10-f) |
+| R12 | Low | backup | The KDF parameter ceiling read from a backup file was 1 GiB of Argon2 memory, enough to get the app OOM-killed while opening a crafted file. | **Fixed**: 256 MiB ceiling. |
+| R13 | Low | groups | §5.5.5 says receivers track the highest Megolm index per session and drop replays. The index is ignored; `message_id` dedup hides this for display only. | Planned (P10-d) |
+| R14 | Low | core | `add_contact` on an existing *Request* contact sets Accepted without queuing the held delivery receipts that `accept_contact` sends. | Planned |
+| R15 | Low | hygiene | The SQLCipher key's hex `String` (store/lib.rs) and the Kotlin `ByteArray` key aren't wiped after use. `DbKey` writes its temp file without fsync. | Planned |
+| R16 | Test | CI | `groups::message_before_its_key_waits_for_it` was flaky under parallel load (3 of 12 runs failed). It read the DB, which commits before events are emitted, then drained the event queue. | **Fixed**: waits for the event. 10 of 10 parallel runs passed after the fix. |
+
+## Remediation phases
+
+**P10-a · Locator secret rotation (R5).** Size M. Add `remove_contact`. On block or remove: new LS, bump `issued_at`, queue a fresh `ContactIntro` to every remaining accepted contact, and keep the old LS published until each one acks (outbox status), then stop. Done when a blocked contact's `Route` no longer resolves the user's locator in a FakeNet test.
+
+**P10-b · Key and device updates (R6).** Size L. Handle `KeyUpdate` (verify IK signature, replace the fallback key in the stored card), then `DeviceUpdate`, `MailboxUpdate` and `ProfileUpdate`. Rotate the fallback key after first use and weekly, and forget the previous key after 7 days. Done when tests cover the receive path of each update and a tampered signature is refused.
+
+**P10-c · Sealed-sender key handling (R7).** Size S. Extract the Curve25519 secret once at load, keep it in `Me` as `Zeroizing`, and drop per-envelope pickling. Record the protocol-v2 item (separate sealing key) in §13.
+
+**P10-d · Durable held queue and Megolm replay (R8, R13).** Size M. Add a `held_envelopes` table (hash, bytes, since), capped per claimed sender and per group. Store `max_index` per inbound Megolm session and drop indexes at or below it (allowing for the out-of-order window).
+
+**P10-e · Node concurrency (R9).** Size M. Run `Service` calls in `spawn_blocking`, keep per-account byte counters in memory (seeded at start), and add a load test with N concurrent depositors.
+
+**P10-f · Android start-up and rendering (R10, R11).** Size M. Lazy-init `MeshRepository` off the main thread behind a splash state. Add a recovery screen on key or DB failure (restore from backup, or reset). Move to per-conversation flows instead of global reloads.
+
+## QA run on this branch
+
+| Check | Result |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | Pass |
+| `cargo test --workspace --no-fail-fast` | Pass: 180 tests, 0 failures |
+| Group suite under parallel load (`--test-threads=6`, 10 runs) | Pass: 10 of 10 (it failed 3 of 12 before R16) |
+| R1 and R4 regression tests with the fix reverted | Fail as expected, so the tests catch the bug |
+| `cargo llvm-cov -p mesh-crypto --fail-under-lines 85` | Not run locally (tool not installed); CI runs it |
+| Android `assembleDebug` | Not run locally: this environment blocks `dl.google.com` (no SDK/NDK). CI's `android` job builds the APK. |
+
+New tests: `core::tests::an_unusable_payload_is_dropped_without_losing_the_session` (R1), the extended `backup::tests::backup_restores_identity_contacts_and_messages_under_a_new_key` (R4, end to end: the contact reads messages from both the old and the restored phone), `db::tests::savepoint_undoes_only_its_own_writes` and `db::tests::restored_sessions_are_never_used_for_sending`.

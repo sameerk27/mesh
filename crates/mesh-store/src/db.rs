@@ -115,6 +115,22 @@ impl<'c> Db<'c> {
         Self { conn }
     }
 
+    /// Run `f` inside a savepoint of the current transaction: its writes are
+    /// undone if it fails, while the enclosing transaction carries on.
+    pub fn savepoint<T, E: From<StoreError>>(&self, f: impl FnOnce(&Db<'c>) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        self.conn.execute_batch("SAVEPOINT mesh_sp").map_err(StoreError::from)?;
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("RELEASE mesh_sp").map_err(StoreError::from)?;
+                Ok(v)
+            }
+            Err(e) => {
+                self.conn.execute_batch("ROLLBACK TO mesh_sp; RELEASE mesh_sp").map_err(StoreError::from)?;
+                Err(e)
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn conn(&self) -> &Connection {
         self.conn
@@ -246,6 +262,27 @@ impl<'c> Db<'c> {
             Ok(SessionRow { session_id: r.get(0)?, contact_id: r.get(1)?, pickle: r.get(2)?, last_used_ms: r.get(3)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest session we may encrypt with: not one restored from a
+    /// backup (see [`Db::retire_sessions_for_sending`]).
+    pub fn sending_session(&self, contact: ContactId) -> Result<Option<SessionRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id, contact_id, pickle, last_used_ms FROM sessions
+                 WHERE contact_id = ?1 AND receive_only = 0 ORDER BY last_used_ms DESC, rowid DESC LIMIT 1",
+                [contact],
+                |r| Ok(SessionRow { session_id: r.get(0)?, contact_id: r.get(1)?, pickle: r.get(2)?, last_used_ms: r.get(3)? }),
+            )
+            .optional()?)
+    }
+
+    /// Mark every stored session receive-only. Called after a restore: the
+    /// old phone may already have sent on these chains, and sending again
+    /// would reuse message keys. Returns how many sessions were retired.
+    pub fn retire_sessions_for_sending(&self) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE sessions SET receive_only = 1 WHERE receive_only = 0", [])?)
     }
 
     pub fn upsert_session(&self, s: &SessionRow) -> Result<()> {
@@ -1021,6 +1058,43 @@ mod tests {
         assert_eq!(c.card, vec![8; 4]);
         assert_eq!(db.contacts().unwrap().len(), 2);
         assert!(db.contact(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn savepoint_undoes_only_its_own_writes() {
+        let mut s = store();
+        let out: Result<()> = s.write(|db| {
+            db.add_node("/dns4/kept", 1)?;
+            let inner: Result<()> = db.savepoint(|db| {
+                db.add_node("/dns4/undone", 1)?;
+                Err(StoreError::Corrupt("boom"))
+            });
+            assert!(inner.is_err());
+            Ok(())
+        });
+        out.unwrap();
+        let nodes = s.db().nodes().unwrap();
+        assert_eq!(nodes.len(), 1);
+    }
+
+    #[test]
+    fn restored_sessions_are_never_used_for_sending() {
+        let s = store();
+        let db = s.db();
+        let c = contact(&db, 1);
+        db.upsert_session(&SessionRow { session_id: "old".into(), contact_id: c, pickle: "p".into(), last_used_ms: 10 })
+            .unwrap();
+        assert_eq!(db.sending_session(c).unwrap().unwrap().session_id, "old");
+        assert_eq!(db.retire_sessions_for_sending().unwrap(), 1);
+        assert!(db.sending_session(c).unwrap().is_none());
+        // Still there for decrypting late messages, even after use.
+        db.upsert_session(&SessionRow { session_id: "old".into(), contact_id: c, pickle: "p2".into(), last_used_ms: 99 })
+            .unwrap();
+        assert_eq!(db.sessions(c).unwrap().len(), 1);
+        assert!(db.sending_session(c).unwrap().is_none());
+        db.upsert_session(&SessionRow { session_id: "new".into(), contact_id: c, pickle: "n".into(), last_used_ms: 5 })
+            .unwrap();
+        assert_eq!(db.sending_session(c).unwrap().unwrap().session_id, "new");
     }
 
     #[test]

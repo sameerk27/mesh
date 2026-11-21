@@ -298,6 +298,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE inboxes ADD COLUMN group_ref INTEGER REFERENCES groups(id) ON DELETE SET NULL;
     ALTER TABLE outbox ADD COLUMN group_ref INTEGER REFERENCES groups(id) ON DELETE CASCADE;
     "#,
+    // v7: sessions restored from a backup are rolled back to when the backup
+    // was made. Their sending chain may already have been used by the old
+    // phone, so they may decrypt late messages but never encrypt again.
+    r#"
+    ALTER TABLE sessions ADD COLUMN receive_only INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

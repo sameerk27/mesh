@@ -50,7 +50,8 @@ impl Default for KdfParams {
 impl KdfParams {
     /// Ceilings for parameters read from a file: a crafted backup must not
     /// make the phone allocate gigabytes or spin for hours.
-    const MAX_M_KIB: u32 = 1024 * 1024;
+    /// 256 MiB: four times the default, and still allocatable on a phone.
+    const MAX_M_KIB: u32 = 256 * 1024;
     const MAX_T: u32 = 16;
     const MAX_P: u32 = 8;
 
