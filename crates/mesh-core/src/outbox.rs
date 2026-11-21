@@ -103,7 +103,11 @@ impl Inner {
                 }
             }
         };
-        let changed = self.with_store(|db| {
+        // Hold the lock until the status event is out, so it is ordered
+        // with every other change (a receipt's `Delivered` can't overtake
+        // our `Sent`).
+        let mut st = self.lock();
+        let changed = st.store.write(|db| {
             match &outcome {
                 Outcome::Retry(at, e) => {
                     db.outbox_retry_later(row.seq, *at, e)?;
@@ -133,14 +137,17 @@ impl Inner {
             {
                 db.set_upload(id, TransferState::Pending)?;
             }
-            Ok(db.advance_status(id, row.contact_id, to)?.map(|s| (*id, s)))
+            Ok::<_, crate::CoreError>(db.advance_status(id, row.contact_id, to)?.map(|s| (*id, s)))
         });
+        match changed {
+            // Our group messages have no single contact (§5.5.7).
+            Ok(Some((id, status))) => self.emit_status(id, if row.group.is_some() { 0 } else { row.contact_id }, status),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "outbox store operation failed"),
+        }
+        drop(st);
         if needs_upload {
             self.media_wake.notify_one();
-        }
-        if let Some((id, status)) = changed {
-            // Our group messages have no single contact (§5.5.7).
-            self.emit_status(id, if row.group.is_some() { 0 } else { row.contact_id }, status);
         }
     }
 }

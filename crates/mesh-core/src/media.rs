@@ -151,8 +151,9 @@ impl MeshCore {
                 db.insert_media(&id, TransferState::Done)?;
                 enqueue(db, me, &c, p, Some(&id))
             })?;
+            // Under the lock, before the outbox worker can move it on.
+            self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         }
-        self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         self.wake();
         Ok(id)
     }
@@ -207,7 +208,7 @@ impl MeshCore {
             let mut st = self.inner.lock();
             let State { store, me, groups } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
-            store.write(|db| {
+            let id = store.write(|db| {
                 let id = Cx::new(db, me, groups, &mut events).send_message(
                     group,
                     p,
@@ -217,10 +218,13 @@ impl MeshCore {
                 db.put_chunks(&id, &chunks)?;
                 db.insert_media(&id, TransferState::Done)?;
                 Ok::<_, CoreError>(id)
-            })?
+            })?;
+            // Under the lock, before the outbox worker can move it on.
+            self.emit(Event::Status { id, contact: 0, status: DeliveryStatus::Queued });
+            (id, self.emit_all(events))
         };
-        self.after(events);
-        self.emit(Event::Status { id, contact: 0, status: DeliveryStatus::Queued });
+        let (id, media) = id;
+        self.wake_after(media);
         Ok(id)
     }
 
