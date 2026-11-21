@@ -7,10 +7,11 @@
 //!
 //! **Restoring rolls the Olm sessions back** to when the backup was made.
 //! Messages that arrive afterwards still decrypt (the receiving ratchet moves
-//! forward), but a message we send before hearing from a contact again
-//! reuses a chain position that contact has already seen. That is why
-//! backups are meant for moving to a new phone or reinstalling, restored
-//! once, and why this is on the list for the external review (§11).
+//! forward), but sending on a restored session could reuse a chain position
+//! the old phone already used. So restore marks every session receive-only,
+//! and the first message to each contact opens a fresh session (with our
+//! card as its first payload). Backups are still meant for moving to a new
+//! phone or reinstalling, restored once.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -136,6 +137,9 @@ pub fn restore_backup(backup: &Path, passphrase: &str, db_path: &Path, db_key: &
     // register again either way.
     store.db().set_setting(crate::core::PUSH_ENDPOINT, None)?;
     store.db().reregister_all()?;
+    // Never encrypt on a rolled-back chain: the next message to each contact
+    // opens a fresh session instead (key reuse otherwise, see module docs).
+    store.db().retire_sessions_for_sending()?;
     Ok(())
 }
 
@@ -192,8 +196,38 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(restored.mailbox_accounts().unwrap().iter().all(|a| !a.registered), "registers again");
         assert_eq!(restored.push_endpoint().unwrap(), None, "the old phone's push endpoint is dropped");
-        // The restored phone can keep talking.
+        // The restored phone can keep talking, on a fresh session: the one
+        // restored from the backup may decrypt but never encrypt again (R4).
         restored.send_text(contacts[0].id, "after restore", None).unwrap();
+        {
+            let st = restored.inner.lock();
+            let db = st.store.db();
+            let sessions = db.sessions(contacts[0].id).unwrap();
+            assert_eq!(sessions.len(), 2, "a new outbound session was opened");
+            let sending = db.sending_session(contacts[0].id).unwrap().unwrap();
+            assert!(!alice.inner.lock().store.db().sessions(bob_id).unwrap().iter().any(|s| s.session_id == sending.session_id));
+        }
+        // Bob reads both what the old phone queued and what the new one sent.
+        for phone in [&alice, &restored] {
+            loop {
+                let heads = phone.inner.lock().store.db().outbox_heads().unwrap();
+                let Some(h) = heads.into_iter().next() else { break };
+                bob.receive(&h.envelope).unwrap();
+                phone.inner.lock().store.db().outbox_remove(h.seq).unwrap();
+            }
+        }
+        let alice_at_bob = bob.contacts().unwrap()[0].id;
+        let texts: Vec<String> = bob
+            .messages(alice_at_bob)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match m.body {
+                crate::MessageBody::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"kept in the backup".to_string()), "{texts:?}");
+        assert!(texts.contains(&"after restore".to_string()), "{texts:?}");
     }
 
     #[tokio::test]

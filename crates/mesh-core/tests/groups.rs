@@ -368,11 +368,27 @@ async fn message_before_its_key_waits_for_it() {
     let mut events = c.core.subscribe();
     net.release(&c.ik, true);
     until("Carol shows it", 30, || c.texts(refs[2]).contains(&"key comes second".to_string())).await;
+    // The row is committed before the core emits its events (they go out
+    // once the store lock is released), so wait for the event itself rather
+    // than draining whatever happens to be queued already.
     let mut shown = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match events.try_recv() {
+            Ok(Event::Message(m)) => {
+                assert_eq!(m.group, Some(refs[2]));
+                assert_eq!(m.sender_name.as_deref(), Some("Bob"));
+                shown += 1;
+            }
+            Ok(_) => {}
+            Err(_) if shown > 0 => break,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    // Anything still in flight would be a duplicate.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     while let Ok(ev) = events.try_recv() {
-        if let Event::Message(m) = ev {
-            assert_eq!(m.group, Some(refs[2]));
-            assert_eq!(m.sender_name.as_deref(), Some("Bob"));
+        if matches!(ev, Event::Message(_)) {
             shown += 1;
         }
     }

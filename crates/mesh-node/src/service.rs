@@ -138,6 +138,8 @@ CREATE TABLE IF NOT EXISTS envelopes (
 );
 CREATE INDEX IF NOT EXISTS envelopes_by_mok ON envelopes(mok, id);
 CREATE INDEX IF NOT EXISTS envelopes_by_age ON envelopes(deposited_at);
+-- Covers the per-account quota sum, so a deposit never reads envelope blobs.
+CREATE INDEX IF NOT EXISTS envelopes_size_by_mok ON envelopes(mok, size);
 CREATE TABLE IF NOT EXISTS one_time_keys (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     mok             BLOB    NOT NULL REFERENCES accounts(mok) ON DELETE CASCADE,
@@ -156,6 +158,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS chunks_by_mok ON chunks(mok);
 CREATE INDEX IF NOT EXISTS chunks_by_age ON chunks(stored_at);
+CREATE INDEX IF NOT EXISTS chunks_size_by_mok ON chunks(mok, size);
 CREATE TABLE IF NOT EXISTS fallback_keys (
     mok             BLOB    PRIMARY KEY REFERENCES accounts(mok) ON DELETE CASCADE,
     key_update      BLOB    NOT NULL

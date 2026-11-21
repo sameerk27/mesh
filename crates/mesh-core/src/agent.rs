@@ -574,20 +574,27 @@ impl Shared {
             let fetched = call(mailbox_request::Op::Fetch(MbxFetch { ids })).await?;
             expect_ok(&fetched, "fetch")?;
             let mut done = Vec::new();
+            let mut stalled = false;
             for item in fetched.items {
                 match self.core.receive(&item.envelope) {
                     Ok(_) => {}
+                    // A local failure (disk, database): the envelope is fine,
+                    // so leave it on the node and try again on the next sync.
+                    Err(e) if is_local_failure(&e) => {
+                        tracing::warn!(id = item.id, error = %e, "keeping mailbox envelope for a retry");
+                        stalled = true;
+                        break;
+                    }
                     // Undecryptable now means undecryptable forever; don't loop on it.
                     Err(e) => tracing::info!(id = item.id, error = %e, "discarding mailbox envelope"),
                 }
                 done.push(item.id);
             }
-            if done.is_empty() {
-                break;
+            if !done.is_empty() {
+                processed += done.len();
+                expect_ok(&call(mailbox_request::Op::Delete(MbxDelete { ids: done })).await?, "delete")?;
             }
-            processed += done.len();
-            expect_ok(&call(mailbox_request::Op::Delete(MbxDelete { ids: done })).await?, "delete")?;
-            if !list.more && !fetched.more {
+            if stalled || (!list.more && !fetched.more) {
                 break;
             }
         }
@@ -679,4 +686,9 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+/// Errors that say nothing about the envelope itself: retrying later may work.
+fn is_local_failure(e: &CoreError) -> bool {
+    matches!(e, CoreError::Store(_) | CoreError::Io(_) | CoreError::NoIdentity)
 }
