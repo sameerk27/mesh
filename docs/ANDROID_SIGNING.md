@@ -1,0 +1,37 @@
+# Android debug signing in CI
+
+## Why updates fail
+
+Android installs an APK over an existing app only if both are signed with the same key. The app has no signing configuration, so Gradle signs debug builds with `~/.android/debug.keystore`. Each GitHub Actions runner starts empty and generates a new random keystore, so every CI build carries a different signature. Installing one over the last then fails with:
+
+> App not installed as package conflicts with an existing package.
+
+## Fix: one fixed debug key, kept as a repository secret
+
+The `android` job in `.github/workflows/ci.yml` writes the secret `DEBUG_KEYSTORE_B64` to `~/.android/debug.keystore` before building. It skips that step while the secret doesn't exist.
+
+Do **not** commit the keystore. Whoever holds it can build an APK that installs over Mesh as an "update" and reads its data. Treat it like any signing key.
+
+1. Generate the keystore on your own machine. It uses Gradle's default debug alias and passwords, so no Gradle change is needed:
+
+   ```bash
+   keytool -genkeypair -v -keystore mesh-debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mesh Debug"
+   ```
+
+2. Base64-encode it:
+
+   ```bash
+   base64 -w0 mesh-debug.keystore > mesh-debug.keystore.b64
+   ```
+
+   On macOS, use `base64 -i mesh-debug.keystore -o mesh-debug.keystore.b64`.
+
+3. In GitHub, open the repository's **Settings → Secrets and variables → Actions → New repository secret**. Name it `DEBUG_KEYSTORE_B64` and paste the contents of `mesh-debug.keystore.b64`.
+
+4. Store `mesh-debug.keystore` somewhere safe, such as a password manager, and delete the local `.b64` file.
+
+Once the secret is set, every later CI build is signed with the same key and installs as an update. **One more uninstall is needed:** the app on the phone today was signed by a random runner key, so the first build with the fixed key can't update it either. Export a Mesh backup first (Settings), uninstall, install, and restore it during setup.
+
+## Release builds
+
+Release builds need their own key, separate from this debug one and never in CI logs. That is out of scope here (BUILD_PLAN.md D2: F-Droid/APK first).
