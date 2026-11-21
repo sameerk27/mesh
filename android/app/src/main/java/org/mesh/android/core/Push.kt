@@ -60,7 +60,7 @@ object Push {
     fun disable(context: Context) {
         runCatching { UnifiedPush.unregister(context, INSTANCE) }
         runCatching { UnifiedPush.removeDistributor(context) }
-        repo(context).setPushEndpoint(null)
+        repo(context)?.setPushEndpoint(null)
     }
 
     private fun register(context: Context) {
@@ -68,7 +68,8 @@ object Push {
             .onFailure { Log.w(TAG, "register failed", it) }
     }
 
-    internal fun repo(context: Context) = (context.applicationContext as MeshApp).repo
+    /** Null if start-up failed (R10): push events are then ignored. */
+    internal fun repo(context: Context) = (context.applicationContext as MeshApp).repoOrNull()
 
     private const val INSTANCE = "default"
 }
@@ -76,7 +77,7 @@ object Push {
 /** Receives endpoints and wake-ups from the distributor app. */
 class PushReceiver : PushService() {
     override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
-        val repo = Push.repo(this)
+        val repo = Push.repo(this) ?: return
         repo.settings.setPushError(null)
         repo.setPushEndpoint(endpoint.url)
     }
@@ -87,7 +88,7 @@ class PushReceiver : PushService() {
     }
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {
-        val repo = Push.repo(this)
+        val repo = Push.repo(this) ?: return
         repo.settings.setPushError(
             when (reason) {
                 FailedReason.NETWORK -> "The push app could not reach its server. It will retry."
@@ -100,6 +101,6 @@ class PushReceiver : PushService() {
     }
 
     override fun onUnregistered(instance: String) {
-        Push.repo(this).setPushEndpoint(null)
+        Push.repo(this)?.setPushEndpoint(null)
     }
 }

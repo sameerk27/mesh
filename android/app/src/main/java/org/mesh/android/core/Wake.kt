@@ -51,7 +51,8 @@ object Wake {
 
 class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        val repo = (applicationContext as MeshApp).repo
+        // Start-up failed (R10): nothing to wake; don't retry in a loop.
+        val repo = (applicationContext as MeshApp).repoOrNull() ?: return Result.failure()
         return runCatching { repo.wake() }
             .onFailure { Log.w("MeshWake", "wake failed", it) }
             .fold({ Result.success() }, { Result.retry() })

@@ -16,20 +16,31 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import org.mesh.android.core.MeshRepository
 import org.mesh.android.ui.MeshNav
+import org.mesh.android.ui.screens.SplashScreen
+import org.mesh.android.ui.screens.StartupFailedScreen
 import org.mesh.android.ui.screens.LockScreen
 import org.mesh.android.ui.theme.MeshTheme
 
 class MainActivity : ComponentActivity() {
-    private val repo get() = (application as MeshApp).repo
+    private val app get() = application as MeshApp
+
+    /** The repository once start-up is done; the UI waits for it (R10). */
+    private val repo get() = app.readyRepo()
+
+    /** A notification tap that came before start-up finished. */
+    private var pendingChat = 0L
 
     /** Android 8–9: the device's own PIN/pattern/password screen. */
     private val confirmCredential = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == RESULT_OK) repo.lock.unlocked() else repo.lock.promptClosed()
+        val lock = repo?.lock ?: return@registerForActivityResult
+        if (it.resultCode == RESULT_OK) lock.unlocked() else lock.promptClosed()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,24 +54,42 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) openFrom(intent)
         setContent {
             MeshTheme {
-                val lockOn by repo.lock.enabled.collectAsState()
-                val locked by repo.lock.locked.collectAsState()
-                // With the lock on, keep chats out of the recents thumbnail and screenshots.
-                LaunchedEffect(lockOn) {
-                    if (lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-                Box(Modifier.fillMaxSize()) {
-                    MeshNav(repo)
-                    if (locked) LockScreen(onUnlock = ::authenticate)
+                val startup by app.startup.collectAsState()
+                when (val s = startup) {
+                    Startup.Loading -> SplashScreen()
+                    is Startup.Failed -> StartupFailedScreen(s.error, onErase = app::eraseAllData)
+                    is Startup.Ready -> ReadyContent(s.repo)
                 }
             }
         }
     }
 
+    @Composable
+    private fun ReadyContent(repo: MeshRepository) {
+        val lockOn by repo.lock.enabled.collectAsState()
+        val locked by repo.lock.locked.collectAsState()
+        // With the lock on, keep chats out of the recents thumbnail and screenshots.
+        LaunchedEffect(lockOn) {
+            if (lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        // onResume ran before start-up finished: catch up now.
+        LaunchedEffect(repo) {
+            repo.lock.resumed()
+            if (pendingChat != 0L) {
+                repo.openChatLater(pendingChat)
+                pendingChat = 0L
+            }
+        }
+        Box(Modifier.fillMaxSize()) {
+            MeshNav(repo)
+            if (locked) LockScreen(onUnlock = ::authenticate)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        repo.lock.resumed()
+        repo?.lock?.resumed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -72,12 +101,14 @@ class MainActivity : ComponentActivity() {
     private fun openFrom(intent: Intent?) {
         // Contacts are positive ids, groups negative (groupKey); 0 means none.
         val contact = intent?.getLongExtra(EXTRA_CONTACT, 0L) ?: 0L
-        if (contact != 0L) repo.openChatLater(contact)
+        if (contact == 0L) return
+        val r = repo
+        if (r != null) r.openChatLater(contact) else pendingChat = contact
     }
 
     /** Ask for a fingerprint, face or the device credential. */
     private fun authenticate() {
-        val lock = repo.lock
+        val lock = repo?.lock ?: return
         if (!lock.deviceSecure()) {
             // The screen lock was removed since: nothing left to check against.
             lock.unlocked()

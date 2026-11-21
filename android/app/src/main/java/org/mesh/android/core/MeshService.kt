@@ -33,7 +33,9 @@ import org.mesh.android.R
  * the core online briefly instead.
  */
 class MeshService : Service() {
-    private val repo get() = (application as MeshApp).repo
+    /** Null only when start-up failed (R10): then the service stops at once. */
+    private var opened: MeshRepository? = null
+    private val repo get() = checkNotNull(opened)
     private lateinit var cm: ConnectivityManager
     private var lastKind: NetKind? = null
 
@@ -59,6 +61,13 @@ class MeshService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        opened = (application as MeshApp).repoOrNull()
+        if (opened == null) {
+            // Android requires startForeground even when we stop right away.
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(false), dataSyncType())
+            stopSelf()
+            return
+        }
         promote()
         repo.hold(HOLD)
         cm = getSystemService(ConnectivityManager::class.java)
@@ -66,14 +75,17 @@ class MeshService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (opened == null) return START_NOT_STICKY
         // Called again when always-on is switched: update type and notification.
         promote()
         return if (repo.settings.alwaysOn.value) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        runCatching { cm.unregisterNetworkCallback(callback) }
-        repo.release(HOLD)
+        if (opened != null) {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+            repo.release(HOLD)
+        }
         super.onDestroy()
     }
 
@@ -93,11 +105,13 @@ class MeshService : Service() {
         val type = when {
             always && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            else -> 0
+            else -> dataSyncType()
         }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(always), type)
     }
+
+    private fun dataSyncType() =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
 
     private fun notification(always: Boolean): Notification {
         val open = PendingIntent.getActivity(
@@ -132,7 +146,8 @@ class MeshService : Service() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        val repo = (context.applicationContext as MeshApp).repo
+        // Start-up failed: nothing to restart; the app shows why when opened.
+        val repo = (context.applicationContext as MeshApp).repoOrNull() ?: return
         when (repo.settings.nodeRole.value) {
             NodeRole.DEDICATED -> NodeService.start(context)
             NodeRole.HELPER -> Helper.schedule(context)
