@@ -501,6 +501,28 @@ impl<'a, 'c> Cx<'a, 'c> {
 
     /// Commit `changes` as the next epoch, apply it here and fan it out to
     /// every member of the old and the new state (§5.5.3).
+    /// Re-issue our own card in every group we are in, keeping our group
+    /// inboxes (an `update_card` commit any member may make, §5.5.3): used
+    /// when our fallback key rotates. One group failing doesn't stop the rest.
+    pub(crate) fn refresh_own_group_cards(&mut self) -> Result<()> {
+        let db = self.db;
+        for g in db.groups()? {
+            if g.state != GroupState::Joined {
+                continue;
+            }
+            let before = self.events.len();
+            let r = db.savepoint(|db| {
+                let card = self.me.current_group_card(db, g.id, &g.group_id)?;
+                self.commit(g.id, vec![GroupChange { change: Some(Change::UpdateCard(card)) }])
+            });
+            if let Err(e) = r {
+                self.events.truncate(before);
+                tracing::info!(error = %e, group = g.id, "could not refresh our group card");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit(&mut self, g: GroupRef, mut changes: Vec<GroupChange>) -> Result<()> {
         let (row, cur) = self.current(g)?;
         if row.state != GroupState::Joined {
