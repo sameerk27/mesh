@@ -23,8 +23,8 @@ The architecture is sound and the crypto choices are conservative: vodozemac for
 | R10 | Medium | Android | `MeshRepository` (Keystore unwrap, SQLCipher open, migrations) is built on the main thread in `Application.onCreate`. That risks a cold-start ANR. If `DbKey.load` throws, the app crashes on every launch with no recovery screen. | Planned (P10-f) |
 | R11 | Low | Android | The UI reloads whole lists on every core event (`version` bump), including transfer progress. It is fine at small scale and gets janky with groups and media. | Planned (P10-f) |
 | R12 | Low | backup | The KDF parameter ceiling read from a backup file was 1 GiB of Argon2 memory, enough to get the app OOM-killed while opening a crafted file. | **Fixed**: 256 MiB ceiling. |
-| R13 | Low | groups | §5.5.5 says receivers track the highest Megolm index per session and drop replays. The index is ignored; `message_id` dedup hides this for display only. | Planned (P10-d) |
-| R14 | Low | core | `add_contact` on an existing *Request* contact sets Accepted without queuing the held delivery receipts that `accept_contact` sends. | Planned |
+| R13 | Low | groups | §5.5.5 says receivers drop replayed Megolm indexes, but the index was ignored; `message_id` dedup only hid replays until the user deleted the original. The spec's "highest index" rule would also drop real out-of-order messages. | **Fixed**: migration v9 records every opened index per session (cascading away with it); a second copy is dropped. The spec now says "set", not "highest". |
+| R14 | Low | core | `add_contact` on an existing *Request* contact sets Accepted without queuing the held delivery receipts that `accept_contact` sends. | **Fixed**: scanning a requester owes those receipts; the test fails without the fix (`Sent` instead of `Delivered`). |
 | R15 | Low | hygiene | The Kotlin `ByteArray` holding the SQLCipher key isn't wiped after use, and `DbKey` writes its temp file without fsync. *Correction:* the review also listed the store's hex key string, but `Store::init` already wipes it (`Zeroizing`). | Planned |
 | R16 | Test | CI | `groups::message_before_its_key_waits_for_it` was flaky under parallel load (3 of 12 runs failed). It read the DB, which commits before events are emitted, then drained the event queue. | **Fixed**: waits for the event. 10 of 10 parallel runs passed after the fix. |
 | R17 | Medium | core events | Found by CI on this branch, already on `master`: events were emitted after the state lock was released, so a message's status could reach the UI out of order (`Mailbox` then `Queued`, `Delivered` then `Sent`). The group sends even woke the outbox worker before emitting `Queued`. It reproduced in 1 of 8 runs of the 1000-message test on 2 CPUs. | **Fixed**: every transaction emits its events before releasing the lock and wakes workers afterwards; 10 of 10 runs passed on 2 CPUs. |
@@ -39,7 +39,7 @@ The architecture is sound and the crypto choices are conservative: vodozemac for
 
 **P10-c · Sealed-sender key handling (R7).** Caching and scrubbing are done on this branch. Still open: give cards a dedicated sealing key so the Olm identity key isn't reused for sealed sender. That is a wire change, so it goes in protocol v2 (§12) and is recorded in §13.
 
-**P10-d · Durable held queue and Megolm replay (R8, R13).** The held queue is done on this branch. Still open: store `max_index` per inbound Megolm session and drop indexes at or below it (allowing for the out-of-order window) (R13).
+**P10-d · Durable held queue and Megolm replay (R8, R13).** Both done on this branch.
 
 **P10-e · Node concurrency (R9).** Done on this branch. If one node ever needs parallel reads, the next step is a read-only connection pool beside the writer (WAL already allows it). The per-IP and per-account rate-limit windows would then need their own lock.
 

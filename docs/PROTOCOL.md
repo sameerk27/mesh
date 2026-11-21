@@ -273,7 +273,7 @@ Changes: `add` (a member with its signed group card), `remove`, `set_role`, `nam
 - Rotation is lazy (at the next send), so a quiet member costs nothing.
 - **Receiving keys.** A `GroupKey` is accepted only over an Olm session with an IK that is in the roster, and is stored against `(group_id, sender IK, session_id)`. That binds the Megolm signing key to the sender, which sealed sender alone does not do (§5.4).
 - **Order.** The `GroupKey` and the first message under a new session are queued for each member in that order in the same per-contact outbox FIFO (§6.4), so they normally arrive in order. If a message arrives first, it waits in `group_pending` (at most 7 days and 1,000 envelopes per group), and the receiver may send the sender one `GroupKeyRequest` per session per hour. The sender answers only with the key at the index it originally shared with that member, recorded in `megolm_shares`.
-- **Old inbound sessions** are kept for 30 days after the sender rotates, for late messages, then deleted. Receivers record the highest Megolm index seen per session and drop replays.
+- **Old inbound sessions** are kept for 30 days after the sender rotates, for late messages, then deleted. Receivers record **every Megolm index opened** per session (migration v9, `megolm_seen`) and drop a second copy of an index as a replay. A high-water mark would also drop real messages, because fan-out delivers them out of order.
 
 #### 5.5.6 Group messages on the wire
 
@@ -446,7 +446,7 @@ v6 comes after P8's v5, so P9 starts only once P8 is committed.
 | `group_inboxes (group_id, inbox_id, node_id)` | Our own group inboxes; deleted on leave |
 | `megolm_outbound (group_id PK, session_id, pickle, created_ms, sent_count, rotate)` | Our sending session |
 | `megolm_shares (group_id, session_id, member_ik, first_index)` | Which index each member was given (answers to `GroupKeyRequest`) |
-| `megolm_inbound (group_id, sender_ik, session_id, pickle, max_index, received_ms, retired_ms)` | Others' sessions |
+| `megolm_inbound (group_id, sender_ik, session_id, pickle, received_ms, retired_ms)` | Others' sessions; the indexes opened are in `megolm_seen` (v9), which goes with its session |
 | `group_pending (hash PK, group_id, sender_ik, session_id, inner, received_ms)` | Messages waiting for their key |
 | `group_receipts (message_id, member_ik, kind, at_ms)` | Per-member status of our group messages |
 | `contacts.state` value 3 = group peer | Members we reach only through a group |

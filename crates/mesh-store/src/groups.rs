@@ -354,6 +354,16 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Record that `index` of an inbound Megolm session was opened. Returns
+    /// `false` if it already was: a replay (§5.5.5). The set goes with its
+    /// session when that is pruned.
+    pub fn mark_megolm_index(&self, group: GroupRef, sender: &[u8; 32], session_id: &str, index: u32) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO megolm_seen (group_ref, sender_ik, session_id, message_index) VALUES (?1, ?2, ?3, ?4)",
+            params![group, sender, session_id, index],
+        )? == 1)
+    }
+
     /// A sender rotated, or left: their older sessions start their 30 days.
     pub fn retire_megolm_inbound(&self, group: GroupRef, sender: &[u8; 32], keep: Option<&str>, now_ms: u64) -> Result<()> {
         self.conn.execute(
@@ -592,6 +602,24 @@ mod tests {
             status: if outgoing { DeliveryStatus::Queued } else { DeliveryStatus::Delivered },
             group,
         }
+    }
+
+    #[test]
+    fn megolm_indexes_are_seen_once_and_go_with_their_session() {
+        let s = Store::open_in_memory(&[7; 32]).unwrap();
+        let db = s.db();
+        let g = group(&db);
+        let sender = [9; 32];
+        assert!(db.put_megolm_inbound(g, &sender, "s1", "pickle", 1).unwrap());
+        assert!(db.mark_megolm_index(g, &sender, "s1", 5).unwrap());
+        // Out of order is fine; the same index twice is a replay.
+        assert!(db.mark_megolm_index(g, &sender, "s1", 3).unwrap());
+        assert!(!db.mark_megolm_index(g, &sender, "s1", 5).unwrap());
+        // Pruning a retired session drops its set.
+        db.retire_megolm_inbound(g, &sender, None, 10).unwrap();
+        assert_eq!(db.prune_megolm_inbound(11).unwrap(), 1);
+        let left: i64 = db.conn.query_row("SELECT count(*) FROM megolm_seen", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
