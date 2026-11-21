@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
+import java.io.FileOutputStream
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -39,7 +40,12 @@ object DbKey {
         cipher.init(Cipher.ENCRYPT_MODE, wrap)
         val blob = cipher.iv + cipher.doFinal(key)
         val tmp = File(context.noBackupFilesDir, "$FILE.tmp")
-        tmp.writeBytes(blob)
+        // On disk before the rename, so a crash can't leave an empty key
+        // file behind a database it no longer opens (R15).
+        FileOutputStream(tmp).use { out ->
+            out.write(blob)
+            out.fd.sync()
+        }
         check(tmp.renameTo(file)) { "could not save the wrapped database key" }
         return key
     }

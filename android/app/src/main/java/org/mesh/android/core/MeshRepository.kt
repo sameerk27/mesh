@@ -52,11 +52,14 @@ class MeshRepository(context: Context) : EventListener {
 
     private val _me = MutableStateFlow<MyIdentity?>(null)
 
-    val client: MeshClient = MeshClient.open(
-        File(context.noBackupFilesDir, "mesh").absolutePath,
-        DbKey.load(context),
-        this,
-    ).also { c -> _me.value = runCatching { c.me() }.getOrNull() }
+    val client: MeshClient = DbKey.load(context).let { key ->
+        try {
+            MeshClient.open(File(context.noBackupFilesDir, "mesh").absolutePath, key, this)
+        } finally {
+            // The bindings copied it into Rust; don't leave it on the heap (R15).
+            key.fill(0)
+        }
+    }.also { c -> _me.value = runCatching { c.me() }.getOrNull() }
 
     val me: StateFlow<MyIdentity?> = _me.asStateFlow()
 

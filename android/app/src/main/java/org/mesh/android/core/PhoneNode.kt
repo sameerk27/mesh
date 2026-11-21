@@ -98,12 +98,19 @@ private fun nodeServiceType(): Int = when {
  * that phone: it has no identity and no chats.
  */
 class NodeService : Service() {
-    private val repo get() = (application as MeshApp).repo
+    /** Null only when start-up failed (R10): then the service stops at once. */
+    private var opened: MeshRepository? = null
+    private val repo get() = checkNotNull(opened)
     private lateinit var locks: Locks
 
     override fun onCreate() {
         super.onCreate()
         ServiceCompat.startForeground(this, NOTIFICATION_ID, nodeNotification(this, R.string.node_text_dedicated), nodeServiceType())
+        opened = (application as MeshApp).repoOrNull()
+        if (opened == null) {
+            stopSelf()
+            return
+        }
         locks = Locks(this, "node").also { it.acquire() }
         repo.scope.launch(Dispatchers.IO) {
             runCatching { repo.startNode(repo.dedicatedMode()) }.onFailure { Log.w(TAG, "node start failed", it) }
@@ -111,11 +118,13 @@ class NodeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
-        if (repo.settings.nodeRole.value == NodeRole.DEDICATED) START_STICKY else START_NOT_STICKY.also { stopSelf() }
+        if (opened?.settings?.nodeRole?.value == NodeRole.DEDICATED) START_STICKY else START_NOT_STICKY.also { stopSelf() }
 
     override fun onDestroy() {
-        locks.release()
-        repo.scope.launch(Dispatchers.IO) { runCatching { repo.stopNode() } }
+        if (opened != null) {
+            locks.release()
+            repo.scope.launch(Dispatchers.IO) { runCatching { repo.stopNode() } }
+        }
         super.onDestroy()
     }
 
@@ -195,7 +204,7 @@ object Helper {
 
 class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        val repo = (applicationContext as MeshApp).repo
+        val repo = (applicationContext as MeshApp).repoOrNull() ?: return Result.failure()
         if (repo.settings.nodeRole.value != NodeRole.HELPER) return Result.success()
         if (!Helper.pluggedIn(applicationContext)) {
             Helper.recheckLater(applicationContext)

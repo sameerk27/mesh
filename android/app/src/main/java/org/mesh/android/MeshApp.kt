@@ -1,5 +1,6 @@
 package org.mesh.android
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -8,6 +9,12 @@ import android.content.IntentFilter
 import android.os.Handler
 import androidx.core.content.ContextCompat
 import android.os.Looper
+import android.util.Log
+import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.thread
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -21,18 +28,59 @@ import org.mesh.android.core.Notifier
 import org.mesh.android.core.Push
 import org.mesh.android.core.Wake
 
+/** Where start-up is (R10): the repository opens off the main thread. */
+sealed interface Startup {
+    data object Loading : Startup
+    data class Ready(val repo: MeshRepository) : Startup
+    /** The database or its key could not be opened; the UI offers a reset. */
+    data class Failed(val error: Throwable) : Startup
+}
+
 class MeshApp : Application() {
-    lateinit var repo: MeshRepository
-        private set
+    private val _startup = MutableStateFlow<Startup>(Startup.Loading)
+    /** Loading until the repository is open; the UI shows a splash meanwhile. */
+    val startup: StateFlow<Startup> = _startup.asStateFlow()
+    private val opened = CountDownLatch(1)
+
+    /**
+     * The repository, waiting for start-up if it is still running. Throws if
+     * start-up failed; background components use [repoOrNull] instead.
+     */
+    val repo: MeshRepository
+        get() = repoOrNull() ?: throw IllegalStateException("Mesh failed to start", (startup.value as? Startup.Failed)?.error)
+
+    /** The repository once open (waiting for start-up), or null if it failed. */
+    fun repoOrNull(): MeshRepository? {
+        opened.await()
+        return (startup.value as? Startup.Ready)?.repo
+    }
+
+    /** The repository if it is already open; never waits. */
+    fun readyRepo(): MeshRepository? = (startup.value as? Startup.Ready)?.repo
 
     private val handler = Handler(Looper.getMainLooper())
-    private val stopLater = Runnable { if (!repo.settings.alwaysOn.value) MeshService.stop(this) }
+    private val stopLater = Runnable { readyRepo()?.let { if (!it.settings.alwaysOn.value) MeshService.stop(this) } }
 
     override fun onCreate() {
         super.onCreate()
         Notifier.createChannels(this)
         NativeContext.init(this)
-        repo = MeshRepository(this)
+        // Unwrapping the key, opening SQLCipher and migrating can take a
+        // while, and must never crash the process on every launch: do it
+        // off the main thread and report the outcome (R10).
+        thread(name = "mesh-start") {
+            val result = runCatching { MeshRepository(this) }
+            _startup.value = result.fold({ Startup.Ready(it) }, {
+                Log.e(TAG, "Mesh could not open its data", it)
+                Startup.Failed(it)
+            })
+            opened.countDown()
+            result.getOrNull()?.let { repo -> handler.post { started(repo) } }
+        }
+    }
+
+    /** On the main thread, once the repository is open. */
+    private fun started(repo: MeshRepository) {
         if (repo.me.value != null) {
             // Both survive restarts; KEEP makes these cheap no-ops after the first time.
             Wake.schedulePeriodic(this)
@@ -58,6 +106,8 @@ class MeshApp : Application() {
             IntentFilter(Intent.ACTION_POWER_CONNECTED),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        // Added once the repository is open; if the UI is already showing,
+        // the observer gets onStart straight away.
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 repo.lock.onForeground()
@@ -78,6 +128,15 @@ class MeshApp : Application() {
         })
     }
 
+    /**
+     * Erase everything Mesh keeps on this phone and end the process (the
+     * recovery screen's last resort, after confirmation). The next start is
+     * a fresh install: onboarding, where a backup can be restored.
+     */
+    fun eraseAllData() {
+        getSystemService(ActivityManager::class.java).clearApplicationUserData()
+    }
+
     /** Always-connected was switched on screen 13 (called from the UI). */
     fun alwaysOnChanged(on: Boolean) {
         repo.settings.setAlwaysOn(on)
@@ -86,5 +145,6 @@ class MeshApp : Application() {
 
     companion object {
         private const val GRACE_MS = 60_000L
+        private const val TAG = "MeshApp"
     }
 }
