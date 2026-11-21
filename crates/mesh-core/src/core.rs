@@ -218,6 +218,9 @@ pub(crate) struct Inner {
     pub(crate) wake: Notify,
     /// Media transfers changed (requested, new upload, network change).
     pub(crate) media_wake: Notify,
+    /// Our locator secret changed: publish under the new one and hide the
+    /// records under the old one (§6.3).
+    pub(crate) locator_wake: Notify,
     pub(crate) events: broadcast::Sender<Event>,
     stopping: AtomicBool,
     /// When [`Inner::housekeeping`] last ran (ms).
@@ -485,6 +488,87 @@ impl Inner {
     }
 }
 
+/// Settings key: hex locator secrets we rotated away from, comma-separated,
+/// kept only until their DHT records are overwritten (§6.3).
+const RETIRED_LOCATOR_SECRETS: &str = "retired_locator_secrets";
+
+fn retired_secrets(db: &Db<'_>) -> Result<Vec<Zeroizing<[u8; 32]>>> {
+    let Some(v) = db.setting(RETIRED_LOCATOR_SECRETS)? else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for item in v.split(',').filter(|s| !s.is_empty()) {
+        let mut ls = Zeroizing::new([0u8; 32]);
+        if item.len() != 64 {
+            continue;
+        }
+        let mut ok = true;
+        for (i, b) in ls.iter_mut().enumerate() {
+            match u8::from_str_radix(&item[2 * i..2 * i + 2], 16) {
+                Ok(x) => *b = x,
+                Err(_) => ok = false,
+            }
+        }
+        if ok {
+            out.push(ls);
+        }
+    }
+    Ok(out)
+}
+
+fn set_retired_secrets(db: &Db<'_>, secrets: &[Zeroizing<[u8; 32]>]) -> Result<()> {
+    if secrets.is_empty() {
+        db.set_setting(RETIRED_LOCATOR_SECRETS, None)?;
+        return Ok(());
+    }
+    let joined = Zeroizing::new(
+        secrets
+            .iter()
+            .map(|ls| ls.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    db.set_setting(RETIRED_LOCATOR_SECRETS, Some(&joined))?;
+    Ok(())
+}
+
+/// Most retired secrets remembered; records under older ones expire on
+/// their own within the 36 h record TTL.
+const MAX_RETIRED_SECRETS: usize = 8;
+
+/// §6.3: pick a new locator secret, remember the old one until its records
+/// are hidden, and send every accepted contact a card carrying the new one.
+/// Returns the new secret; the caller installs it in `me` after commit.
+fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>> {
+    let fresh = Zeroizing::new(random::<32>());
+    db.set_locator_secret(&fresh)?;
+    let mut retired = retired_secrets(db)?;
+    retired.push(me.locator_secret.clone());
+    let skip = retired.len().saturating_sub(MAX_RETIRED_SECRETS);
+    set_retired_secrets(db, &retired[skip..])?;
+
+    // Cards are built from `me`, so build them with the new secret.
+    let old = std::mem::replace(&mut me.locator_secret, fresh.clone());
+    let sent = (|| {
+        for c in db.contacts()? {
+            if c.state != ContactState::Accepted {
+                continue;
+            }
+            // One contact with a broken card must not stop the rest.
+            let r = db.savepoint(|db| {
+                let card = me.make_card(db, Some(c.id))?;
+                enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+            });
+            if let Err(e) = r {
+                tracing::info!(error = %e, contact = c.id, "could not queue our new card");
+            }
+        }
+        Ok::<_, CoreError>(())
+    })();
+    // The caller swaps it in for real once the transaction commits.
+    me.locator_secret = old;
+    sent?;
+    Ok(fresh)
+}
+
 pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
     Payload {
         message_id: random::<16>().to_vec(),
@@ -613,6 +697,7 @@ impl MeshCore {
             config,
             wake: Notify::new(),
             media_wake: Notify::new(),
+            locator_wake: Notify::new(),
             events,
             stopping: AtomicBool::new(false),
             last_housekeeping: AtomicU64::new(0),
@@ -885,15 +970,62 @@ impl MeshCore {
         Ok(())
     }
 
-    /// Block a contact: drop their envelopes and anything queued for them.
+    /// Block a contact: drop their envelopes and anything queued for them,
+    /// and rotate our locator secret so they can no longer find where we
+    /// are (§6.3). The other contacts get our new card.
     pub fn block_contact(&self, id: ContactId) -> Result<()> {
+        let rotated = {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me_ref = me.as_mut();
+            let mut fresh: Option<Zeroizing<[u8; 32]>> = None;
+            store.write(|db| {
+                let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+                let had_our_card = c.state == ContactState::Accepted;
+                db.set_contact_state(id, ContactState::Blocked)?;
+                db.outbox_clear_contact(id)?;
+                // Their deposits are refused once the node deletes the inbox (§7.2).
+                db.retire_contact_inboxes(id)?;
+                if had_our_card && let Some(me) = me_ref {
+                    fresh = Some(rotate_locator_secret(db, me)?);
+                }
+                Ok::<_, CoreError>(())
+            })?;
+            // Only once the transaction committed does memory follow.
+            if let (Some(ls), Some(me)) = (fresh, me.as_mut()) {
+                me.locator_secret = ls;
+                true
+            } else {
+                false
+            }
+        };
+        if rotated {
+            self.inner.locator_wake.notify_one();
+            self.wake();
+        }
+        Ok(())
+    }
+
+    /// Locator secrets we stopped using whose DHT records still need hiding.
+    pub fn retired_locator_secrets(&self) -> Result<Vec<Zeroizing<[u8; 32]>>> {
+        let st = self.inner.lock();
+        retired_secrets(&st.store.db())
+    }
+
+    /// An empty locator, signed now: published under a retired secret it
+    /// replaces our last real one, so whoever still holds that secret finds
+    /// no addresses (readers take the newest record, §6.3).
+    pub fn tombstone_locator(&self) -> Result<Locator> {
+        let st = self.inner.lock();
+        let me = st.me.as_ref().ok_or(CoreError::NoIdentity)?;
+        Ok(sign_locator(&me.ik, &me.dk.public(), Vec::new(), now_ms() / 1000))
+    }
+
+    /// Records under `ls` have been hidden: forget it.
+    pub fn locator_secret_hidden(&self, ls: &[u8; 32]) -> Result<()> {
         self.inner.lock().store.write(|db| {
-            db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
-            db.set_contact_state(id, ContactState::Blocked)?;
-            db.outbox_clear_contact(id)?;
-            // Their deposits are refused once the node deletes the inbox (§7.2).
-            db.retire_contact_inboxes(id)?;
-            Ok(())
+            let left: Vec<_> = retired_secrets(db)?.into_iter().filter(|r| r.as_slice() != ls).collect();
+            set_retired_secrets(db, &left)
         })
     }
 
@@ -1449,6 +1581,64 @@ mod tests {
             out.push(to.receive(&h.envelope));
             from.inner.lock().store.db().outbox_remove(h.seq).unwrap();
         }
+    }
+
+    fn ls_of(core: &MeshCore) -> [u8; 32] {
+        *core.inner.lock().me.as_ref().unwrap().locator_secret
+    }
+
+    /// §6.3 / R5: blocking a contact rotates our locator secret. The other
+    /// contacts get a card with the new one; the blocked one gets nothing,
+    /// and the old secret is kept only until its DHT records are hidden.
+    #[tokio::test]
+    async fn blocking_rotates_the_locator_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let bob = offline_core(dir.path(), "Bob", 2);
+        let carol = offline_core(dir.path(), "Carol", 3);
+        let bob_at_alice = alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
+        let carol_at_alice = alice.add_contact(&carol.my_contact_card_qr().unwrap()).unwrap();
+        let alice_at_carol = carol.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        // Carol and Alice have a session going.
+        alice.send_text(carol_at_alice, "hi", None).unwrap();
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        let old = ls_of(&alice);
+        assert_eq!(card_of(&carol.contact(alice_at_carol).unwrap()).unwrap().locator_secret, old);
+
+        alice.block_contact(bob_at_alice).unwrap();
+        let new = ls_of(&alice);
+        assert_ne!(new, old, "a new locator secret");
+        let stored = alice.inner.lock().store.db().identity().unwrap().unwrap().locator_secret;
+        assert_eq!(stored, new, "and it is on disk");
+        let retired = alice.retired_locator_secrets().unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(*retired[0], old);
+        // Nothing is queued for Bob; Carol gets our new card.
+        let heads = alice.inner.lock().store.db().outbox_heads().unwrap();
+        assert!(heads.iter().all(|h| h.contact_id != bob_at_alice));
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        assert_eq!(card_of(&carol.contact(alice_at_carol).unwrap()).unwrap().locator_secret, new);
+        // Our QR now carries the new secret too.
+        let (_, card) = decode_qr(&alice.my_contact_card_qr().unwrap()).unwrap();
+        assert_eq!(card.locator_secret, new);
+
+        // The tombstone is a valid, empty locator; once published, the old
+        // secret is forgotten.
+        let t = alice.tombstone_locator().unwrap();
+        assert!(t.addrs.is_empty());
+        mesh_crypto::verify_locator(&alice.identity_key().unwrap(), &t).unwrap();
+        alice.locator_secret_hidden(&old).unwrap();
+        assert!(alice.retired_locator_secrets().unwrap().is_empty());
+
+        // Blocking a contact who never had our card (a request) changes nothing.
+        let dave = offline_core(dir.path(), "Dave", 4);
+        dave.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        let dave_at_dave = dave.contacts().unwrap()[0].id;
+        dave.send_text(dave_at_dave, "hello?", None).unwrap();
+        assert!(drain(&dave, &alice).iter().all(Result::is_ok));
+        let dave_at_alice = alice.contacts().unwrap().into_iter().find(|c| c.display_name == "Dave").unwrap().id;
+        alice.block_contact(dave_at_alice).unwrap();
+        assert_eq!(ls_of(&alice), new);
     }
 
     /// R1: a payload we can't use (here a receipt kind from a newer client)

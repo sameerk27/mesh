@@ -383,8 +383,10 @@ async fn locator_loop(s: Arc<Shared>) {
                 // Addresses arrive in bursts at startup; let them settle.
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            _ = s.core.inner.locator_wake.notified() => {}
             _ = tokio::time::sleep(s.cfg.locator_refresh) => {}
         }
+        s.hide_retired_locators().await;
         if let Err(e) = s.publish_locator().await {
             tracing::debug!(error = %e, "locator publish failed");
         }
@@ -415,6 +417,37 @@ fn with_peer(addr: Multiaddr, peer: PeerId) -> Multiaddr {
 }
 
 impl Shared {
+    /// §6.3: overwrite the records under locator secrets we rotated away
+    /// from (a contact was blocked) with an empty, newer locator, so the
+    /// blocked contact can't read our last address for the rest of the TTL.
+    /// Readers look at epochs `e` and `e - 1`; we published `e` and `e + 1`.
+    async fn hide_retired_locators(&self) {
+        let retired = match self.core.retired_locator_secrets() {
+            Ok(r) if !r.is_empty() => r,
+            _ => return,
+        };
+        let Ok(tombstone) = self.core.tombstone_locator() else { return };
+        let epoch = locator_epoch(unix_now());
+        for ls in retired {
+            let mut stored = false;
+            for e in [epoch.saturating_sub(1), epoch, epoch + 1] {
+                let Ok(value) = seal_locator(&ls, e, &tombstone) else { continue };
+                let key = locator_record_key(&ls, e);
+                if let Ok(Ok(())) = timeout(REQUEST, self.net.put_record(key.to_vec(), value)).await {
+                    stored = true;
+                }
+            }
+            if stored {
+                tracing::info!("hid locator records under a retired secret");
+                if let Err(e) = self.core.locator_secret_hidden(&ls) {
+                    tracing::warn!(error = %e, "could not forget a retired locator secret");
+                }
+            } else {
+                tracing::debug!("could not hide a retired locator yet; will retry");
+            }
+        }
+    }
+
     async fn publish_locator(&self) -> Result<()> {
         let me = self.net.peer_id();
         let a = self.net.addresses().await?;
