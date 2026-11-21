@@ -568,7 +568,12 @@ impl Shared {
                 r = register(String::new(), friend).await?;
             }
             expect_ok(&r, "register")?;
-            self.core.set_mailbox_push(acct.node_id, r.push)?;
+            if !self.core.set_mailbox_push(acct.node_id, r.push, &push_endpoint)? {
+                // The endpoint changed meanwhile: the sync it triggered
+                // (or the next one) registers the new one.
+                tracing::info!(node = %acct.addr, "push endpoint changed during register; registering again");
+                self.sync_now.notify_one();
+            }
         }
         for inbox in &acct.to_create {
             let r = call(mailbox_request::Op::CreateInbox(MbxCreateInbox { inbox_id: inbox.to_vec() })).await?;
