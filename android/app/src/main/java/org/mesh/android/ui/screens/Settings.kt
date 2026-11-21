@@ -30,6 +30,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,6 +94,18 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             BackButton("Back") { nav.popBackStack() }
             Text("Settings", style = MaterialTheme.typography.headlineSmall)
         }
+
+        // ───── Your name (R6) ─────
+        val me by repo.me.collectAsState()
+        var renaming by remember { mutableStateOf(false) }
+        Heading("YOUR NAME")
+        Card {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(me?.displayName ?: "", Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { renaming = true }, enabled = me != null) { Text("Change") }
+            }
+        }
+        if (renaming) RenameDialog(repo, me?.displayName ?: "") { renaming = false }
 
         // ───── Screen 13: staying reachable ─────
         Heading("STAYING REACHABLE")
@@ -183,6 +200,43 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
         Heading("BACKUP")
         Card { BackupSettings(repo) }
     }
+}
+
+/** Change our display name; contacts and groups see it with our card. */
+@Composable
+private fun RenameDialog(repo: MeshRepository, current: String, onDone: () -> Unit) {
+    var name by remember { mutableStateOf(current) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("Your name") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = name, onValueChange = { name = it.take(64) }, singleLine = true)
+                Text("Your contacts and groups see the new name.", fontSize = 13.sp, color = Mesh.Ink2)
+                error?.let { Text(it, fontSize = 13.sp, color = Mesh.Red) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && name.isNotBlank() && name.trim() != current,
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        runCatching { repo.setDisplayName(name) }
+                            .onSuccess { onDone() }
+                            .onFailure {
+                                error = it.message ?: "Couldn't change your name"
+                                saving = false
+                            }
+                    }
+                },
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+    )
 }
 
 @Composable

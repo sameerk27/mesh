@@ -546,18 +546,7 @@ impl Inner {
                 db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
                 db.set_fallback_key(&me.fallback_key)?;
                 db.set_setting(FALLBACK_ROTATED_AT, Some(&now.to_string()))?;
-                for c in db.contacts()? {
-                    if c.state != ContactState::Accepted {
-                        continue;
-                    }
-                    let r = db.savepoint(|db| {
-                        let card = me.make_card(db, Some(c.id))?;
-                        enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
-                    });
-                    if let Err(e) = r {
-                        tracing::info!(error = %e, contact = c.id, "could not queue our new card");
-                    }
-                }
+                send_card_to_contacts(db, me)?;
                 Cx::new(db, me, groups, &mut events).refresh_own_group_cards()
             });
             if let Err(e) = done {
@@ -626,6 +615,25 @@ fn set_retired_secrets(db: &Db<'_>, secrets: &[Zeroizing<[u8; 32]>]) -> Result<(
     Ok(())
 }
 
+/// Queue our current card (`ContactIntro`) to every accepted contact, after
+/// something in it changed. One contact with a broken card doesn't stop
+/// the rest.
+fn send_card_to_contacts(db: &Db<'_>, me: &mut Me) -> Result<()> {
+    for c in db.contacts()? {
+        if c.state != ContactState::Accepted {
+            continue;
+        }
+        let r = db.savepoint(|db| {
+            let card = me.make_card(db, Some(c.id))?;
+            enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+        });
+        if let Err(e) = r {
+            tracing::info!(error = %e, contact = c.id, "could not queue our new card");
+        }
+    }
+    Ok(())
+}
+
 /// Most retired secrets remembered; records under older ones expire on
 /// their own within the 36 h record TTL.
 const MAX_RETIRED_SECRETS: usize = 8;
@@ -643,22 +651,7 @@ fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>
 
     // Cards are built from `me`, so build them with the new secret.
     let old = std::mem::replace(&mut me.locator_secret, fresh.clone());
-    let sent = (|| {
-        for c in db.contacts()? {
-            if c.state != ContactState::Accepted {
-                continue;
-            }
-            // One contact with a broken card must not stop the rest.
-            let r = db.savepoint(|db| {
-                let card = me.make_card(db, Some(c.id))?;
-                enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
-            });
-            if let Err(e) = r {
-                tracing::info!(error = %e, contact = c.id, "could not queue our new card");
-            }
-        }
-        Ok::<_, CoreError>(())
-    })();
+    let sent = send_card_to_contacts(db, me);
     // The caller swaps it in for real once the transaction commits.
     me.locator_secret = old;
     sent?;
@@ -874,6 +867,41 @@ impl MeshCore {
     /// Our IK public key, if an identity exists.
     pub fn identity_key(&self) -> Option<[u8; 32]> {
         self.inner.lock().me.as_ref().map(|m| m.ik.public())
+    }
+
+    /// Rename ourselves. Contacts get our card again over their sessions and
+    /// each group an `update_card` commit (§5.5.3), so everyone sees the new
+    /// name; the name is also in the QR from now on.
+    pub fn set_display_name(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.len() > MAX_DISPLAY_NAME {
+            return Err(CoreError::NameTooLong);
+        }
+        if name.is_empty() {
+            return Err(CoreError::Rejected("display name is empty"));
+        }
+        let mut events = Vec::new();
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, groups } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            if me.display_name == name {
+                return Ok(());
+            }
+            let previous = std::mem::replace(&mut me.display_name, name.to_owned());
+            let done = store.write(|db| {
+                db.set_display_name(name)?;
+                send_card_to_contacts(db, me)?;
+                Cx::new(db, me, groups, &mut events).refresh_own_group_cards()
+            });
+            if let Err(e) = done {
+                me.display_name = previous;
+                return Err(e);
+            }
+            self.emit_all(events);
+        }
+        self.wake();
+        Ok(())
     }
 
     /// Our display name, if an identity exists.
@@ -1938,6 +1966,35 @@ mod tests {
         alice.inner.flush_receipts();
         assert!(drain(&alice, &bob).iter().all(Result::is_ok));
         assert_eq!(bob.message(&id).unwrap().unwrap().status, DeliveryStatus::Delivered);
+    }
+
+    /// R6: a rename reaches contacts in our card, survives a restart, and
+    /// is refused when empty or too long.
+    #[tokio::test]
+    async fn renaming_reaches_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let carol = offline_core(dir.path(), "Carol", 3);
+        let carol_at_alice = alice.add_contact(&carol.my_contact_card_qr().unwrap()).unwrap();
+        let alice_at_carol = carol.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        alice.send_text(carol_at_alice, "hi", None).unwrap();
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+
+        assert!(matches!(alice.set_display_name("  "), Err(CoreError::Rejected(_))));
+        assert!(matches!(alice.set_display_name(&"x".repeat(MAX_DISPLAY_NAME + 1)), Err(CoreError::NameTooLong)));
+        alice.set_display_name(" Alice B. ").unwrap();
+        assert_eq!(alice.display_name().as_deref(), Some("Alice B."));
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        assert_eq!(carol.contact(alice_at_carol).unwrap().display_name, "Alice B.");
+        assert_eq!(decode_qr(&alice.my_contact_card_qr().unwrap()).unwrap().1.display_name, "Alice B.");
+        // Renaming to the same name sends nothing.
+        alice.set_display_name("Alice B.").unwrap();
+        assert!(take_all(&alice).is_empty());
+
+        drop(alice);
+        let store = Store::open(dir.path().join("Alice.db"), &[1; 32]).unwrap();
+        let again = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
+        assert_eq!(again.display_name().as_deref(), Some("Alice B."));
     }
 
     /// R1: a payload we can't use (here a receipt kind from a newer client)
