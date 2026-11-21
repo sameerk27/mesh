@@ -186,6 +186,30 @@ impl Me {
         if mailboxes.is_empty() {
             return Err(CoreError::NoMailboxNode);
         }
+        self.group_card_with(group_id, mailboxes, now)
+    }
+
+    /// Our card for a group we are in, keeping the group inboxes members
+    /// already deposit to: only the keys change (an `update_card` commit,
+    /// §5.5.3). Falls back to fresh inboxes when none is left.
+    pub(crate) fn current_group_card(&self, db: &Db<'_>, group: GroupRef, group_id: &[u8]) -> Result<SignedGroupCard> {
+        let nodes = db.nodes()?;
+        let mailboxes: Vec<MailboxRef> = db
+            .group_inboxes(group)?
+            .into_iter()
+            .filter_map(|(inbox_id, node_id)| {
+                let node = nodes.iter().find(|n| n.id == node_id)?;
+                let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
+                Some(MailboxRef { node_addrs: vec![node.addr.clone()], inbox_id: inbox_id.to_vec(), availability })
+            })
+            .collect();
+        if mailboxes.is_empty() {
+            return self.make_group_card(db, group, group_id);
+        }
+        self.group_card_with(group_id, mailboxes, now_ms() / 1000)
+    }
+
+    fn group_card_with(&self, group_id: &[u8], mailboxes: Vec<MailboxRef>, now: u64) -> Result<SignedGroupCard> {
         let card = ContactCard {
             version: PROTOCOL_VERSION,
             identity_key: self.ik.public().to_vec(),
@@ -485,8 +509,79 @@ impl Inner {
             db.prune_group_pending(now.saturating_sub(crate::groups::PENDING_KEEP_MS))?;
             Ok(())
         });
+        if let Err(e) = self.rotate_fallback_key(false) {
+            tracing::warn!(error = %e, "fallback key rotation failed; will retry");
+        }
+    }
+
+    /// §5.2: rotate our fallback key once it is a week old (or now, with
+    /// `force`), and hand the new one to everyone who holds the old:
+    /// contacts get our card again, each group an `update_card` commit, and
+    /// the mailbox nodes get it with the next key upload (§7.4). vodozemac
+    /// keeps the previous key, so a card stays usable for one more week.
+    /// Returns whether it rotated.
+    pub(crate) fn rotate_fallback_key(&self, force: bool) -> Result<bool> {
+        let mut events = Vec::new();
+        {
+            let mut st = self.lock();
+            let State { store, me, groups } = &mut *st;
+            let Some(me) = me.as_mut() else { return Ok(false) };
+            let now = now_ms();
+            let due = store.write(|db| {
+                match db.setting(FALLBACK_ROTATED_AT)?.and_then(|v| v.parse::<u64>().ok()) {
+                    Some(at) => Ok::<_, CoreError>(force || now.saturating_sub(at) >= FALLBACK_ROTATE_MS),
+                    // Start the clock on identities made before rotation existed.
+                    None => {
+                        db.set_setting(FALLBACK_ROTATED_AT, Some(&now.to_string()))?;
+                        Ok(force)
+                    }
+                }
+            })?;
+            if !due {
+                return Ok(false);
+            }
+            let previous = me.fallback_key;
+            let done = store.write(|db| {
+                me.fallback_key = me.olm.rotate_fallback_key();
+                db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
+                db.set_fallback_key(&me.fallback_key)?;
+                db.set_setting(FALLBACK_ROTATED_AT, Some(&now.to_string()))?;
+                for c in db.contacts()? {
+                    if c.state != ContactState::Accepted {
+                        continue;
+                    }
+                    let r = db.savepoint(|db| {
+                        let card = me.make_card(db, Some(c.id))?;
+                        enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+                    });
+                    if let Err(e) = r {
+                        tracing::info!(error = %e, contact = c.id, "could not queue our new card");
+                    }
+                }
+                Cx::new(db, me, groups, &mut events).refresh_own_group_cards()
+            });
+            if let Err(e) = done {
+                // Memory follows the rolled-back store.
+                if let Some(stored) = store.db().identity()? {
+                    me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
+                }
+                me.fallback_key = previous;
+                return Err(e);
+            }
+        }
+        tracing::info!("rotated our fallback key");
+        for e in events {
+            let _ = self.events.send(e);
+        }
+        self.wake.notify_one();
+        Ok(true)
     }
 }
+
+/// Settings key: when our fallback key was last rotated (ms).
+const FALLBACK_ROTATED_AT: &str = "fallback_rotated_ms";
+/// §5.2: the fallback key rotates weekly.
+pub(crate) const FALLBACK_ROTATE_MS: u64 = 7 * 24 * 3600 * 1000;
 
 /// Settings key: hex locator secrets we rotated away from, comma-separated,
 /// kept only until their DHT records are overwritten (§6.3).
@@ -756,7 +851,10 @@ impl MeshCore {
             display_name: display_name.to_owned(),
             created_at: now_ms() / 1000,
         };
-        st.store.db().insert_identity(&row)?;
+        st.store.write(|db| {
+            db.insert_identity(&row)?;
+            db.set_setting(FALLBACK_ROTATED_AT, Some(&(row.created_at * 1000).to_string()))
+        })?;
         st.me = Some(Me::from_row(&row)?);
         Ok(())
     }
@@ -1004,6 +1102,11 @@ impl MeshCore {
             self.wake();
         }
         Ok(())
+    }
+
+    /// Rotate our fallback key now (normally weekly, from housekeeping, §5.2).
+    pub fn rotate_fallback_key_now(&self) -> Result<()> {
+        self.inner.rotate_fallback_key(true).map(|_| ())
     }
 
     /// Locator secrets we stopped using whose DHT records still need hiding.
@@ -1639,6 +1742,53 @@ mod tests {
         let dave_at_alice = alice.contacts().unwrap().into_iter().find(|c| c.display_name == "Dave").unwrap().id;
         alice.block_contact(dave_at_alice).unwrap();
         assert_eq!(ls_of(&alice), new);
+    }
+
+    /// §5.2 / R6: rotating the fallback key re-sends our card to contacts,
+    /// survives a restart, and keeps the previous key usable for one more
+    /// rotation, so a card handed out before it still opens a session.
+    #[tokio::test]
+    async fn fallback_key_rotation_reaches_contacts_and_keeps_one_previous_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let carol = offline_core(dir.path(), "Carol", 3);
+        let carol_at_alice = alice.add_contact(&carol.my_contact_card_qr().unwrap()).unwrap();
+        let alice_at_carol = carol.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        alice.send_text(carol_at_alice, "hi", None).unwrap();
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        let old_qr = alice.my_contact_card_qr().unwrap();
+        let fallback_of = |qr: &str| decode_qr(qr).unwrap().1.fallback_key;
+        let k0 = fallback_of(&old_qr);
+
+        // Not due yet: a fresh identity starts the weekly clock.
+        assert!(!alice.inner.rotate_fallback_key(false).unwrap());
+        alice.rotate_fallback_key_now().unwrap();
+        let k1 = fallback_of(&alice.my_contact_card_qr().unwrap());
+        assert_ne!(k0, k1);
+        assert_eq!(alice.inner.lock().store.db().identity().unwrap().unwrap().fallback_key.to_vec(), k1);
+        // Carol gets the new card over her session.
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        assert_eq!(card_of(&carol.contact(alice_at_carol).unwrap()).unwrap().fallback_key, k1);
+
+        // Someone holding the card from before the rotation still gets through.
+        let dave = offline_core(dir.path(), "Dave", 4);
+        let alice_at_dave = dave.add_contact(&old_qr).unwrap();
+        dave.send_text(alice_at_dave, "old card, one rotation ago", None).unwrap();
+        assert!(drain(&dave, &alice).iter().all(Result::is_ok), "the previous fallback key still works");
+
+        // Two rotations later the oldest key is gone, as §5.2 intends.
+        alice.rotate_fallback_key_now().unwrap();
+        let erin = offline_core(dir.path(), "Erin", 5);
+        let alice_at_erin = erin.add_contact(&old_qr).unwrap();
+        erin.send_text(alice_at_erin, "too old", None).unwrap();
+        assert!(drain(&erin, &alice).iter().any(Result::is_err), "a key two rotations old is refused");
+
+        // A restart loads the rotated key.
+        let k2 = fallback_of(&alice.my_contact_card_qr().unwrap());
+        drop(alice);
+        let store = Store::open(dir.path().join("Alice.db"), &[1; 32]).unwrap();
+        let again = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
+        assert_eq!(fallback_of(&again.my_contact_card_qr().unwrap()), k2);
     }
 
     /// R1: a payload we can't use (here a receipt kind from a newer client)

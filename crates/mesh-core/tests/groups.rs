@@ -450,3 +450,30 @@ async fn contacts_without_groups_are_refused() {
         p.stop().await;
     }
 }
+
+/// §5.2 / R6: a member's fallback key rotation reaches the group as an
+/// `update_card` commit; everyone applies it and ends on one state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_rotation_updates_our_group_card() {
+    let net = FakeNet::new(0x5EED, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    let (gid, refs) = form_group(&a, &[&b, &c], "Keys").await;
+    let epoch = a.group(&gid).unwrap().epoch;
+    let hash = a.group(&gid).unwrap().state_hash;
+
+    b.core.rotate_fallback_key_now().unwrap();
+    until("everyone applied Bob's new card", 30, || {
+        converged(&[&a, &b, &c], &gid, 3) && a.group(&gid).unwrap().epoch == epoch + 1
+    })
+    .await;
+    assert_ne!(a.group(&gid).unwrap().state_hash, hash, "the roster now holds Bob's new card");
+    // The group still works.
+    b.core.send_group_text(refs[1], "new keys, same group", None).unwrap();
+    until("Alice shows it", 30, || a.texts(refs[0]).contains(&"new keys, same group".to_string())).await;
+    until("Carol shows it", 30, || c.texts(refs[2]).contains(&"new keys, same group".to_string())).await;
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
