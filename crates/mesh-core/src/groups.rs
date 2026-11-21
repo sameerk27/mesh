@@ -1093,8 +1093,14 @@ impl<'a, 'c> Cx<'a, 'c> {
         auto: bool,
     ) -> Result<()> {
         let mut inb = MegolmInbound::from_pickle(pickle, &self.me.pickle_key)?;
-        let (pt, _index) = inb.decrypt(ct)?;
+        let (pt, index) = inb.decrypt(ct)?;
         let pt = Zeroizing::new(pt);
+        // §5.5.5: each index opens once. Only the sender can make a valid
+        // Megolm message, so a second copy is a replay (e.g. resealed by a
+        // member, or arriving after the user deleted the first): drop it.
+        if !self.db.mark_megolm_index(g.id, sender_ik, sid, index)? {
+            return Ok(());
+        }
         self.db.update_megolm_inbound(g.id, sender_ik, sid, &inb.pickle(&self.me.pickle_key))?;
         let p = unpad_payload(&pt)?;
         let r = p.group.clone().ok_or(CoreError::Rejected("group message without its group"))?;

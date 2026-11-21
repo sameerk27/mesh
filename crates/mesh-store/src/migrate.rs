@@ -324,6 +324,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX held_payloads_by_contact ON held_payloads(contact_id, since_ms);
     "#,
+    // v9: Megolm message indexes already opened, per inbound session
+    // (§5.5.5). A set, not a high-water mark: fan-out delivers out of order.
+    r#"
+    CREATE TABLE megolm_seen (
+        group_ref       INTEGER NOT NULL,
+        sender_ik       BLOB    NOT NULL,
+        session_id      TEXT    NOT NULL,
+        message_index   INTEGER NOT NULL,
+        PRIMARY KEY (group_ref, sender_ik, session_id, message_index),
+        FOREIGN KEY (group_ref, sender_ik, session_id)
+            REFERENCES megolm_inbound(group_ref, sender_ik, session_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

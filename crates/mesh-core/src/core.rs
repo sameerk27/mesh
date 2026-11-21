@@ -1015,6 +1015,12 @@ impl MeshCore {
 
     /// Add (or refresh) a contact from a scanned `MESH1:` QR or link.
     pub fn add_contact(&self, qr: &str) -> Result<ContactId> {
+        let id = self.add_contact_inner(qr)?;
+        self.wake();
+        Ok(id)
+    }
+
+    fn add_contact_inner(&self, qr: &str) -> Result<ContactId> {
         let (signed, card) = decode_qr(qr)?;
         let ik: [u8; 32] = card.identity_key.as_slice().try_into().map_err(|_| CoreError::Rejected("identity_key"))?;
         let mut st = self.inner.lock();
@@ -1033,6 +1039,14 @@ impl MeshCore {
                 // place (§5.5.2); its stored group card has no locator secret.
                 if card.issued_at > c.card_issued_at || c.state == ContactState::GroupPeer {
                     db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
+                }
+                // Scanning someone whose request is waiting accepts it: owe
+                // the delivery receipts held back until now, as
+                // `accept_contact` does (R14).
+                if c.state == ContactState::Request {
+                    for m in db.incoming_ids(c.id)? {
+                        db.add_pending_receipt(c.id, &m, ReceiptKind::Delivered)?;
+                    }
                 }
                 db.set_contact_state(c.id, ContactState::Accepted)?;
                 return Ok(c.id);
@@ -1902,6 +1916,28 @@ mod tests {
         assert!(!alice.inner.lock().store.db().anything_held().unwrap(), "released once placed");
         // Delivered again later: a duplicate, not a second copy.
         assert_eq!(alice.receive(&envs[1]).unwrap(), Inbound::Duplicate);
+    }
+
+    /// R14: scanning the QR of someone whose request is waiting accepts it
+    /// and sends the delivery receipts held back, like `accept_contact`.
+    #[tokio::test]
+    async fn scanning_a_requester_sends_the_held_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let bob = offline_core(dir.path(), "Bob", 2);
+        let alice_at_bob = bob.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        let id = bob.send_text(alice_at_bob, "hi, it's Bob", None).unwrap();
+        assert!(drain(&bob, &alice).iter().all(Result::is_ok));
+        let bob_at_alice = alice.contacts().unwrap()[0].id;
+        assert_eq!(alice.contact(bob_at_alice).unwrap().state, ContactState::Request);
+        // Bob is marked sent by his transport; no delivered tick yet.
+        bob.inner.lock().store.write(|db| db.advance_status(&id, alice_at_bob, DeliveryStatus::Sent).map(|_| ())).unwrap();
+
+        // Alice meets Bob and scans his QR instead of tapping accept.
+        assert_eq!(alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap(), bob_at_alice);
+        alice.inner.flush_receipts();
+        assert!(drain(&alice, &bob).iter().all(Result::is_ok));
+        assert_eq!(bob.message(&id).unwrap().unwrap().status, DeliveryStatus::Delivered);
     }
 
     /// R1: a payload we can't use (here a receipt kind from a newer client)
