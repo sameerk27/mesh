@@ -58,4 +58,12 @@ pub enum CoreError {
     Config(String),
 }
 
+impl CoreError {
+    /// A failure on this device (disk, database, no identity yet) that says
+    /// nothing about the envelope or request itself: retrying later may work.
+    pub fn is_local(&self) -> bool {
+        matches!(self, CoreError::Store(_) | CoreError::Io(_) | CoreError::NoIdentity)
+    }
+}
+
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

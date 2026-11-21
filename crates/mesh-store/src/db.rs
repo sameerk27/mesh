@@ -276,6 +276,98 @@ impl<'c> Db<'c> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ───────────── held for later (§5.5.2) ─────────────
+
+    /// Hold a sealed envelope we can't place yet. Keeps the first `since`
+    /// of an envelope held again. At most `per_sender` per claimed sender
+    /// and `total` overall, dropping the oldest, so one noisy sender mostly
+    /// evicts its own.
+    pub fn hold_envelope(
+        &self,
+        hash: &[u8; 32],
+        sender: &[u8; 32],
+        since_ms: u64,
+        envelope: &[u8],
+        per_sender: usize,
+        total: usize,
+    ) -> Result<()> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO held_envelopes (hash, sender, since_ms, envelope) VALUES (?1, ?2, ?3, ?4)",
+            params![hash, sender, since_ms as i64, envelope],
+        )?;
+        if inserted == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "DELETE FROM held_envelopes WHERE hash IN (
+                SELECT hash FROM held_envelopes WHERE sender = ?1 ORDER BY since_ms DESC LIMIT -1 OFFSET ?2)",
+            params![sender, per_sender as i64],
+        )?;
+        self.conn.execute(
+            "DELETE FROM held_envelopes WHERE hash IN (
+                SELECT hash FROM held_envelopes ORDER BY since_ms DESC LIMIT -1 OFFSET ?1)",
+            params![total as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Held envelopes held since at least `min_since_ms`, oldest first; older
+    /// ones are deleted. Rows stay until [`Db::release_envelope`].
+    pub fn held_envelopes(&self, min_since_ms: u64) -> Result<Vec<HeldEnvelope>> {
+        self.conn.execute("DELETE FROM held_envelopes WHERE since_ms < ?1", [min_since_ms as i64])?;
+        let mut stmt = self.conn.prepare("SELECT hash, since_ms, envelope FROM held_envelopes ORDER BY since_ms")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A held envelope was placed (or turned out bad): forget it.
+    pub fn release_envelope(&self, hash: &[u8; 32]) -> Result<()> {
+        self.conn.execute("DELETE FROM held_envelopes WHERE hash = ?1", [hash])?;
+        Ok(())
+    }
+
+    /// Hold a decrypted payload from `contact` (same caps as envelopes).
+    pub fn hold_payload(&self, contact: ContactId, since_ms: u64, payload: &[u8], per_sender: usize, total: usize) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO held_payloads (contact_id, since_ms, payload) VALUES (?1, ?2, ?3)",
+            params![contact, since_ms as i64, payload],
+        )?;
+        self.conn.execute(
+            "DELETE FROM held_payloads WHERE id IN (
+                SELECT id FROM held_payloads WHERE contact_id = ?1 ORDER BY since_ms DESC, id DESC LIMIT -1 OFFSET ?2)",
+            params![contact, per_sender as i64],
+        )?;
+        self.conn.execute(
+            "DELETE FROM held_payloads WHERE id IN (
+                SELECT id FROM held_payloads ORDER BY since_ms DESC, id DESC LIMIT -1 OFFSET ?1)",
+            params![total as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Take every held payload held since at least `min_since_ms`, oldest
+    /// first, deleting them all; within one transaction, so re-holding what
+    /// is still waiting is atomic with taking it.
+    pub fn take_held_payloads(&self, min_since_ms: u64) -> Result<Vec<(ContactId, u64, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT contact_id, since_ms, payload FROM held_payloads WHERE since_ms >= ?1 ORDER BY since_ms, id",
+        )?;
+        let rows = stmt
+            .query_map([min_since_ms as i64], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.conn.execute("DELETE FROM held_payloads", [])?;
+        Ok(rows)
+    }
+
+    /// Whether anything is held at all (checked at start-up).
+    pub fn anything_held(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM held_envelopes) OR EXISTS(SELECT 1 FROM held_payloads)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The newest session we may encrypt with: not one restored from a
     /// backup (see [`Db::retire_sessions_for_sending`]).
     pub fn sending_session(&self, contact: ContactId) -> Result<Option<SessionRow>> {
@@ -1087,6 +1179,48 @@ mod tests {
         out.unwrap();
         let nodes = s.db().nodes().unwrap();
         assert_eq!(nodes.len(), 1);
+    }
+
+    #[test]
+    fn held_envelopes_are_capped_per_sender_and_overall() {
+        let s = store();
+        let db = s.db();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        for i in 0..5u8 {
+            db.hold_envelope(&[i; 32], &a, u64::from(i), b"env", 3, 4).unwrap();
+        }
+        // Per sender: a keeps its 3 newest.
+        let held: Vec<u64> = db.held_envelopes(0).unwrap().into_iter().map(|(_, t, _)| t).collect();
+        assert_eq!(held, [2, 3, 4]);
+        // Holding the same envelope again keeps its first time.
+        db.hold_envelope(&[4; 32], &a, 99, b"env", 3, 4).unwrap();
+        assert_eq!(db.held_envelopes(0).unwrap().last().unwrap().1, 4);
+        // Overall: b's two push out a's oldest.
+        db.hold_envelope(&[10; 32], &b, 10, b"env", 3, 4).unwrap();
+        db.hold_envelope(&[11; 32], &b, 11, b"env", 3, 4).unwrap();
+        let held: Vec<u64> = db.held_envelopes(0).unwrap().into_iter().map(|(_, t, _)| t).collect();
+        assert_eq!(held, [3, 4, 10, 11]);
+        // Expired ones go; released ones go.
+        assert_eq!(db.held_envelopes(4).unwrap().len(), 3);
+        db.release_envelope(&[10; 32]).unwrap();
+        assert_eq!(db.held_envelopes(0).unwrap().len(), 2);
+        assert!(db.anything_held().unwrap());
+    }
+
+    #[test]
+    fn held_payloads_are_taken_once_and_go_with_their_contact() {
+        let s = store();
+        let db = s.db();
+        let c = contact(&db, 1);
+        db.hold_payload(c, 5, b"p1", 2, 10).unwrap();
+        db.hold_payload(c, 6, b"p2", 2, 10).unwrap();
+        db.hold_payload(c, 7, b"p3", 2, 10).unwrap();
+        let taken = db.take_held_payloads(6).unwrap();
+        assert_eq!(taken.iter().map(|(_, t, p)| (*t, p.clone())).collect::<Vec<_>>(), [(6, b"p2".to_vec()), (7, b"p3".to_vec())]);
+        assert!(db.take_held_payloads(0).unwrap().is_empty());
+        db.hold_payload(c, 8, b"p4", 2, 10).unwrap();
+        db.conn.execute("DELETE FROM contacts WHERE id = ?1", [c]).unwrap();
+        assert!(!db.anything_held().unwrap());
     }
 
     #[test]

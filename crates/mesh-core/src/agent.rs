@@ -613,7 +613,7 @@ impl Shared {
                     Ok(_) => {}
                     // A local failure (disk, database): the envelope is fine,
                     // so leave it on the node and try again on the next sync.
-                    Err(e) if is_local_failure(&e) => {
+                    Err(e) if e.is_local() => {
                         tracing::warn!(id = item.id, error = %e, "keeping mailbox envelope for a retry");
                         stalled = true;
                         break;
@@ -719,9 +719,4 @@ impl Shared {
         }
         Ok(())
     }
-}
-
-/// Errors that say nothing about the envelope itself: retrying later may work.
-fn is_local_failure(e: &CoreError) -> bool {
-    matches!(e, CoreError::Store(_) | CoreError::Io(_) | CoreError::NoIdentity)
 }

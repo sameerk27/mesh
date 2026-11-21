@@ -799,7 +799,18 @@ impl MeshCore {
             last_housekeeping: AtomicU64::new(0),
         });
         let worker = tokio::spawn(crate::outbox::run(inner.clone()));
-        Ok(Self { inner, worker: Mutex::new(Some(worker)) })
+        let core = Self { inner, worker: Mutex::new(Some(worker)) };
+        // Anything held when the app last stopped gets another try now.
+        let held = {
+            let mut st = core.inner.lock();
+            let held = st.store.db().anything_held()?;
+            st.groups.roster_changed |= held;
+            held
+        };
+        if held {
+            core.retry_held();
+        }
+        Ok(core)
     }
 
     /// Stop the outbox worker and wait for it. Queued envelopes stay in the
@@ -1375,10 +1386,23 @@ impl MeshCore {
             let State { store, me, groups } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
             if store.db().is_seen(&hash)? {
+                if held_since.is_some() {
+                    store.db().release_envelope(&hash)?;
+                }
                 return Ok(Inbound::Duplicate);
             }
-            let envelope = Envelope::decode(bytes)?;
-            let (sender_ik, kind, ct) = open_envelope(&me.olm, &envelope)?;
+            let opened = Envelope::decode(bytes).map_err(CoreError::from).and_then(|envelope| {
+                open_envelope(&me.olm, &envelope).map_err(CoreError::from)
+            });
+            let (sender_ik, kind, ct) = match opened {
+                Ok(o) => o,
+                Err(e) => {
+                    if held_since.is_some() {
+                        store.db().release_envelope(&hash)?;
+                    }
+                    return Err(e);
+                }
+            };
             let auto = self.inner.config.auto_download;
             let outcome =
                 match store.write(|db| receive_in_tx(db, me, groups, &hash, sender_ik, kind, &ct, auto, &mut events)) {
@@ -1391,11 +1415,27 @@ impl MeshCore {
                         if let Some(stored) = store.db().identity()? {
                             me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
                         }
+                        // A held envelope that is now rejected for good is
+                        // dropped; a local failure leaves it for next time.
+                        if held_since.is_some() && !e.is_local() {
+                            store.db().release_envelope(&hash)?;
+                        }
                         return Err(e);
                     }
                 };
             if outcome == Inbound::Held {
-                groups.hold(bytes.to_vec(), held_since.unwrap_or_else(now_ms));
+                // On disk, so it survives the app being killed (R8).
+                let since = held_since.unwrap_or_else(now_ms);
+                store.db().hold_envelope(
+                    &hash,
+                    &sender_ik,
+                    since,
+                    bytes,
+                    crate::groups::HELD_PER_SENDER,
+                    crate::groups::MAX_HELD,
+                )?;
+            } else if held_since.is_some() {
+                store.db().release_envelope(&hash)?;
             }
             (outcome, self.emit_all(events))
         };
@@ -1444,11 +1484,18 @@ impl MeshCore {
                     events.clear();
                     tracing::info!(error = %e, "retrying held group payloads failed");
                 }
-                (groups.take_held(now_ms()), self.emit_all(std::mem::take(&mut events)))
+                let held = match store.db().held_envelopes(now_ms().saturating_sub(crate::groups::HELD_MS)) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not read held envelopes");
+                        Vec::new()
+                    }
+                };
+                (held, self.emit_all(std::mem::take(&mut events)))
             };
             let (envelopes, media) = envelopes;
             self.wake_after(media);
-            for (since, env) in envelopes {
+            for (_, since, env) in envelopes {
                 if let Err(e) = self.receive_one(&env, Some(since)) {
                     tracing::debug!(error = %e, "held envelope still rejected");
                 }
@@ -1518,6 +1565,8 @@ fn receive_in_tx(
                 added_at: now / 1000,
             })?;
             events.push(Event::ContactRequest { contact: id, display_name: card.display_name });
+            // Their messages that overtook this intro are held: try them again.
+            mem.roster_changed = true;
             let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
             (c, session, pt, true)
         }
@@ -1805,6 +1854,44 @@ mod tests {
         let store = Store::open(dir.path().join("Alice.db"), &[1; 32]).unwrap();
         let again = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
         assert_eq!(fallback_of(&again.my_contact_card_qr().unwrap()), k2);
+    }
+
+    /// Everything queued at `from`, in send order, removed from its outbox.
+    fn take_all(from: &MeshCore) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let heads = from.inner.lock().store.db().outbox_heads().unwrap();
+            let Some(h) = heads.into_iter().next() else { return out };
+            from.inner.lock().store.db().outbox_remove(h.seq).unwrap();
+            out.push(h.envelope);
+        }
+    }
+
+    /// R8: a message that overtakes the sender's intro is held on disk, so
+    /// it survives a restart, and the intro (a new contact) retries it.
+    #[tokio::test]
+    async fn a_message_ahead_of_its_intro_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let bob = offline_core(dir.path(), "Bob", 2);
+        let alice_at_bob = bob.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        bob.send_text(alice_at_bob, "overtook my intro", None).unwrap();
+        let envs = take_all(&bob);
+        assert_eq!(envs.len(), 2, "intro, then the text");
+
+        assert_eq!(alice.receive(&envs[1]).unwrap(), Inbound::Held);
+        drop(alice);
+        let store = Store::open(dir.path().join("Alice.db"), &[1; 32]).unwrap();
+        let alice = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
+        assert!(alice.inner.lock().store.db().anything_held().unwrap(), "still held after the restart");
+
+        assert_eq!(alice.receive(&envs[0]).unwrap(), Inbound::Accepted);
+        let bob_at_alice = alice.contacts().unwrap()[0].id;
+        let bodies: Vec<_> = alice.messages(bob_at_alice).unwrap().into_iter().map(|m| m.body).collect();
+        assert_eq!(bodies, [crate::MessageBody::Text("overtook my intro".into())]);
+        assert!(!alice.inner.lock().store.db().anything_held().unwrap(), "released once placed");
+        // Delivered again later: a duplicate, not a second copy.
+        assert_eq!(alice.receive(&envs[1]).unwrap(), Inbound::Duplicate);
     }
 
     /// R1: a payload we can't use (here a receipt kind from a newer client)

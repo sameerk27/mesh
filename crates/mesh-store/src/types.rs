@@ -385,6 +385,9 @@ mod tests {
 
 /// Local row ID of a group.
 pub type GroupRef = i64;
+
+/// A held envelope: `(hash, held since ms, sealed envelope bytes)`.
+pub type HeldEnvelope = ([u8; 32], u64, Vec<u8>);
 /// A group's wire ID (§5.5.2).
 pub type GroupId = [u8; 16];
 

@@ -304,6 +304,26 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE sessions ADD COLUMN receive_only INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v8: what we hold for a roster or a contact we don't have yet (§5.5.2)
+    // survives the app being killed. Envelopes are still sealed; payloads
+    // came over Olm, whose ratchet has already moved past them.
+    r#"
+    CREATE TABLE held_envelopes (
+        hash            BLOB    PRIMARY KEY,
+        sender          BLOB    NOT NULL,          -- claimed sender IK, for the per-sender cap
+        since_ms        INTEGER NOT NULL,
+        envelope        BLOB    NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX held_envelopes_by_sender ON held_envelopes(sender, since_ms);
+    CREATE INDEX held_envelopes_by_age ON held_envelopes(since_ms);
+    CREATE TABLE held_payloads (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        contact_id      INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+        since_ms        INTEGER NOT NULL,
+        payload         BLOB    NOT NULL           -- serialized Payload
+    );
+    CREATE INDEX held_payloads_by_contact ON held_payloads(contact_id, since_ms);
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's
