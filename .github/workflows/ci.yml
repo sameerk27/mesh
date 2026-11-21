@@ -39,6 +39,19 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
       - run: cargo install cargo-ndk --locked
+      # Sign debug APKs with one fixed key, so each CI build installs as an
+      # update over the last one. Without it, every runner makes a fresh
+      # debug key and Android refuses the update ("package conflicts with an
+      # existing package"). The key is a repository secret, never committed:
+      # whoever holds it can ship an APK that installs over Mesh. Skipped
+      # until the secret exists. See docs/ANDROID_SIGNING.md.
+      - name: Use the fixed debug signing key
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        if: env.DEBUG_KEYSTORE_B64 != ''
+        run: |
+          mkdir -p ~/.android
+          echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
       # One ABI keeps CI fast; release builds use all three (gradle.properties).
       - run: ./gradlew assembleDebug -PmeshAbis=arm64-v8a --no-daemon
         working-directory: android
