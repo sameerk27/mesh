@@ -189,6 +189,12 @@ impl<'c> Db<'c> {
     }
 
     /// Save a new Olm account pickle (after a one-time key is used, etc.).
+    /// Replace our device key (§4.1: rotated on demand; it is our PeerId).
+    pub fn set_device_key(&self, dk_secret: &[u8; 32]) -> Result<()> {
+        self.conn.execute("UPDATE identity SET dk_secret = ?1 WHERE id = 1", [dk_secret.as_slice()])?;
+        Ok(())
+    }
+
     /// Rename ourselves (the name in our cards).
     pub fn set_display_name(&self, name: &str) -> Result<()> {
         self.conn.execute("UPDATE identity SET display_name = ?1 WHERE id = 1", [name])?;

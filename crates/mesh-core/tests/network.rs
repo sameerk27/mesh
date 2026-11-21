@@ -248,3 +248,42 @@ async fn a_blocked_contact_can_no_longer_locate_us() {
     }
     drop(node);
 }
+
+/// §4.1 / R6: after Alice rotates her device key and restarts networking,
+/// she has a new PeerId, Bob learns it from her card, and direct delivery
+/// still works both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_key_rotation_changes_our_peer_id_and_keeps_contacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(&dir.path().join("node"));
+    let node_addr = node.addrs().await.into_iter().next().expect("node is listening");
+    let (a_dir, b_dir) = (dir.path().join("alice"), dir.path().join("bob"));
+    std::fs::create_dir_all(&a_dir).unwrap();
+    std::fs::create_dir_all(&b_dir).unwrap();
+    make_identity(&a_dir, "Alice", &node_addr).await;
+    make_identity(&b_dir, "Bob", &node_addr).await;
+    let alice = start_agent(&a_dir, false, false).await;
+    let bob = start_agent(&b_dir, false, false).await;
+    ready_for_contacts(&alice, false).await;
+    ready_for_contacts(&bob, false).await;
+    let (bob_id, alice_id) = introduce(&alice, &bob).await;
+    let mut bob_rx = bob.core().subscribe();
+    assert_eq!(send_and_check(&alice, bob_id, "before", &mut bob_rx).await, Path::Direct);
+    let old_peer = alice.peer_id();
+
+    alice.core().rotate_device_key().unwrap();
+    alice.shutdown().await;
+    let alice = start_agent(&a_dir, false, false).await;
+    assert_ne!(alice.peer_id(), old_peer, "a new PeerId");
+    ready_for_contacts(&alice, false).await;
+    // Alice's new card reaches Bob (queued by the rotation).
+    assert!(alice.wait_outbox_empty(Duration::from_secs(60)).await, "the new card went out");
+    let mut alice_rx = alice.core().subscribe();
+    assert_eq!(send_and_check(&bob, alice_id, "after", &mut alice_rx).await, Path::Direct);
+    let mut bob_rx = bob.core().subscribe();
+    assert_eq!(send_and_check(&alice, bob_id, "and back", &mut bob_rx).await, Path::Direct);
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    drop(node);
+}
