@@ -1435,9 +1435,11 @@ impl MeshCore {
             let mut st = self.inner.lock();
             let State { store, me, groups } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
-            store.write(|db| f(&mut Cx::new(db, me, groups, &mut events)))?
+            let out = store.write(|db| f(&mut Cx::new(db, me, groups, &mut events)))?;
+            (out, self.emit_all(events))
         };
-        self.after(events);
+        let (out, media) = out;
+        self.wake_after(media);
         self.retry_held();
         Ok(out)
     }
@@ -1513,8 +1515,19 @@ impl MeshCore {
     pub fn send_group_text(&self, group: GroupRef, text: &str, reply_to: Option<MessageId>) -> Result<MessageId> {
         let p = payload(Body::Text(Text { body: text.to_owned() }), reply_to);
         let body = text.as_bytes().to_vec();
-        let id = self.group_tx(|cx| cx.send_message(group, p, MessageKind::Text, body))?;
-        self.emit(Event::Status { id, contact: 0, status: DeliveryStatus::Queued });
+        let mut events = Vec::new();
+        let id = {
+            let mut st = self.inner.lock();
+            let State { store, me, groups } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            let id = store.write(|db| Cx::new(db, me, groups, &mut events).send_message(group, p, MessageKind::Text, body))?;
+            // Under the lock, before the outbox worker can move it on.
+            self.emit(Event::Status { id, contact: 0, status: DeliveryStatus::Queued });
+            (id, self.emit_all(events))
+        };
+        let (id, media) = id;
+        self.wake_after(media);
+        self.retry_held();
         Ok(id)
     }
 

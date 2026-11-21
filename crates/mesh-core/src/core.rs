@@ -568,11 +568,12 @@ impl Inner {
                 me.fallback_key = previous;
                 return Err(e);
             }
+            // Under the lock, so they stay in order with other changes.
+            for e in events.drain(..) {
+                let _ = self.events.send(e);
+            }
         }
         tracing::info!("rotated our fallback key");
-        for e in events {
-            let _ = self.events.send(e);
-        }
         self.wake.notify_one();
         Ok(true)
     }
@@ -1172,8 +1173,10 @@ impl MeshCore {
                 })?;
                 enqueue(db, me, &c, p, Some(&id))
             })?;
+            // Under the lock: the outbox worker can't send it (and report a
+            // later status) before this event is out.
+            self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         }
-        self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         self.wake();
         Ok(id)
     }
@@ -1394,18 +1397,28 @@ impl MeshCore {
             if outcome == Inbound::Held {
                 groups.hold(bytes.to_vec(), held_since.unwrap_or_else(now_ms));
             }
-            outcome
+            (outcome, self.emit_all(events))
         };
-        self.after(events);
+        let (outcome, media) = outcome;
+        self.wake_after(media);
         Ok(outcome)
     }
 
-    /// Emit events from a transaction and wake the workers.
-    pub(crate) fn after(&self, events: Vec<Event>) {
+    /// Emit the events of a committed transaction. Call it while still
+    /// holding the state lock: the lock orders the changes, so emitting
+    /// under it keeps events in the same order (a status never goes
+    /// backwards, e.g. `Sent` after `Delivered`). Returns whether a media
+    /// message arrived, for [`MeshCore::wake_after`].
+    pub(crate) fn emit_all(&self, events: Vec<Event>) -> bool {
         let media = events.iter().any(|e| matches!(e, Event::Message(m) if matches!(m.body, crate::MessageBody::Media(_))));
         for e in events {
             self.emit(e);
         }
+        media
+    }
+
+    /// Wake the workers after a transaction, once the lock is released.
+    pub(crate) fn wake_after(&self, media: bool) {
         self.wake();
         if media {
             self.inner.media_wake.notify_one();
@@ -1427,11 +1440,14 @@ impl MeshCore {
                 groups.roster_changed = false;
                 let auto = self.inner.config.auto_download;
                 if let Err(e) = store.write(|db| Cx::new(db, me, groups, &mut events).retry_payloads(auto)) {
+                    // Rolled back: nothing it reported happened.
+                    events.clear();
                     tracing::info!(error = %e, "retrying held group payloads failed");
                 }
-                groups.take_held(now_ms())
+                (groups.take_held(now_ms()), self.emit_all(std::mem::take(&mut events)))
             };
-            self.after(events);
+            let (envelopes, media) = envelopes;
+            self.wake_after(media);
             for (since, env) in envelopes {
                 if let Err(e) = self.receive_one(&env, Some(since)) {
                     tracing::debug!(error = %e, "held envelope still rejected");
