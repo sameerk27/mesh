@@ -1288,8 +1288,18 @@ impl MeshCore {
     }
 
     /// `Register` succeeded on this node; `push` is whether it will wake us.
-    pub fn set_mailbox_push(&self, node_id: i64, push: bool) -> Result<()> {
-        Ok(self.inner.lock().store.db().set_mailbox_push(node_id, push)?)
+    /// `endpoint_sent` is the push endpoint that `Register` carried (empty
+    /// for none). If ours changed while it was in flight, the node has the
+    /// old one: nothing is recorded, so the next sync registers again.
+    /// Returns whether it was recorded.
+    pub fn set_mailbox_push(&self, node_id: i64, push: bool, endpoint_sent: &str) -> Result<bool> {
+        self.inner.lock().store.write(|db| {
+            if db.setting(PUSH_ENDPOINT)?.unwrap_or_default() != endpoint_sent {
+                return Ok(false);
+            }
+            db.set_mailbox_push(node_id, push)?;
+            Ok(true)
+        })
     }
 
     /// The UnifiedPush endpoint we give our mailboxes (§7.5), if any.
