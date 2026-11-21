@@ -22,6 +22,14 @@ android {
     }
 
     buildTypes {
+        // Debug builds are their own app (org.mesh.android.debug): they can't
+        // collide with anything holding org.mesh.android (a hidden copy in
+        // Private Space or a "second space", or another app's package), and
+        // they sit beside a release build. See docs/ANDROID_SIGNING.md.
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
