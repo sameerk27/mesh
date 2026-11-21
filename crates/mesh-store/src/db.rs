@@ -189,6 +189,12 @@ impl<'c> Db<'c> {
     }
 
     /// Save a new Olm account pickle (after a one-time key is used, etc.).
+    /// Replace our locator secret (§6.3: rotated when a contact is blocked).
+    pub fn set_locator_secret(&self, ls: &[u8; 32]) -> Result<()> {
+        self.conn.execute("UPDATE identity SET locator_secret = ?1 WHERE id = 1", [ls.as_slice()])?;
+        Ok(())
+    }
+
     pub fn update_olm_account(&self, pickle: &str) -> Result<()> {
         self.conn.execute("UPDATE identity SET olm_account = ?1 WHERE id = 1", [pickle])?;
         Ok(())

@@ -178,3 +178,73 @@ async fn direct_relay_and_mailbox_paths() {
     dave.shutdown().await;
     drop(node);
 }
+
+/// The newest locator readable under `ls` for `ik`, as a reader would see it (§6.3).
+async fn newest_locator(reader: &Agent, ls: &[u8; 32], ik: &[u8; 32]) -> Option<mesh_proto::Locator> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let epoch = mesh_crypto::locator_epoch(now);
+    let mut best: Option<mesh_proto::Locator> = None;
+    for e in [epoch, epoch.saturating_sub(1)] {
+        let key = mesh_crypto::locator_record_key(ls, e);
+        let Ok(values) = reader.net().get_record(key.to_vec()).await else { continue };
+        for v in values {
+            if let Ok(loc) = mesh_crypto::open_locator(ls, e, ik, &v)
+                && best.as_ref().is_none_or(|b| loc.published_at > b.published_at)
+            {
+                best = Some(loc);
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best
+}
+
+/// §6.3 / R5: after Alice blocks Bob, what Bob can read under Alice's old
+/// locator secret has no addresses, while Carol, who got Alice's new card,
+/// still reaches her directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_contact_can_no_longer_locate_us() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(&dir.path().join("node"));
+    let node_addr = node.addrs().await.into_iter().next().expect("node is listening");
+    let mut dirs = Vec::new();
+    for name in ["Alice", "Bob", "Carol"] {
+        let d = dir.path().join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        make_identity(&d, name, &node_addr).await;
+        dirs.push(d);
+    }
+    let alice = start_agent(&dirs[0], false, false).await;
+    let bob = start_agent(&dirs[1], false, false).await;
+    let carol = start_agent(&dirs[2], false, false).await;
+    for a in [&alice, &bob, &carol] {
+        ready_for_contacts(a, false).await;
+    }
+    let (_, old_card) = mesh_crypto::decode_qr(&alice.core().my_contact_card_qr().unwrap()).unwrap();
+    let old_ls: [u8; 32] = old_card.locator_secret.as_slice().try_into().unwrap();
+    let alice_ik = alice.core().identity_key().unwrap();
+    let (bob_at_alice, _) = introduce(&alice, &bob).await;
+    let (_, alice_at_carol) = introduce(&alice, &carol).await;
+    let before = newest_locator(&bob, &old_ls, &alice_ik).await.expect("Bob can find Alice before");
+    assert!(!before.addrs.is_empty());
+
+    alice.core().block_contact(bob_at_alice).unwrap();
+    eventually("old locator records hidden", || async { alice.core().retired_locator_secrets().unwrap().is_empty() })
+        .await;
+    let after = newest_locator(&bob, &old_ls, &alice_ik).await.expect("the tombstone is readable");
+    assert!(after.addrs.is_empty(), "Bob sees no address: {:?}", after.addrs);
+
+    // Carol learns the new secret from Alice's card and still goes direct.
+    assert!(alice.wait_outbox_empty(Duration::from_secs(60)).await, "Alice's new card went out");
+    let (_, new_card) = mesh_crypto::decode_qr(&alice.core().my_contact_card_qr().unwrap()).unwrap();
+    assert_ne!(new_card.locator_secret, old_card.locator_secret);
+    let mut alice_rx = alice.core().subscribe();
+    assert_eq!(send_and_check(&carol, alice_at_carol, "still here", &mut alice_rx).await, Path::Direct);
+
+    for a in [alice, bob, carol] {
+        a.shutdown().await;
+    }
+    drop(node);
+}

@@ -546,7 +546,7 @@ message Locator {
 - A phone publishes for epochs `e` and `e+1` whenever its addresses change, and at least every 6 hours while it is running. The record TTL is 36 hours.
 - Because `record_key` depends on LS, outsiders can't compute it. DHT nodes see only random keys and opaque blobs.
 - Readers MUST check the IK signature, because DHT nodes can return any value they like.
-- **Limitation:** every contact shares one LS, so a removed contact can still locate the user until LS is rotated. Removing a contact therefore triggers an LS rotation and a `ContactCard` refresh sent to the remaining contacts.
+- **Limitation:** every contact shares one LS, so a removed contact can still locate the user until LS is rotated. Blocking a contact (the only way to remove one today) therefore triggers an LS rotation and a `ContactCard` refresh sent to every remaining accepted contact. Records under the old LS live up to 36 hours, so the phone also overwrites them for epochs `e−1`, `e` and `e+1` with an **empty locator** (no addrs, signed by IK, newer `published_at`). Readers take the newest record, so the blocked contact finds no address. The old LS is kept only until that overwrite succeeds. Contacts still holding the old card fall back to the mailbox until the new card reaches them.
 
 ### 6.4 Delivery algorithm (sender side)
 
