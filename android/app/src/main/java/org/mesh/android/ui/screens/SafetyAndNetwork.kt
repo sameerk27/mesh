@@ -70,6 +70,7 @@ import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.NodeKind
 import org.mesh.ffi.NodeStatus
+import org.mesh.ffi.Reachability
 
 /** Screen 5: safety number (§4.3). */
 @Composable
@@ -159,9 +160,13 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
     val net by repo.net.collectAsState()
     // Live: poll while the screen is visible, and on every core event.
     var nodes by remember { mutableStateOf<List<NodeStatus>?>(null) }
+    // A node on this phone (helper or dedicated) runs a confirmed reachability
+    // check; prefer it so this screen and Settings tell the same story.
+    var localReach by remember { mutableStateOf<Reachability?>(null) }
     LaunchedEffect(version) {
         while (true) {
             nodes = runCatching { repo.io { nodeStatuses() } }.getOrNull() ?: nodes
+            localReach = runCatching { repo.io { localNode() } }.getOrNull()?.info?.reachability
             delay(3_000)
         }
     }
@@ -205,7 +210,12 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Relay reservations", "${c.relays}")
                 HorizontalDivider(color = Mesh.LineSoft)
-                Stat("Reachable directly", if (c.direct) "Yes" else "Not confirmed")
+                Stat("Reachable directly", when (localReach) {
+                    Reachability.PUBLIC -> "Yes"
+                    Reachability.UNREACHABLE -> "No"
+                    Reachability.UNKNOWN -> "Checking…"
+                    null -> if (c.direct) "Yes" else "Not confirmed"
+                })
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Waiting to send", "${c.outbox}")
             }

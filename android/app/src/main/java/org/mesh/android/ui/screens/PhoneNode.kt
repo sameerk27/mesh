@@ -246,6 +246,13 @@ fun reachabilityText(r: Reachability): Pair<String, String> = when (r) {
     Reachability.UNKNOWN -> "Checking…" to "Finding out whether others can connect to it."
 }
 
+/** "holding mail for 2 of your contacts", without "1 … contacts" or "0 of". */
+fun heldFor(accounts: UInt): String = when (accounts) {
+    0u -> "not holding mail for anyone yet"
+    1u -> "holding mail for 1 contact"
+    else -> "holding mail for $accounts contacts"
+}
+
 @Composable
 fun InfoCard(info: NodeInfo) {
     val (reach, detail) = reachabilityText(info.reachability)
@@ -361,7 +368,7 @@ fun HelperSettings(repo: MeshRepository) {
             val n = node
             Text(
                 if (n == null) "Waiting for the charger and Wi-Fi."
-                else "Running: ${reachabilityText(n.info.reachability).first.lowercase()}, holding mail for ${n.info.accounts} of your contacts.",
+                else "Running: ${reachabilityText(n.info.reachability).first.lowercase()}, ${heldFor(n.info.accounts)}.",
                 fontSize = 13.sp, color = Mesh.TealDark,
             )
             Text(HOME_IP_NOTE, fontSize = 12.sp, color = Mesh.Muted, lineHeight = 17.sp)

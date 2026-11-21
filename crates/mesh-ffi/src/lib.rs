@@ -691,7 +691,22 @@ impl MeshClient {
         self.run(|s| async move {
             let slot = s.node.lock().await;
             match slot.as_ref() {
-                Some((mode, node, _)) => local_node_info(*mode, node).await.map(Some),
+                Some((mode, node, _)) => {
+                    let mut info = local_node_info(*mode, node).await?;
+                    // The node counts every account it holds, ours included when
+                    // this phone keeps its own mailbox there; `accounts` is
+                    // documented as "held for others".
+                    if let Ok(session) = s.session() {
+                        let core = session.core();
+                        if core.identity_key().is_some() {
+                            let own = core.mailbox_accounts()?.iter().filter(|a| {
+                                a.registered && a.addr.parse::<Multiaddr>().ok().as_ref().and_then(peer_of) == Some(node.peer_id)
+                            }).count();
+                            info.info.accounts = info.info.accounts.saturating_sub(u32::try_from(own).unwrap_or(u32::MAX));
+                        }
+                    }
+                    Ok(Some(info))
+                }
                 None => Ok(None),
             }
         })
