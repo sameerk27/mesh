@@ -168,6 +168,14 @@ class MeshRepository(context: Context) : EventListener {
         error("unreachable") // while (true) only leaves through return or throw
     }
 
+    /** Rename ourselves; contacts and groups get it with our card. */
+    suspend fun setDisplayName(name: String): MyIdentity {
+        val me = io { this.setDisplayName(name) }
+        _me.value = me
+        refresh()
+        return me
+    }
+
     suspend fun createIdentity(name: String): MyIdentity {
         val me = client.createIdentity(name)
         _me.value = me

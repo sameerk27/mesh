@@ -477,3 +477,24 @@ async fn fallback_rotation_updates_our_group_card() {
         p.stop().await;
     }
 }
+
+/// R6: a member's rename reaches the group as an `update_card` commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_updates_our_group_card() {
+    let net = FakeNet::new(0x2A3E, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    let (gid, refs) = form_group(&a, &[&b, &c], "Names").await;
+    let epoch = a.group(&gid).unwrap().epoch;
+    b.core.set_display_name("Robert").unwrap();
+    until("everyone applied Bob's new card", 30, || {
+        converged(&[&a, &b, &c], &gid, 3) && a.group(&gid).unwrap().epoch == epoch + 1
+    })
+    .await;
+    let names: Vec<String> = c.core.group_members(refs[2]).unwrap().into_iter().map(|m| m.display_name).collect();
+    assert!(names.contains(&"Robert".to_string()), "{names:?}");
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}

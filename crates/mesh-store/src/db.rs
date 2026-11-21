@@ -189,6 +189,12 @@ impl<'c> Db<'c> {
     }
 
     /// Save a new Olm account pickle (after a one-time key is used, etc.).
+    /// Rename ourselves (the name in our cards).
+    pub fn set_display_name(&self, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE identity SET display_name = ?1 WHERE id = 1", [name])?;
+        Ok(())
+    }
+
     /// Replace the fallback key we put in our cards (§5.2: rotated weekly).
     pub fn set_fallback_key(&self, key: &[u8; 32]) -> Result<()> {
         self.conn.execute("UPDATE identity SET fallback_key = ?1 WHERE id = 1", [key.as_slice()])?;

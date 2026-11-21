@@ -589,6 +589,17 @@ impl MeshClient {
         self.me()?.ok_or_else(|| MeshError::internal("identity was not saved"))
     }
 
+    /// Rename ourselves (Settings). Contacts and groups get the new name
+    /// with our card; the QR carries it from now on.
+    pub fn set_display_name(&self, display_name: String) -> Result<MyIdentity> {
+        let name = display_name.trim().to_owned();
+        if name.is_empty() {
+            return Err(MeshError::invalid("enter a display name"));
+        }
+        self.core(|c| c.set_display_name(&name))?;
+        self.me()?.ok_or_else(|| MeshError::internal("no identity"))
+    }
+
     /// Add community nodes from a `MESHNODE1:` code or one multiaddr, then
     /// reconnect so relays and mailboxes on them are used. Returns their IDs.
     pub async fn add_node(&self, code: String) -> Result<Vec<i64>> {
