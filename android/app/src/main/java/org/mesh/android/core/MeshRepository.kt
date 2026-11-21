@@ -399,6 +399,9 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onGroupChanged(group: Long) = refresh()
 
+    /** A contact's new card: their name or keys changed. */
+    override fun onContactChanged(contact: Long) = refresh()
+
     private fun preview(m: MessageItem): String {
         m.text?.let { return it }
         val mime = m.media?.mime.orEmpty()

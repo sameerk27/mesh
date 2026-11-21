@@ -1742,6 +1742,7 @@ fn handle_payload(
                 // mailbox moved, §7.6.9); keep the newer one. Cards come over
                 // their Olm session in order, so within one second the later wins.
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
+                events.push(Event::ContactChanged { contact: c.id });
             }
             return Ok(());
         }
@@ -2044,8 +2045,15 @@ mod tests {
         assert!(matches!(alice.set_display_name(&"x".repeat(MAX_DISPLAY_NAME + 1)), Err(CoreError::NameTooLong)));
         alice.set_display_name(" Alice B. ").unwrap();
         assert_eq!(alice.display_name().as_deref(), Some("Alice B."));
+        let mut carol_events = carol.subscribe();
         assert!(drain(&alice, &carol).iter().all(Result::is_ok));
         assert_eq!(carol.contact(alice_at_carol).unwrap().display_name, "Alice B.");
+        // Carol's app hears of it: the UI reloads, node allowlists update.
+        let mut changed = false;
+        while let Ok(e) = carol_events.try_recv() {
+            changed |= matches!(e, Event::ContactChanged { contact } if contact == alice_at_carol);
+        }
+        assert!(changed, "a ContactChanged event");
         assert_eq!(decode_qr(&alice.my_contact_card_qr().unwrap()).unwrap().1.display_name, "Alice B.");
         // Renaming to the same name sends nothing.
         alice.set_display_name("Alice B.").unwrap();

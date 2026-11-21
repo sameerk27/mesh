@@ -106,4 +106,7 @@ pub enum Event {
     /// A group's roster, name, roles, our state in it or its out-of-sync
     /// flag changed: re-read it.
     GroupChanged { group: GroupRef },
+    /// A contact sent a newer card (a new name, mailbox or device key):
+    /// re-read it, and update phone-node allowlists (they list device keys).
+    ContactChanged { contact: ContactId },
 }

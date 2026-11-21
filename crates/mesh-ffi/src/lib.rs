@@ -53,6 +53,8 @@ pub trait EventListener: Send + Sync {
     fn on_group_invite(&self, group: i64, name: String, invited_by: i64);
     /// A group's members, name, roles or our standing in it changed: reload it.
     fn on_group_changed(&self, group: i64);
+    /// A contact sent a newer card (name, mailboxes, device key): reload it.
+    fn on_contact_changed(&self, contact: i64);
 }
 
 enum Session {
@@ -79,6 +81,8 @@ impl Session {
 /// State shared with tasks on the runtime. Never owns the runtime, so the
 /// last reference can drop on a runtime thread without panicking.
 struct Shared {
+    /// Ourselves, for tasks that outlive a borrow (the event forwarder).
+    this: std::sync::Weak<Shared>,
     dir: PathBuf,
     key: Zeroizing<[u8; 32]>,
     listener: Arc<dyn EventListener>,
@@ -117,10 +121,20 @@ impl Shared {
     fn install(&self, s: Session) {
         let mut rx = s.core().subscribe();
         let listener = self.listener.clone();
+        let this = self.this.clone();
         let task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(ev) => forward(listener.as_ref(), ev),
+                    Ok(ev) => {
+                        // A contact's new card may carry a new device key,
+                        // which phone-node allowlists list (§7.6.4).
+                        if matches!(ev, Event::ContactChanged { .. })
+                            && let Some(s) = this.upgrade()
+                        {
+                            s.contacts_changed();
+                        }
+                        forward(listener.as_ref(), ev);
+                    }
                     Err(RecvError::Lagged(_)) => listener.on_resync(),
                     Err(RecvError::Closed) => break,
                 }
@@ -257,6 +271,7 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::Transfer { id, contact, done, total } => l.on_transfer_progress(hex(&id), contact, done, total),
         Event::GroupInvite { group, name, invited_by } => l.on_group_invite(group, name, invited_by),
         Event::GroupChanged { group } => l.on_group_changed(group),
+        Event::ContactChanged { contact } => l.on_contact_changed(contact),
     }
 }
 
@@ -294,6 +309,22 @@ impl Shared {
         }
         out.truncate(8);
         out
+    }
+
+    /// Contacts changed (added, accepted, blocked, or a new card): tell our
+    /// paired nodes, and the helper node here. Call inside the runtime.
+    fn contacts_changed(&self) {
+        if let Ok(session) = self.session()
+            && let Session::Online(a) = session.as_ref()
+        {
+            a.allowlist_changed();
+        }
+        let Some(s) = self.this.upgrade() else { return };
+        tokio::spawn(async move {
+            if let Some((NodeMode::Helper, node, _)) = s.node.lock().await.as_ref() {
+                s.sync_helper_allowlist(node);
+            }
+        });
     }
 
     /// Our contacts as a helper node's allowlist (§7.6.4).
@@ -397,18 +428,8 @@ impl MeshClient {
 
     /// Contacts changed: tell our paired nodes, and the helper node here.
     fn allowlist_changed(&self) {
-        if let Ok(session) = self.shared.session()
-            && let Session::Online(a) = session.as_ref()
-        {
-            let _ctx = self.rt().enter();
-            a.allowlist_changed();
-        }
-        let s = self.shared.clone();
-        self.rt().spawn(async move {
-            if let Some((NodeMode::Helper, node, _)) = s.node.lock().await.as_ref() {
-                s.sync_helper_allowlist(node);
-            }
-        });
+        let _ctx = self.rt().enter();
+        self.shared.contacts_changed();
     }
 }
 
@@ -435,7 +456,8 @@ impl MeshClient {
             .enable_all()
             .build()
             .map_err(|e| MeshError::internal(e.to_string()))?;
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|this| Shared {
+            this: this.clone(),
             dir: PathBuf::from(data_dir),
             key: Zeroizing::new(key),
             listener,
@@ -1223,6 +1245,9 @@ mod tests {
         }
         fn on_group_changed(&self, group: i64) {
             self.log.lock().unwrap().push(format!("group changed {group}"));
+        }
+        fn on_contact_changed(&self, contact: i64) {
+            self.log.lock().unwrap().push(format!("contact changed {contact}"));
         }
         fn on_resync(&self) {
             self.log.lock().unwrap().push("resync".into());
