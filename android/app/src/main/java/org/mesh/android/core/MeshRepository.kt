@@ -451,7 +451,11 @@ fun groupKey(group: Long): Long = -group
 /** The core is between sessions (see `STARTING` in mesh-ffi): retry shortly. */
 fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is starting")
 
-/** A sentence to show the user for any failure from the core. */
+/**
+ * A sentence to show the user for any failure from the core. The core's
+ * messages follow Rust style (lowercase, no full stop), so this capitalises
+ * them and ends them with one.
+ */
 fun Throwable.userMessage(): String = when (this) {
     is MeshException.NoIdentity -> msg
     is MeshException.NoNode -> "Add a community node first. Your contact card needs a mailbox."
@@ -462,4 +466,11 @@ fun Throwable.userMessage(): String = when (this) {
     is MeshException.Internal -> msg
     is MediaTooLargeException -> message ?: "That file is too large."
     else -> message ?: toString()
+}.asSentence()
+
+internal fun String.asSentence(): String {
+    val s = trim()
+    if (s.isEmpty()) return s
+    val capped = s.replaceFirstChar { it.uppercaseChar() }
+    return if (capped.last() in ".!?") capped else "$capped."
 }
