@@ -65,6 +65,7 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.groupKey
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
@@ -155,6 +156,7 @@ fun AddGroupMembersScreen(repo: MeshRepository, nav: NavHostController, groupId:
     val members by rememberLoad(repo, groupId) { groupMembers(groupId) }
     var picked by remember { mutableStateOf(setOf<Long>()) }
     var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
     val inGroup = members?.getOrNull().orEmpty().mapNotNull { it.contact }.toSet()
     val room = MAX_MEMBERS - (members?.getOrNull()?.size ?: 0)
 
@@ -167,13 +169,15 @@ fun AddGroupMembersScreen(repo: MeshRepository, nav: NavHostController, groupId:
         error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
         PrimaryButton(
             "Invite ${picked.size}",
-            enabled = picked.isNotEmpty(),
+            enabled = picked.isNotEmpty() && !busy,
             modifier = Modifier.padding(20.dp),
             onClick = {
+                busy = true
                 scope.launch {
                     runCatching { repo.io { inviteToGroup(groupId, picked.toList()) } }
                         .onSuccess { repo.refresh(); nav.popBackStack() }
                         .onFailure { error = it.userMessage() }
+                    busy = false
                 }
             },
         )
@@ -232,16 +236,24 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
     val members by rememberLoad(repo, groupId) { groupMembers(groupId) }
     val inviter by rememberLoad(repo, groupId) { group(groupId).invitedBy?.let { contact(it).displayName } }
     var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmDecline by remember { mutableStateOf(false) }
     val g = group?.getOrNull() ?: return
 
-    fun answer(accept: Boolean) = scope.launch {
-        runCatching { repo.io { if (accept) acceptGroupInvite(groupId) else declineGroupInvite(groupId) } }
-            .onSuccess {
-                repo.refresh()
-                nav.popBackStack()
-                if (accept) nav.navigate(Routes.group(groupId))
-            }
-            .onFailure { error = it.userMessage() }
+    fun answer(accept: Boolean) {
+        if (busy) return // a double tap must not answer twice or pop twice
+        busy = true
+        error = null
+        scope.launch {
+            runCatching { repo.io { if (accept) acceptGroupInvite(groupId) else declineGroupInvite(groupId) } }
+                .onSuccess {
+                    repo.refresh()
+                    nav.popBackStack()
+                    if (accept) nav.navigate(Routes.group(groupId))
+                }
+                .onFailure { error = it.userMessage() }
+            busy = false
+        }
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -279,10 +291,22 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
         error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp)) }
         if (g.status == GroupStatus.INVITED) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                PrimaryButton("Join group", onClick = { answer(true) })
-                SecondaryButton("Decline", onClick = { answer(false) }, danger = true)
+                PrimaryButton("Join group", onClick = { answer(true) }, enabled = !busy)
+                SecondaryButton("Decline", onClick = { confirmDecline = true }, danger = true, enabled = !busy)
             }
         }
+    }
+    // A declined group leaves the chats list for good: ask first.
+    if (confirmDecline) {
+        AlertDialog(
+            onDismissRequest = { confirmDecline = false },
+            title = { Text("Decline the invite to ${g.name}?") },
+            text = { Text("The group disappears from your chats. To join later, someone in it has to invite you again.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDecline = false; answer(false) }) { Text("Decline", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDecline = false }) { Text("Cancel") } },
+        )
     }
 }
 
@@ -301,7 +325,15 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     var error by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
-    var preparing by remember { mutableStateOf<MediaKind?>(null) }
+    // Owned by the repository: a send carries on after leaving the chat.
+    val preparing = repo.preparing.collectAsState().value[groupKey(groupId)]
+    val sendError = repo.sendErrors.collectAsState().value[groupKey(groupId)]
+    LaunchedEffect(sendError) {
+        if (sendError != null) {
+            error = sendError
+            repo.sendErrorShown(groupKey(groupId))
+        }
+    }
     var info by remember { mutableStateOf<String?>(null) }
     val list = messages?.getOrNull().orEmpty()
     val g = group?.getOrNull()
@@ -314,7 +346,11 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         if (canSee && list.any { !it.outgoing && !it.isSystem && it.status != MessageStatus.READ }) {
             runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
         }
-        if (list.isNotEmpty()) listState.animateScrollToItem(0)
+        // Follow new messages only from the bottom (the list is reversed: item 0),
+        // or for our own: someone reading older history stays where they are.
+        if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
+            listState.animateScrollToItem(0)
+        }
     }
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
 
@@ -331,11 +367,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
 
     fun sendMedia(p: PendingMedia, original: Boolean) {
         pending = null
-        preparing = p.kind
-        scope.launch {
-            runCatching { repo.sendGroupMedia(groupId, p.uri, p.kind, original) }.onFailure { error = it.userMessage() }
-            preparing = null
-        }
+        repo.sendMediaInBackground(groupKey(groupId), p.uri, p.kind, original)
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -530,6 +562,7 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
     var renaming by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
     var acting by remember { mutableStateOf<GroupMemberItem?>(null) }
+    var removing by remember { mutableStateOf<GroupMemberItem?>(null) }
     val g = group?.getOrNull() ?: return
     val admin = g.myRole == MemberRole.ADMIN
     val joined = g.status == GroupStatus.JOINED
@@ -627,12 +660,25 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
                             Text("Make admin")
                         }
                     }
-                    TextButton(onClick = { acting = null; act { repo.io { removeGroupMember(groupId, m.identityKey) } } }) {
+                    TextButton(onClick = { acting = null; removing = m }) {
                         Text("Remove from group", color = Mesh.Red)
                     }
                     TextButton(onClick = { acting = null }) { Text("Cancel") }
                 }
             },
+        )
+    }
+    removing?.let { m ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("Remove ${m.displayName}?") },
+            text = { Text("${m.displayName} stops getting this group's messages. To bring them back, an admin has to invite them again.") },
+            confirmButton = {
+                TextButton(onClick = { removing = null; act { repo.io { removeGroupMember(groupId, m.identityKey) } } }) {
+                    Text("Remove", color = Mesh.Red)
+                }
+            },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
     }
 }

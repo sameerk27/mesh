@@ -362,7 +362,9 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
                 .onFailure { error = it.userMessage() }
         }
     }
-    DisposableEffect(Unit) { onDispose { file?.let(repo::closeMedia) } }
+    // By id, even when nothing was opened yet: the export may still finish.
+    val ext = media?.mime?.let(::extensionFor)
+    DisposableEffect(ext) { onDispose { if (ext != null) repo.closeMedia(messageId, ext) } }
     DarkSystemBars()
 
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(media?.mime ?: "application/octet-stream")) { uri ->

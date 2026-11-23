@@ -53,6 +53,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.saveable.rememberSaveable
 import org.mesh.android.core.AppLock
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.userMessage
@@ -133,23 +134,35 @@ fun AppLockSettings(repo: MeshRepository) {
 /** Screen 14, backup part: export an encrypted backup to a file the user picks. */
 @Composable
 fun BackupSettings(repo: MeshRepository) {
-    val scope = rememberCoroutineScope()
     var asking by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    // Owned by the repository: the backup outlives a recreated screen.
+    val backup by repo.backup.collectAsState()
+    val busy = backup.busy
     var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    LaunchedEffect(backup.result) {
+        backup.result?.let { message = it; repo.backupResultShown() }
+    }
+    // The file was picked but the passphrase is gone (Android ended the app
+    // while the picker was open): ask for it again, then write to this file.
+    // Only the file is saved across that, never the passphrase.
+    var orphan by rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
+
+    fun export(uri: android.net.Uri, pass: String, media: Boolean) {
+        message = null
+        repo.exportBackupInBackground(uri, pass, media)
+    }
 
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val (pass, media) = pending ?: return@rememberLauncherForActivityResult
-        pending = null
+        // Held by the repository, not this screen: the activity may be
+        // recreated (rotation, dark mode) while the picker is open.
+        val pending = repo.takePendingBackup()
         if (uri == null) return@rememberLauncherForActivityResult
-        busy = true
-        message = null
-        scope.launch {
-            message = runCatching { repo.exportBackup(uri, pass, media) }
-                .fold({ "Backup saved. Keep the passphrase somewhere safe: without it the file can't be opened." to false }, { it.userMessage() to true })
-            busy = false
+        if (pending == null) {
+            orphan = uri
+            message = "Enter the passphrase again to finish the backup." to false
+            return@rememberLauncherForActivityResult
         }
+        export(uri, pending.first, pending.second)
     }
 
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -176,10 +189,22 @@ fun BackupSettings(repo: MeshRepository) {
             onDismiss = { asking = false },
             onDone = { pass, media ->
                 asking = false
-                pending = pass to media
+                repo.holdPendingBackup(pass, media)
                 repo.lock.leavingOnPurpose()
                 val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                 create.launch("mesh-backup-$day.meshbackup")
+            },
+        )
+    }
+    orphan?.let { uri ->
+        PassphraseDialog(
+            title = "Backup passphrase",
+            confirm = true,
+            offerMedia = true,
+            onDismiss = { orphan = null; message = null },
+            onDone = { pass, media ->
+                orphan = null
+                export(uri, pass, media)
             },
         )
     }
