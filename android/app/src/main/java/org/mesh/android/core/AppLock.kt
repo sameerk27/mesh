@@ -61,21 +61,25 @@ class AppLock(context: Context) {
         away = true
     }
 
-    /** The whole app went to the background. */
+    /** The whole app went to the background. Always timed, even on purpose. */
     fun onBackground() {
-        if (away) return
         backgroundAt = SystemClock.elapsedRealtime()
     }
 
-    /** The app is visible again: lock if it was away long enough. */
+    /**
+     * The app is visible again: lock if it was away long enough. A trip Mesh
+     * started on purpose (a picker, the share sheet) is excused only for
+     * [AWAY_GRACE_MS]: the user may go on to another app from there and
+     * leave the phone, and that must not skip the lock for good.
+     */
     fun onForeground() {
-        if (away) {
-            away = false
-            return
-        }
+        val excused = away
+        away = false
         val at = backgroundAt
         backgroundAt = 0L
-        if (_enabled.value && at > 0 && SystemClock.elapsedRealtime() - at >= _timeout.value) _locked.value = true
+        if (!_enabled.value || at <= 0) return
+        val limit = if (excused) maxOf(_timeout.value, AWAY_GRACE_MS) else _timeout.value
+        if (SystemClock.elapsedRealtime() - at >= limit) _locked.value = true
     }
 
     /**
@@ -113,5 +117,8 @@ class AppLock(context: Context) {
     private companion object {
         const val ENABLED = "enabled"
         const val TIMEOUT = "timeout_ms"
+
+        /** Long enough to pick a file or save a backup; short enough to matter. */
+        const val AWAY_GRACE_MS = 2 * 60_000L
     }
 }

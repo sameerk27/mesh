@@ -74,6 +74,7 @@ import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
 import org.mesh.ffi.ContactStatus
@@ -307,8 +308,10 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     val listState = rememberLazyListState()
     val canSend = g?.status == GroupStatus.JOINED
 
-    LaunchedEffect(list.size, list.lastOrNull()?.id) {
-        if (list.any { !it.outgoing && !it.isSystem && it.status != MessageStatus.READ }) {
+    // Not while locked or in the background: nobody has read them yet.
+    val canSee = rememberUserCanSee(repo)
+    LaunchedEffect(list.size, list.lastOrNull()?.id, canSee) {
+        if (canSee && list.any { !it.outgoing && !it.isSystem && it.status != MessageStatus.READ }) {
             runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
         }
         if (list.isNotEmpty()) listState.animateScrollToItem(0)

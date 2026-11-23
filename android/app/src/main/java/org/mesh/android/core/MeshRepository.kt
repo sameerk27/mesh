@@ -96,6 +96,9 @@ class MeshRepository(context: Context) : EventListener {
     private val presence = Mutex()
     private var online = false
     private var wakeSeq = 0L
+    /** A failed start is tried again after this long (doubling, capped). */
+    private var startBackoffMs = START_RETRY_MIN_MS
+    private var startRetry: Job? = null
 
     private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     /** Live progress of media transfers, by message ID. */
@@ -242,7 +245,22 @@ class MeshRepository(context: Context) : EventListener {
             val want = synchronized(holds) { holds.isNotEmpty() }
             if (want == online) return@withLock
             if (want) {
-                runCatching { client.start() }.onFailure { Log.w(TAG, "start failed", it) }
+                val started = runCatching { client.start() }
+                if (started.isFailure) {
+                    // The core keeps working offline; stay "not online" so
+                    // the next reconcile tries again, and schedule one.
+                    Log.w(TAG, "start failed; retrying in ${startBackoffMs / 1000} s", started.exceptionOrNull())
+                    _connection.value = runCatching { client.connection() }.getOrNull()
+                    val wait = startBackoffMs
+                    startBackoffMs = (startBackoffMs * 2).coerceAtMost(START_RETRY_MAX_MS)
+                    startRetry?.cancel()
+                    startRetry = scope.launch {
+                        delay(wait)
+                        reconcile()
+                    }
+                    return@withLock
+                }
+                startBackoffMs = START_RETRY_MIN_MS
                 online = true
                 if (poller?.isActive != true) {
                     poller = scope.launch {
@@ -255,6 +273,7 @@ class MeshRepository(context: Context) : EventListener {
             } else {
                 poller?.cancel()
                 poller = null
+                startRetry?.cancel()
                 runCatching { client.stop() }
                 online = false
                 _connection.value = runCatching { client.connection() }.getOrNull()
@@ -354,6 +373,11 @@ class MeshRepository(context: Context) : EventListener {
             runCatching { client.onNetworkChanged() }
             _connection.value = runCatching { client.connection() }.getOrNull()
         }
+        // A start that failed for want of a network: try again now.
+        if (kind != NetKind.NONE) {
+            startBackoffMs = START_RETRY_MIN_MS
+            reconcile()
+        }
     }
 
     // ───── EventListener: background thread, never block ─────
@@ -439,6 +463,8 @@ class MeshRepository(context: Context) : EventListener {
     companion object {
         private const val TAG = "Mesh"
         private const val STARTING_WAIT_MS = 15_000L
+        private const val START_RETRY_MIN_MS = 5_000L
+        private const val START_RETRY_MAX_MS = 5 * 60_000L
     }
 }
 

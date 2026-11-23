@@ -105,22 +105,38 @@ class NodeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, nodeNotification(this, R.string.node_text_dedicated), nodeServiceType())
-        opened = (application as MeshApp).repoOrNull()
-        if (opened == null) {
+        // A sticky restart from the background can be refused: stop rather than crash.
+        val promoted = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, nodeNotification(this, R.string.node_text_dedicated), nodeServiceType())
+        }.onFailure { Log.w(TAG, "could not start in the foreground", it) }.isSuccess
+        if (!promoted) {
             stopSelf()
             return
         }
-        locks = Locks(this, "node").also { it.acquire() }
-        repo.scope.launch(Dispatchers.IO) {
-            runCatching { repo.startNode(repo.dedicatedMode()) }.onFailure { Log.w(TAG, "node start failed", it) }
+        // Wait for start-up without blocking the main thread (R10).
+        (application as MeshApp).whenStarted { r ->
+            when {
+                destroyed -> {}
+                r == null -> stopSelf()
+                else -> {
+                    opened = r
+                    locks = Locks(this, "node").also { it.acquire() }
+                    r.scope.launch(Dispatchers.IO) {
+                        runCatching { r.startNode(r.dedicatedMode()) }.onFailure { Log.w(TAG, "node start failed", it) }
+                    }
+                }
+            }
         }
     }
 
+    private var destroyed = false
+
+    // The role is a plain preference: readable before the repository opens.
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
-        if (opened?.settings?.nodeRole?.value == NodeRole.DEDICATED) START_STICKY else START_NOT_STICKY.also { stopSelf() }
+        if ((opened?.settings ?: AppSettings(this)).nodeRole.value == NodeRole.DEDICATED) START_STICKY else START_NOT_STICKY.also { stopSelf() }
 
     override fun onDestroy() {
+        destroyed = true
         if (opened != null) {
             locks.release()
             repo.scope.launch(Dispatchers.IO) { runCatching { repo.stopNode() } }

@@ -116,18 +116,29 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
         if (busy || result != null) return
         val isPairing = code.startsWith("MESHNODE2:")
         val isNode = code.startsWith("MESHNODE1:") || code.startsWith("/ip")
-        if (!isNode && !isPairing && !code.startsWith("MESH1:")) return // someone else's QR code: keep looking
+        val isContact = code.startsWith("MESH1:")
+        if (!isNode && !isPairing && !isContact) return // someone else's QR code: keep looking
         busy = true
         scope.launch {
+            // Only act on the kind of code this scan is for: a node code read
+            // while adding a contact must not add or pair a node unasked.
             result = runCatching {
-                when {
-                    isPairing -> repo.io { pairNode(code) }.let { ScanResult.NodePaired }
-                    isNode -> ScanResult.NodeAdded(repo.io { addNode(code) }.size)
-                    mode == ScanMode.VERIFY -> {
-                        val c = repo.io { addContact(code, true) }
-                        if (c.id == contactId) ScanResult.Verified(c) else ScanResult.Failed("That code belongs to ${c.displayName}, not this contact. They were added as a new contact.")
+                when (mode) {
+                    ScanMode.NODE -> when {
+                        isPairing -> repo.io { pairNode(code) }.let { ScanResult.NodePaired }
+                        isNode -> ScanResult.NodeAdded(repo.io { addNode(code) }.size)
+                        else -> ScanResult.Failed("That is a contact's code. To add them, scan it from Add contact.")
                     }
-                    else -> ScanResult.Added(repo.io { addContact(code, true) })
+                    ScanMode.VERIFY -> when {
+                        !isContact -> ScanResult.Failed("That is a node code, not a contact's code.")
+                        // Compared first: a different person's code is never added.
+                        repo.io { verifyContactCode(contactId, code) } -> ScanResult.Verified(repo.io { contact(contactId) })
+                        else -> ScanResult.Failed("That code belongs to someone else, not this contact. Nothing was changed.")
+                    }
+                    ScanMode.CONTACT -> when {
+                        isContact -> ScanResult.Added(repo.io { addContact(code, true) })
+                        else -> ScanResult.Failed("That is a node code. To add a node, scan it from Network.")
+                    }
                 }
             }.getOrElse { ScanResult.Failed(it.userMessage()) }
             repo.refresh()

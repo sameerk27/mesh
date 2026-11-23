@@ -113,9 +113,37 @@ fun extensionFor(mime: String): String = when (mime) {
 private val MediaItem.isImage get() = mime.startsWith("image/")
 private val MediaItem.isVideo get() = mime.startsWith("video/")
 
+/**
+ * Decode an image a contact sent us without trusting its header. The core
+ * caps the *bytes* of a thumbnail, not its pixel size, and a few KiB of PNG
+ * can declare 30000×30000 (3.6 GB once decoded). So: read the bounds first,
+ * refuse absurd ones, and sample down until the longest side fits [maxSide].
+ */
+internal fun decodeUntrusted(maxSide: Int, decode: (BitmapFactory.Options) -> android.graphics.Bitmap?): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    decode(bounds)
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0 || w > MAX_DECLARED_SIDE || h > MAX_DECLARED_SIDE) return null
+    var sample = 1
+    while (maxOf(w, h) / sample > maxSide) sample *= 2
+    return decode(BitmapFactory.Options().apply { inSampleSize = sample })
+}
+
+/** Larger than any real camera; anything beyond is a malformed or hostile file. */
+private const val MAX_DECLARED_SIDE = 1 shl 15
+private const val THUMB_MAX_SIDE = 512
+private const val VIEWER_MAX_SIDE = 4096
+
+/** Decoded off the main thread, once per message (reloads hand us new arrays). */
 @Composable
-private fun rememberThumbnail(bytes: ByteArray): ImageBitmap? = remember(bytes) {
-    if (bytes.isEmpty()) null else runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+private fun rememberThumbnail(id: String, bytes: ByteArray): ImageBitmap? {
+    val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(null, id, bytes.size) {
+        if (bytes.isNotEmpty()) value = withContext(Dispatchers.Default) {
+            runCatching { decodeUntrusted(THUMB_MAX_SIDE) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }?.asImageBitmap() }.getOrNull()
+        }
+    }
+    return bitmap
 }
 
 /**
@@ -133,7 +161,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
         TransferStatus.IDLE, TransferStatus.FAILED -> onDownload
         TransferStatus.PENDING -> ({})
     }
-    val thumb = rememberThumbnail(media.thumbnail)
+    val thumb = rememberThumbnail(m.id, media.thumbnail)
 
     if (!media.isImage && !media.isVideo) {
         Row(
@@ -387,7 +415,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
 @Composable
 private fun ZoomableImage(file: File) {
     val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(null, file) {
-        value = withContext(Dispatchers.IO) { runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() }.getOrNull() }
+        value = withContext(Dispatchers.IO) { runCatching { decodeUntrusted(VIEWER_MAX_SIDE) { BitmapFactory.decodeFile(file.absolutePath, it) }?.asImageBitmap() }.getOrNull() }
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
