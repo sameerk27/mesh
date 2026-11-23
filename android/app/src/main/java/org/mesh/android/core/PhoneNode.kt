@@ -102,6 +102,8 @@ class NodeService : Service() {
     private var opened: MeshRepository? = null
     private val repo get() = checkNotNull(opened)
     private lateinit var locks: Locks
+    /** The node's start, which onDestroy waits for before stopping it. */
+    private var starting: kotlinx.coroutines.Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -121,8 +123,8 @@ class NodeService : Service() {
                 else -> {
                     opened = r
                     locks = Locks(this, "node").also { it.acquire() }
-                    r.scope.launch(Dispatchers.IO) {
-                        runCatching { r.startNode(r.dedicatedMode()) }.onFailure { Log.w(TAG, "node start failed", it) }
+                    starting = r.scope.launch(Dispatchers.IO) {
+                        runCatching { r.startNode(r.dedicatedMode(), owner = this@NodeService) }.onFailure { Log.w(TAG, "node start failed", it) }
                     }
                 }
             }
@@ -139,7 +141,13 @@ class NodeService : Service() {
         destroyed = true
         if (opened != null) {
             locks.release()
-            repo.scope.launch(Dispatchers.IO) { runCatching { repo.stopNode() } }
+            // After our start: a stop that ran first would find nothing of ours and
+            // leave the node started a moment later running with no service.
+            val start = starting
+            repo.scope.launch(Dispatchers.IO) {
+                start?.join()
+                runCatching { repo.stopNode(owner = this@NodeService) }
+            }
         }
         super.onDestroy()
     }
@@ -234,7 +242,7 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
         val locks = Locks(applicationContext, "helper")
         locks.acquire()
         return try {
-            repo.startNode(NodeMode.Helper)
+            repo.startNode(NodeMode.Helper, owner = this@HelperNodeWorker)
             // Run until unplugged (Wi-Fi ending cancels us instead), then
             // queue the next check before stopping.
             while (Helper.pluggedIn(applicationContext)) delay(UNPLUG_POLL_MS)
@@ -249,7 +257,8 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
         } finally {
             withContext(NonCancellable) {
                 locks.release()
-                runCatching { repo.stopNode() }
+                // Only our node: a replacement worker may have taken it over (REPLACE).
+                runCatching { repo.stopNode(owner = this@HelperNodeWorker) }
             }
         }
     }

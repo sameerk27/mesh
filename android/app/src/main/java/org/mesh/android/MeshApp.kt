@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import org.mesh.android.core.DbKeyLostException
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Helper
 import org.mesh.android.core.MeshService
@@ -32,15 +33,21 @@ import org.mesh.android.core.Wake
 sealed interface Startup {
     data object Loading : Startup
     data class Ready(val repo: MeshRepository) : Startup
-    /** The database or its key could not be opened; the UI offers a reset. */
-    data class Failed(val error: Throwable) : Startup
+    /** The database or its key could not be opened; the UI offers a retry and a reset. */
+    data class Failed(val error: Throwable) : Startup {
+        /** The key is gone for good: only erasing helps. Anything else may pass. */
+        val keyLost: Boolean
+            get() = generateSequence(error) { it.cause }.take(10).any { it is DbKeyLostException }
+    }
 }
 
 class MeshApp : Application() {
     private val _startup = MutableStateFlow<Startup>(Startup.Loading)
     /** Loading until the repository is open; the UI shows a splash meanwhile. */
     val startup: StateFlow<Startup> = _startup.asStateFlow()
-    private val opened = CountDownLatch(1)
+    /** Counted down when an attempt ends; replaced when start-up is retried. */
+    @Volatile private var opened = CountDownLatch(1)
+    private var startedOnce = false
 
     /**
      * The repository, waiting for start-up if it is still running. Throws if
@@ -51,7 +58,12 @@ class MeshApp : Application() {
 
     /** The repository once open (waiting for start-up), or null if it failed. */
     fun repoOrNull(): MeshRepository? {
-        opened.await()
+        // A retry may begin meanwhile, with a new latch: wait for that attempt too.
+        while (true) {
+            val latch = opened
+            latch.await()
+            if (latch === opened) break
+        }
         return (startup.value as? Startup.Ready)?.repo
     }
 
@@ -69,8 +81,9 @@ class MeshApp : Application() {
             block(readyRepo())
             return
         }
+        val latch = opened
         thread(name = "mesh-wait") {
-            opened.await()
+            latch.await()
             handler.post { block(readyRepo()) }
         }
     }
@@ -82,22 +95,43 @@ class MeshApp : Application() {
         super.onCreate()
         Notifier.createChannels(this)
         NativeContext.init(this)
-        // Unwrapping the key, opening SQLCipher and migrating can take a
-        // while, and must never crash the process on every launch: do it
-        // off the main thread and report the outcome (R10).
+        open(opened)
+    }
+
+    /**
+     * Unwrapping the key, opening SQLCipher and migrating can take a while,
+     * and must never crash the process on every launch: do it off the main
+     * thread and report the outcome (R10).
+     */
+    private fun open(latch: CountDownLatch) {
         thread(name = "mesh-start") {
             val result = runCatching { MeshRepository(this) }
             _startup.value = result.fold({ Startup.Ready(it) }, {
                 Log.e(TAG, "Mesh could not open its data", it)
                 Startup.Failed(it)
             })
-            opened.countDown()
+            latch.countDown()
             result.getOrNull()?.let { repo -> handler.post { started(repo) } }
         }
     }
 
+    /**
+     * The failure screen's "Try again": most failures (low storage, a busy
+     * Keystore) pass. Main thread only. Does nothing unless start-up failed.
+     */
+    fun retryStartup() {
+        if (startup.value !is Startup.Failed) return
+        // New latch first, so nothing that waits from now on sees the old one.
+        val latch = CountDownLatch(1)
+        opened = latch
+        _startup.value = Startup.Loading
+        open(latch)
+    }
+
     /** On the main thread, once the repository is open. */
     private fun started(repo: MeshRepository) {
+        if (startedOnce) return // a retry can't succeed twice, but stay safe
+        startedOnce = true
         if (repo.me.value != null) {
             // Both survive restarts; KEEP makes these cheap no-ops after the first time.
             Wake.schedulePeriodic(this)

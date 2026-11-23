@@ -233,6 +233,8 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     val scope = rememberCoroutineScope()
     val contact by rememberLoad(repo, id) { contact(id) }
     var confirm by remember { mutableStateOf(false) }
+    var blocking by remember { mutableStateOf(false) }
+    var blockError by remember { mutableStateOf<String?>(null) }
     val c = contact?.getOrNull() ?: return
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState())) {
@@ -275,16 +277,32 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     }
     if (confirm) {
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirm = false },
+            onDismissRequest = { if (!blocking) { confirm = false; blockError = null } },
             title = { Text("Block ${c.displayName}?") },
-            text = { Text("You won't get their messages any more. This can't be undone yet.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirm = false
-                    scope.launch { runCatching { repo.io { blockContact(id) } }; repo.refresh(); nav.popBackStack(Routes.CHATS, false) }
-                }) { Text("Block", color = Mesh.Red) }
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("You won't get their messages any more. This can't be undone yet.")
+                    // Stay here on failure: leaving would look as if they were blocked.
+                    blockError?.let { Text("Not blocked: $it", color = Mesh.Red, fontSize = 14.sp) }
+                }
             },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton(enabled = !blocking, onClick = {
+                    blocking = true
+                    blockError = null
+                    scope.launch {
+                        runCatching { repo.io { blockContact(id) } }
+                            .onSuccess {
+                                confirm = false
+                                repo.refresh()
+                                nav.popBackStack(Routes.CHATS, false)
+                            }
+                            .onFailure { blockError = it.userMessage() }
+                        blocking = false
+                    }
+                }) { Text(if (blockError == null) "Block" else "Try again", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(enabled = !blocking, onClick = { confirm = false; blockError = null }) { Text("Cancel") } },
         )
     }
 }

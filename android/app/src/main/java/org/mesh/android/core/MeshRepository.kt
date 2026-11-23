@@ -52,9 +52,26 @@ class MeshRepository(context: Context) : EventListener {
 
     private val _me = MutableStateFlow<MyIdentity?>(null)
 
+    // Also before `client`: callbacks use them, and if one of these threw
+    // after the core opened, nothing would close it before a start-up retry
+    // opened a second core on the same database.
+    /** Auto-download rules (screen 6). */
+    val mediaRules = MediaRulesStore(context)
+
+    /** Wake-up and notification settings (screens 13, 14). */
+    val settings = AppSettings(context)
+    val notifier = Notifier(context, settings)
+
+    /** App lock (screen 14). */
+    val lock = AppLock(context)
+
+    init {
+        MediaPrep.cleanUp(context)
+    }
+
     val client: MeshClient = DbKey.load(context).let { key ->
         try {
-            MeshClient.open(File(context.noBackupFilesDir, "mesh").absolutePath, key, this)
+            MeshClient.open(File(context.noBackupFilesDir, DbKey.DATABASE).absolutePath, key, this)
         } finally {
             // The bindings copied it into Rust; don't leave it on the heap (R15).
             key.fill(0)
@@ -70,16 +87,6 @@ class MeshRepository(context: Context) : EventListener {
     val net: StateFlow<NetKind> = _net.asStateFlow()
 
     private var poller: Job? = null
-
-    /** Auto-download rules (screen 6). */
-    val mediaRules = MediaRulesStore(context)
-
-    /** Wake-up and notification settings (screens 13, 14). */
-    val settings = AppSettings(context)
-    val notifier = Notifier(context, settings)
-
-    /** App lock (screen 14). */
-    val lock = AppLock(context)
 
     /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
     @Volatile var uiVisible = false
@@ -105,10 +112,6 @@ class MeshRepository(context: Context) : EventListener {
     val transfers: StateFlow<Map<String, TransferProgress>> = _transfers.asStateFlow()
 
     @Volatile private var lastTransferRefresh = 0L
-
-    init {
-        MediaPrep.cleanUp(context)
-    }
 
     fun refresh() = _version.update { it + 1 }
 
@@ -307,11 +310,31 @@ class MeshRepository(context: Context) : EventListener {
     fun dedicatedMode(): NodeMode = NodeMode.Dedicated(settings.dedicatedStorageMib.toULong())
 
     /** Start (or switch) the node on this phone. Calls are serialised. */
-    suspend fun startNode(mode: NodeMode): LocalNode = nodeLock.withLock { io { this.startNode(mode) } }.also { refresh() }
+    /** Who started the running node (a worker or service); guarded by [nodeLock]. */
+    private var nodeOwner: Any? = null
 
-    suspend fun stopNode() {
-        nodeLock.withLock { io { this.stopNode() } }
-        refresh()
+    /**
+     * Start the phone's node for [owner]. Starting the mode that already
+     * runs keeps that node, but [owner] now owns it, so an earlier owner's
+     * [stopNode] no longer stops it.
+     */
+    suspend fun startNode(mode: NodeMode, owner: Any): LocalNode =
+        nodeLock.withLock { io { this.startNode(mode) }.also { nodeOwner = owner } }.also { refresh() }
+
+    /**
+     * Stop the node. With an [owner], only if that owner started the running
+     * node: a replaced helper worker finishing late must not stop the node
+     * its replacement just took over. Without one (switched off in
+     * Settings), always.
+     */
+    suspend fun stopNode(owner: Any? = null) {
+        val stopped = nodeLock.withLock {
+            if (owner != null && owner !== nodeOwner) return@withLock false
+            io { this.stopNode() }
+            nodeOwner = null
+            true
+        }
+        if (stopped) refresh()
     }
 
     /** Switch helper mode on or off (Settings → Help the network). */
@@ -382,7 +405,22 @@ class MeshRepository(context: Context) : EventListener {
 
     // ───── EventListener: background thread, never block ─────
 
-    override fun onMessage(message: MessageItem) {
+    /**
+     * Every [EventListener] callback runs inside this. UniFFI turns an
+     * exception escaping a callback into a panic in the core's event task,
+     * and no event reaches the app after that for the rest of the session.
+     * So log it, still reload what's on screen, and carry on.
+     */
+    private inline fun guard(callback: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            Log.e(TAG, "$callback failed", t)
+            runCatching { refresh() }
+        }
+    }
+
+    override fun onMessage(message: MessageItem) = guard("onMessage") {
         if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
         val group = message.group
         if (group != null) {
@@ -415,16 +453,16 @@ class MeshRepository(context: Context) : EventListener {
         }
     }
 
-    override fun onGroupInvite(group: Long, name: String, invitedBy: Long) {
+    override fun onGroupInvite(group: Long, name: String, invitedBy: Long) = guard("onGroupInvite") {
         val who = runCatching { client.contact(invitedBy).displayName }.getOrDefault("A contact")
         notifier.message(groupKey(group), name, "$who invited you to this group")
         refresh()
     }
 
-    override fun onGroupChanged(group: Long) = refresh()
+    override fun onGroupChanged(group: Long) = guard("onGroupChanged") { refresh() }
 
     /** A contact's new card: their name or keys changed. */
-    override fun onContactChanged(contact: Long) = refresh()
+    override fun onContactChanged(contact: Long) = guard("onContactChanged") { refresh() }
 
     private fun preview(m: MessageItem): String {
         m.text?.let { return it }
@@ -436,7 +474,7 @@ class MeshRepository(context: Context) : EventListener {
         }
     }
 
-    override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) {
+    override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) = guard("onTransferProgress") {
         val finished = done >= total
         _transfers.update { m -> if (finished) m - id else m + (id to TransferProgress(done.toLong(), total.toLong())) }
         // Reload the conversation when a transfer ends (state changed), and
@@ -448,14 +486,14 @@ class MeshRepository(context: Context) : EventListener {
         }
     }
 
-    override fun onStatus(id: String, contact: Long, status: MessageStatus) = refresh()
+    override fun onStatus(id: String, contact: Long, status: MessageStatus) = guard("onStatus") { refresh() }
 
-    override fun onContactRequest(contact: Long, displayName: String) {
+    override fun onContactRequest(contact: Long, displayName: String) = guard("onContactRequest") {
         notifier.contactRequest(contact, displayName)
         refresh()
     }
 
-    override fun onResync() {
+    override fun onResync() = guard("onResync") {
         _me.value = runCatching { client.me() }.getOrNull()
         refresh()
     }

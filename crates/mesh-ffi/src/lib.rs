@@ -1095,11 +1095,17 @@ impl MeshClient {
 
     /// Mark every incoming message in the conversation read and send a read receipt.
     pub fn mark_read(&self, contact: i64) -> Result<()> {
+        // Any unread incoming message, not just the newest: messages sort by
+        // the sender's clock, so one that arrives late lands above a newer,
+        // already-read one and would otherwise stay unread for good.
         self.core(|c| {
-            let last_in = c.messages(contact)?.into_iter().rev().find(|m| !m.outgoing);
-            match last_in {
-                Some(m) if m.status != mesh_core::DeliveryStatus::Read => c.mark_read(contact, m.id),
-                _ => Ok(()),
+            let incoming: Vec<_> = c.messages(contact)?.into_iter().filter(|m| !m.outgoing).collect();
+            if !incoming.iter().any(|m| m.status != mesh_core::DeliveryStatus::Read) {
+                return Ok(());
+            }
+            match incoming.into_iter().next_back() {
+                Some(last) => c.mark_read(contact, last.id),
+                None => Ok(()),
             }
         })
     }
@@ -1222,11 +1228,15 @@ impl MeshClient {
 
     /// Mark every incoming message in a group read; receipts go to each author.
     pub fn mark_group_read(&self, group: i64) -> Result<()> {
+        // As in mark_read: a late message sorts above newer ones.
         self.core(|c| {
-            let last_in = c.group_messages(group)?.into_iter().rev().find(|m| !m.outgoing && m.contact != 0);
-            match last_in {
-                Some(m) if m.status != mesh_core::DeliveryStatus::Read => c.mark_group_read(group, m.id),
-                _ => Ok(()),
+            let incoming: Vec<_> = c.group_messages(group)?.into_iter().filter(|m| !m.outgoing && m.contact != 0).collect();
+            if !incoming.iter().any(|m| m.status != mesh_core::DeliveryStatus::Read) {
+                return Ok(());
+            }
+            match incoming.into_iter().next_back() {
+                Some(last) => c.mark_group_read(group, last.id),
+                None => Ok(()),
             }
         })
     }
