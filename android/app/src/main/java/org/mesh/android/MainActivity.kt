@@ -57,7 +57,7 @@ class MainActivity : ComponentActivity() {
                 val startup by app.startup.collectAsState()
                 when (val s = startup) {
                     Startup.Loading -> SplashScreen()
-                    is Startup.Failed -> StartupFailedScreen(s.error, onErase = app::eraseAllData)
+                    is Startup.Failed -> StartupFailedScreen(s.error, s.keyLost, onRetry = app::retryStartup, onErase = app::eraseAllData)
                     is Startup.Ready -> ReadyContent(s.repo)
                 }
             }

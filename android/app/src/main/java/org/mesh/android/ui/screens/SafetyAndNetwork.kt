@@ -80,6 +80,7 @@ fun SafetyNumberScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     val number by rememberLoad(repo, id) { safetyNumber(id) }
     val path by rememberLoad(repo, id) { lastPath(id) }
     val connection by repo.connection.collectAsState()
+    var verifyError by remember { mutableStateOf<String?>(null) }
     val c = contact?.getOrNull() ?: return
     val groups = number?.getOrNull()?.split(' ').orEmpty()
 
@@ -122,9 +123,16 @@ fun SafetyNumberScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 PrimaryButton("Scan ${c.displayName}'s code to verify", { nav.navigate(Routes.scan(ScanMode.VERIFY, id)) })
+                // No numbers on screen, nothing to compare: don't offer to mark them as matching.
                 SecondaryButton(if (c.verified) "Mark as not verified" else "Numbers match: mark as verified", {
-                    scope.launch { runCatching { repo.io { setVerified(id, !c.verified) } }; repo.refresh() }
-                })
+                    verifyError = null
+                    scope.launch {
+                        runCatching { repo.io { setVerified(id, !c.verified) } }
+                            .onSuccess { repo.refresh() }
+                            .onFailure { verifyError = it.userMessage() }
+                    }
+                }, enabled = c.verified || groups.isNotEmpty())
+                verifyError?.let { Text(it, color = Mesh.Red, fontSize = 14.sp) }
             }
             Spacer(Modifier.height(8.dp))
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

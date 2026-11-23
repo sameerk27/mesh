@@ -10,15 +10,20 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
+import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Metadata
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.MimeTypes
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.DefaultMuxer
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.Muxer
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import java.io.ByteArrayOutputStream
@@ -194,7 +199,29 @@ object MediaPrep {
         }
     }
 
+    /**
+     * Transformer hands every input metadata entry (Format.metadata) to the
+     * muxer, and Android's muxer writes the recording location into the MP4.
+     * That happens whether the video is re-encoded or, for "original",
+     * copied as is. Drop them all: location, creation time, XMP, maker data
+     * (§8.1). Rotation is not metadata here (Format.rotationDegrees), so it
+     * survives. Delegation forwards every other muxer call unchanged.
+     */
+    @OptIn(UnstableApi::class)
+    private class NoMetadataMuxer(private val inner: Muxer) : Muxer by inner {
+        override fun addMetadataEntry(metadataEntry: Metadata.Entry) = Unit
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun noMetadataMuxers(): Muxer.Factory {
+        val base = DefaultMuxer.Factory()
+        return object : Muxer.Factory by base {
+            override fun create(path: String): Muxer = NoMetadataMuxer(base.create(path))
+        }
+    }
+
     /** Media3 Transformer runs on a Looper thread: start it from Main. */
+    @OptIn(UnstableApi::class)
     private suspend fun transcode(context: Context, uri: Uri, out: File, original: Boolean) = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
             val encoders = DefaultEncoderFactory.Builder(context.applicationContext)
@@ -204,6 +231,7 @@ object MediaPrep {
                 .setVideoMimeType(MimeTypes.VIDEO_H264)
                 .setAudioMimeType(MimeTypes.AUDIO_AAC)
                 .setEncoderFactory(encoders)
+                .setMuxerFactory(noMetadataMuxers())
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         if (cont.isActive) cont.resume(Unit)
@@ -215,7 +243,8 @@ object MediaPrep {
                     }
                 })
                 .build()
-            // "Original" keeps the resolution but still re-encodes, so the caps and metadata rules hold.
+            // "Original" keeps the resolution. With no effects Transformer may copy
+            // the samples without re-encoding; the muxer above still drops metadata.
             val effects = if (original) Effects.EMPTY else Effects(listOf(), listOf(Presentation.createForHeight(VIDEO_HEIGHT)))
             val item = EditedMediaItem.Builder(MediaItem.fromUri(uri)).setEffects(effects).build()
             transformer.start(item, out.absolutePath)
