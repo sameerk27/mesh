@@ -58,6 +58,23 @@ class MeshApp : Application() {
     /** The repository if it is already open; never waits. */
     fun readyRepo(): MeshRepository? = (startup.value as? Startup.Ready)?.repo
 
+    /**
+     * Run [block] on the main thread once start-up is over, with the
+     * repository (null if start-up failed). For services and receivers,
+     * which run on the main thread and must not wait on [repoOrNull]:
+     * opening the database can take seconds (R10).
+     */
+    fun whenStarted(block: (MeshRepository?) -> Unit) {
+        if (startup.value !is Startup.Loading) {
+            block(readyRepo())
+            return
+        }
+        thread(name = "mesh-wait") {
+            opened.await()
+            handler.post { block(readyRepo()) }
+        }
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private val stopLater = Runnable { readyRepo()?.let { if (!it.settings.alwaysOn.value) MeshService.stop(this) } }
 

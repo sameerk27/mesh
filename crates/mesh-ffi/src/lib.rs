@@ -977,6 +977,20 @@ impl MeshClient {
         self.core(|c| c.set_verified(id, verified))
     }
 
+    /// Verify contact `id` in person from their scanned `MESH1:` code (screen 5).
+    /// Marks them verified and returns true only if the code's identity key
+    /// is theirs; a different person's code is never stored.
+    pub fn verify_contact_code(&self, id: i64, code: String) -> Result<bool> {
+        let (_, card) = mesh_crypto::decode_qr(&code).map_err(|e| bad_contact_code(e.into()))?;
+        self.core(|c| {
+            if c.contact(id)?.identity_key.as_slice() != card.identity_key.as_slice() {
+                return Ok(false);
+            }
+            c.set_verified(id, true)?;
+            Ok(true)
+        })
+    }
+
     /// 60 digits (§4.3), for screen 5.
     pub fn safety_number(&self, id: i64) -> Result<String> {
         self.core(|c| c.safety_number(id))
@@ -1431,6 +1445,35 @@ mod tests {
         a.block_contact(bob.id).unwrap();
         assert_eq!(a.contact(bob.id).unwrap().status, ContactStatus::Blocked);
         assert!(a.chats().unwrap().is_empty());
+    }
+
+    /// Verifying a contact by scanning their code: their own code marks them
+    /// verified; anyone else's code changes nothing and adds no one.
+    #[test]
+    fn verify_scan_only_accepts_the_contacts_own_code() {
+        let node = "/ip4/127.0.0.1/udp/9/quic-v1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let c: Vec<_> = dirs
+            .iter()
+            .zip(["Alice", "Bob", "Carol"])
+            .map(|(d, name)| {
+                let c = MeshClient::open(d.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+                c.core(|core| core.create_identity(name)).unwrap();
+                c.core(|core| core.add_node(node)).unwrap();
+                c
+            })
+            .collect();
+        let (a, card_b, card_c) = (&c[0], block(c[1].my_card()).unwrap(), block(c[2].my_card()).unwrap());
+        let bob = block(a.add_contact(card_b.clone(), false)).unwrap();
+        assert!(!bob.verified);
+
+        assert!(!a.verify_contact_code(bob.id, card_c).unwrap(), "Carol's code is not Bob's");
+        assert!(!a.contact(bob.id).unwrap().verified);
+        assert_eq!(a.contacts().unwrap().len(), 1, "Carol was not added");
+        assert!(matches!(a.verify_contact_code(bob.id, "MESH1:notarealcode".into()), Err(MeshError::InvalidInput { .. })));
+
+        assert!(a.verify_contact_code(bob.id, card_b).unwrap());
+        assert!(a.contact(bob.id).unwrap().verified);
     }
 
     /// The group calls work offline: create, list, roster, input checks (§5.5).

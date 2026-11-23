@@ -59,29 +59,43 @@ class MeshService : Service() {
         }
     }
 
+    /** Read before the repository opens, to pick the service type at once. */
+    private val settings by lazy { AppSettings(this) }
+    private var destroyed = false
+
     override fun onCreate() {
         super.onCreate()
-        opened = (application as MeshApp).repoOrNull()
-        if (opened == null) {
-            // Android requires startForeground even when we stop right away.
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(false), dataSyncType())
+        // Foreground first, without waiting for start-up: the system allows
+        // only a few seconds, and onCreate runs on the main thread (R10).
+        if (!promote()) {
             stopSelf()
             return
         }
-        promote()
-        repo.hold(HOLD)
         cm = getSystemService(ConnectivityManager::class.java)
-        cm.registerDefaultNetworkCallback(callback)
+        (application as MeshApp).whenStarted { r ->
+            when {
+                destroyed -> {}
+                r == null -> stopSelf() // start-up failed; the app shows why when opened
+                else -> {
+                    opened = r
+                    r.hold(HOLD)
+                    cm.registerDefaultNetworkCallback(callback)
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (opened == null) return START_NOT_STICKY
         // Called again when always-on is switched: update type and notification.
-        promote()
-        return if (repo.settings.alwaysOn.value) START_STICKY else START_NOT_STICKY
+        if (!promote()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return if ((opened?.settings ?: settings).alwaysOn.value) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        destroyed = true
         if (opened != null) {
             runCatching { cm.unregisterNetworkCallback(callback) }
             repo.release(HOLD)
@@ -100,14 +114,20 @@ class MeshService : Service() {
         stopSelf()
     }
 
-    private fun promote() {
-        val always = repo.settings.alwaysOn.value
+    /**
+     * Become (or update) the foreground service. False if Android refused,
+     * e.g. a sticky restart from the background that it no longer allows.
+     */
+    private fun promote(): Boolean {
+        val always = (opened?.settings ?: settings).alwaysOn.value
         val type = when {
             always && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             else -> dataSyncType()
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(always), type)
+        return runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(always), type) }
+            .onFailure { android.util.Log.w("MeshService", "could not start in the foreground", it) }
+            .isSuccess
     }
 
     private fun dataSyncType() =
@@ -146,13 +166,24 @@ class MeshService : Service() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        // Start-up failed: nothing to restart; the app shows why when opened.
-        val repo = (context.applicationContext as MeshApp).repoOrNull() ?: return
-        when (repo.settings.nodeRole.value) {
-            NodeRole.DEDICATED -> NodeService.start(context)
-            NodeRole.HELPER -> Helper.schedule(context)
-            NodeRole.OFF -> {}
+        // Don't wait for the database on the main thread (R10): finish once
+        // start-up is over. Start-up failed: nothing to restart; the app
+        // shows why when opened.
+        val pending = goAsync()
+        val app = context.applicationContext as MeshApp
+        app.whenStarted { repo ->
+            try {
+                if (repo != null) {
+                    when (repo.settings.nodeRole.value) {
+                        NodeRole.DEDICATED -> NodeService.start(app)
+                        NodeRole.HELPER -> Helper.schedule(app)
+                        NodeRole.OFF -> {}
+                    }
+                    if (repo.me.value != null && repo.settings.alwaysOn.value) MeshService.start(app)
+                }
+            } finally {
+                pending.finish()
+            }
         }
-        if (repo.me.value != null && repo.settings.alwaysOn.value) MeshService.start(context)
     }
 }

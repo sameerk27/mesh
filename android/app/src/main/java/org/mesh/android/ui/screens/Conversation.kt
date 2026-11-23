@@ -69,6 +69,7 @@ import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.StatusIcon
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
 import org.mesh.ffi.DeliveryPath
@@ -96,8 +97,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     val listState = rememberLazyListState()
 
     // Read receipts go out for whatever is on screen, and we follow new messages.
-    LaunchedEffect(list.size, list.lastOrNull()?.id) {
-        if (list.any { !it.outgoing && it.status != MessageStatus.READ }) {
+    // Not while locked or in the background: nobody has read them yet.
+    val canSee = rememberUserCanSee(repo)
+    LaunchedEffect(list.size, list.lastOrNull()?.id, canSee) {
+        if (canSee && list.any { !it.outgoing && it.status != MessageStatus.READ }) {
             // markRead emits no core event: refresh so the chats list drops its unread badge.
             runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }

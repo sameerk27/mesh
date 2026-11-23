@@ -60,7 +60,7 @@ object Push {
     fun disable(context: Context) {
         runCatching { UnifiedPush.unregister(context, INSTANCE) }
         runCatching { UnifiedPush.removeDistributor(context) }
-        repo(context)?.setPushEndpoint(null)
+        withRepo(context) { it.setPushEndpoint(null) }
     }
 
     private fun register(context: Context) {
@@ -68,8 +68,13 @@ object Push {
             .onFailure { Log.w(TAG, "register failed", it) }
     }
 
-    /** Null if start-up failed (R10): push events are then ignored. */
-    internal fun repo(context: Context) = (context.applicationContext as MeshApp).repoOrNull()
+    /**
+     * Run [block] once start-up is over, on the main thread but without
+     * blocking it (R10). Skipped if start-up failed: push events are then
+     * ignored.
+     */
+    internal fun withRepo(context: Context, block: (MeshRepository) -> Unit) =
+        (context.applicationContext as MeshApp).whenStarted { it?.let(block) }
 
     private const val INSTANCE = "default"
 }
@@ -77,9 +82,10 @@ object Push {
 /** Receives endpoints and wake-ups from the distributor app. */
 class PushReceiver : PushService() {
     override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
-        val repo = Push.repo(this) ?: return
-        repo.settings.setPushError(null)
-        repo.setPushEndpoint(endpoint.url)
+        Push.withRepo(this) { repo ->
+            repo.settings.setPushError(null)
+            repo.setPushEndpoint(endpoint.url)
+        }
     }
 
     /** The body is empty (§7.5); its arrival is the whole message. */
@@ -88,19 +94,19 @@ class PushReceiver : PushService() {
     }
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {
-        val repo = Push.repo(this) ?: return
-        repo.settings.setPushError(
-            when (reason) {
-                FailedReason.NETWORK -> "The push app could not reach its server. It will retry."
-                FailedReason.ACTION_REQUIRED -> "Open your push app; it needs your attention."
-                FailedReason.VAPID_REQUIRED -> "This push app needs VAPID, which Mesh nodes don't support yet. Try ntfy."
-                FailedReason.INTERNAL_ERROR -> "The push app reported an internal error."
-            },
-        )
-        repo.setPushEndpoint(null)
+        val error = when (reason) {
+            FailedReason.NETWORK -> "The push app could not reach its server. It will retry."
+            FailedReason.ACTION_REQUIRED -> "Open your push app; it needs your attention."
+            FailedReason.VAPID_REQUIRED -> "This push app needs VAPID, which Mesh nodes don't support yet. Try ntfy."
+            FailedReason.INTERNAL_ERROR -> "The push app reported an internal error."
+        }
+        Push.withRepo(this) { repo ->
+            repo.settings.setPushError(error)
+            repo.setPushEndpoint(null)
+        }
     }
 
     override fun onUnregistered(instance: String) {
-        Push.repo(this)?.setPushEndpoint(null)
+        Push.withRepo(this) { it.setPushEndpoint(null) }
     }
 }

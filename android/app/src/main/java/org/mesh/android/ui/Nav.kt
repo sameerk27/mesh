@@ -42,6 +42,9 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -124,6 +127,18 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 }
 
 private const val RELOAD_GAP_MS = 100L
+
+/**
+ * Whether the user can actually see this screen: it is resumed and the app
+ * lock isn't covering it. The navigation stays composed under the lock
+ * screen and in the background, so read receipts must check this first.
+ */
+@Composable
+fun rememberUserCanSee(repo: MeshRepository): Boolean {
+    val locked by repo.lock.locked.collectAsState()
+    val state by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    return !locked && state.isAtLeast(Lifecycle.State.RESUMED)
+}
 
 @Composable
 fun MeshNav(repo: MeshRepository) {
