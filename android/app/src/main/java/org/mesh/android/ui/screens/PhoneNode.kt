@@ -1,5 +1,7 @@
 package org.mesh.android.ui.screens
 
+import org.mesh.android.ui.attempt
+import org.mesh.android.ui.PollWhileVisible
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -136,13 +138,10 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
         exempt = BatteryExemption.granted(context)
         onPauseOrDispose { }
     }
-    LaunchedEffect(Unit) {
-        while (true) {
-            runCatching { repo.io { localNode() } }
-                .onSuccess { node = it; error = null }
-                .onFailure { error = it.userMessage() }
-            delay(3_000)
-        }
+    PollWhileVisible(periodMs = 3_000) {
+        attempt { repo.io { localNode() } }
+            .onSuccess { node = it; error = null }
+            .onFailure { error = it.userMessage() }
     }
 
     Column(
@@ -342,12 +341,10 @@ fun HelperSettings(repo: MeshRepository) {
     val role by repo.settings.nodeRole.collectAsState()
     val on = role == NodeRole.HELPER
     var node by remember { mutableStateOf<LocalNode?>(null) }
-    LaunchedEffect(on) {
-        while (on) {
-            node = runCatching { repo.io { localNode() } }.getOrNull()
-            delay(5_000)
-        }
-        node = null
+    if (on) {
+        PollWhileVisible(periodMs = 5_000) { node = attempt { repo.io { localNode() } }.getOrNull() }
+    } else {
+        LaunchedEffect(Unit) { node = null }
     }
     Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -386,13 +383,10 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmUnpair by remember { mutableStateOf(false) }
-    LaunchedEffect(node.id) {
-        while (true) {
-            runCatching { repo.io { pairedNodeInfo(node.id) } }
-                .onSuccess { info = it; error = null }
-                .onFailure { error = it.userMessage() }
-            delay(4_000)
-        }
+    PollWhileVisible(node.id, periodMs = 4_000) {
+        attempt { repo.io { pairedNodeInfo(node.id) } }
+            .onSuccess { info = it; error = null }
+            .onFailure { error = it.userMessage() }
     }
     AlertDialog(
         onDismissRequest = onClose,

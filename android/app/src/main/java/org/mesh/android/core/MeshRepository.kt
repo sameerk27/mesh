@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +68,7 @@ class MeshRepository(context: Context) : EventListener {
 
     init {
         MediaPrep.cleanUp(context)
+        sweepPlaintext(context)
     }
 
     val client: MeshClient = DbKey.load(context).let { key ->
@@ -115,6 +117,38 @@ class MeshRepository(context: Context) : EventListener {
 
     fun refresh() = _version.update { it + 1 }
 
+    private val _preparing = MutableStateFlow<Map<Long, MediaKind>>(emptyMap())
+    /** Media being prepared and sent, by chat key ([groupKey] for groups). */
+    val preparing: StateFlow<Map<Long, MediaKind>> = _preparing.asStateFlow()
+
+    private val _sendErrors = MutableStateFlow<Map<Long, String>>(emptyMap())
+    /** A background media send failed, by chat key; the chat shows it, then [sendErrorShown]. */
+    val sendErrors: StateFlow<Map<Long, String>> = _sendErrors.asStateFlow()
+
+    /**
+     * Prepare and send media for a chat (a contact, or [groupKey] for a
+     * group) in the app's scope, not the screen's: converting a video takes
+     * a while, and leaving the chat must not cancel a send the user confirmed.
+     */
+    fun sendMediaInBackground(chat: Long, uri: Uri, kind: MediaKind, original: Boolean) {
+        _preparing.update { it + (chat to kind) }
+        _sendErrors.update { it - chat }
+        scope.launch {
+            try {
+                if (chat < 0) sendGroupMedia(-chat, uri, kind, original) else sendMedia(chat, uri, kind, original)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "media send failed", e)
+                _sendErrors.update { it + (chat to e.userMessage()) }
+            } finally {
+                _preparing.update { it - chat }
+            }
+        }
+    }
+
+    fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
+
     /**
      * Prepare (§8.1) and send a picked photo, video or file. The prepared
      * copy is deleted once the core has encrypted it into its store.
@@ -143,15 +177,20 @@ class MeshRepository(context: Context) : EventListener {
 
     /** Decrypt a media message into the app-private cache to show it (§9). */
     suspend fun openMedia(id: String, ext: String): File = withContext(Dispatchers.IO) {
-        val dir = File(app.cacheDir, "media").apply { mkdirs() }
-        val file = File(dir, "$id.$ext")
+        val file = mediaFile(app, id, ext).apply { parentFile?.mkdirs() }
         if (!file.exists()) client.exportMedia(id, file.absolutePath)
         file
     }
 
-    /** Forget decrypted copies once the viewer closes. */
-    fun closeMedia(file: File) {
+    /**
+     * Forget the decrypted copy once the viewer closes. By name, not by the
+     * file [openMedia] returned: the core's export keeps running when the
+     * viewer closes first, so the file (or its `.part`) can appear later.
+     */
+    fun closeMedia(id: String, ext: String) {
+        val file = mediaFile(app, id, ext)
         file.delete()
+        File(file.parentFile, "$id.part").delete() // the core writes here, then renames
     }
 
     /**
@@ -195,6 +234,44 @@ class MeshRepository(context: Context) : EventListener {
         refresh()
         return me
     }
+
+    /** A backup being written, and the last result (text, isError) until shown; screen 14. */
+    data class BackupState(val busy: Boolean = false, val result: Pair<String, Boolean>? = null)
+
+    private val _backup = MutableStateFlow(BackupState())
+    val backup: StateFlow<BackupState> = _backup.asStateFlow()
+
+    /**
+     * Write the backup in the app's scope, so rotating the phone mid-way
+     * neither cancels it nor loses the result. One at a time.
+     */
+    fun exportBackupInBackground(dest: Uri, passphrase: String, media: Boolean) {
+        if (_backup.value.busy) return
+        _backup.value = BackupState(busy = true)
+        scope.launch {
+            val result = try {
+                exportBackup(dest, passphrase, media)
+                "Backup saved. Keep the passphrase somewhere safe: without it the file can't be opened." to false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.userMessage() to true
+            }
+            _backup.value = BackupState(result = result)
+        }
+    }
+
+    fun backupResultShown() = _backup.update { it.copy(result = null) }
+
+    /** Passphrase and media choice while the backup file picker is open; memory only. */
+    @Volatile private var pendingBackup: Pair<String, Boolean>? = null
+
+    fun holdPendingBackup(passphrase: String, media: Boolean) {
+        pendingBackup = passphrase to media
+    }
+
+    /** The held choice, once: null if the process was restarted meanwhile. */
+    fun takePendingBackup(): Pair<String, Boolean>? = pendingBackup.also { pendingBackup = null }
 
     /**
      * Write an encrypted backup (screen 14) to a file the user picked. The
@@ -499,6 +576,18 @@ class MeshRepository(context: Context) : EventListener {
     }
 
     companion object {
+        private fun mediaFile(context: Context, id: String, ext: String) = File(File(context.cacheDir, "media"), "$id.$ext")
+
+        /**
+         * Plaintext left behind by a process kill: decrypted media from the
+         * viewer, and backup copies made on the way to or from the user's
+         * file. Nothing should be there when the app starts.
+         */
+        private fun sweepPlaintext(context: Context) {
+            File(context.cacheDir, "media").listFiles()?.forEach { it.delete() }
+            context.cacheDir.listFiles { f -> f.name.endsWith(".meshbackup") }?.forEach { it.delete() }
+        }
+
         private const val TAG = "Mesh"
         private const val STARTING_WAIT_MS = 15_000L
         private const val START_RETRY_MIN_MS = 5_000L

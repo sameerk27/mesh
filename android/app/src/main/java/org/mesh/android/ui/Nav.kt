@@ -1,5 +1,12 @@
 package org.mesh.android.ui
 
+import kotlinx.coroutines.flow.StateFlow
+import kotlin.coroutines.cancellation.CancellationException
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.background
@@ -127,6 +134,46 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 }
 
 private const val RELOAD_GAP_MS = 100L
+
+/**
+ * Poll [block] every [periodMs] while this screen is started (visible), and
+ * not at all in the background. [wake] (core events, say) runs it early,
+ * without cancelling a call in flight: a cancelled FFI call keeps running
+ * in the core and queues on its lock (R11), so the keys never restart it.
+ */
+/**
+ * Like runCatching, but a cancellation (the screen stopped) is passed on,
+ * not reported as an error: polls are cancelled whenever the app leaves.
+ */
+suspend inline fun <T> attempt(crossinline block: suspend () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+@Composable
+fun PollWhileVisible(vararg keys: Any?, periodMs: Long, wake: Flow<*>? = null, block: suspend () -> Unit) {
+    val current by rememberUpdatedState(block)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, *keys) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                // A StateFlow replays its latest value: remember it, so an event
+                // during the call still wakes the next one early.
+                val seen = (wake as? StateFlow<*>)?.value
+                current()
+                when {
+                    wake == null -> delay(periodMs)
+                    wake is StateFlow<*> -> withTimeoutOrNull(periodMs) { wake.first { it != seen } }
+                    else -> withTimeoutOrNull(periodMs) { wake.drop(1).first() }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Whether the user can actually see this screen: it is resumed and the app

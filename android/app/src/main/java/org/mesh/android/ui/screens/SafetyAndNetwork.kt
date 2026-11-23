@@ -1,5 +1,7 @@
 package org.mesh.android.ui.screens
 
+import org.mesh.android.ui.attempt
+import org.mesh.android.ui.PollWhileVisible
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -163,20 +165,16 @@ private fun Route(label: String, active: Boolean, state: String) {
 @Composable
 fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
     val scope = rememberCoroutineScope()
-    val version by repo.version.collectAsState()
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
-    // Live: poll while the screen is visible, and on every core event.
+    // Live: poll while the screen is visible, and sooner on a core event.
     var nodes by remember { mutableStateOf<List<NodeStatus>?>(null) }
     // A node on this phone (helper or dedicated) runs a confirmed reachability
     // check; prefer it so this screen and Settings tell the same story.
     var localReach by remember { mutableStateOf<Reachability?>(null) }
-    LaunchedEffect(version) {
-        while (true) {
-            nodes = runCatching { repo.io { nodeStatuses() } }.getOrNull() ?: nodes
-            localReach = runCatching { repo.io { localNode() } }.getOrNull()?.info?.reachability
-            delay(3_000)
-        }
+    PollWhileVisible(periodMs = 3_000, wake = repo.version) {
+        nodes = attempt { repo.io { nodeStatuses() } }.getOrNull() ?: nodes
+        localReach = attempt { repo.io { localNode() } }.getOrNull()?.info?.reachability
     }
     var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -38,23 +39,42 @@ class MeshService : Service() {
     private val repo get() = checkNotNull(opened)
     private lateinit var cm: ConnectivityManager
     private var lastKind: NetKind? = null
+    private var lastNetwork: Network? = null
+    private var lastAddresses: Set<java.net.InetAddress> = emptySet()
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = report(cm.getNetworkCapabilities(network))
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = report(caps)
-        override fun onLost(network: Network) = report(null)
+        override fun onAvailable(network: Network) = report(network, cm.getNetworkCapabilities(network))
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = report(network, caps)
+        override fun onLost(network: Network) = report(null, null)
+
+        // A new address on the same network (DHCP renewal, IPv6 privacy
+        // address): connections bound to the old one are dead.
+        // Only a lost address matters: a new one (IPv4 arriving after IPv6,
+        // a fresh privacy address) breaks nothing.
+        override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) {
+            if (network != lastNetwork) return
+            val addresses = props.linkAddresses.map { it.address }.filterNot { it.isLinkLocalAddress }.toSet()
+            val lost = lastAddresses.any { it !in addresses }
+            lastAddresses = addresses
+            if (lost) lastKind?.let(repo::onNetworkChanged)
+        }
     }
 
-    private fun report(caps: NetworkCapabilities?) {
+    private fun report(network: Network?, caps: NetworkCapabilities?) {
         val kind = when {
             caps == null -> NetKind.NONE
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetKind.WIFI
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetKind.MOBILE
             else -> NetKind.OTHER
         }
-        // Capability callbacks repeat often; only a real change is news.
-        if (kind != lastKind) {
+        // Capability callbacks repeat often; only a real change is news. A new
+        // default network is one even when its kind is the same (one Wi-Fi
+        // to another): the default-network callback switches with onAvailable,
+        // without an onLost for the old one.
+        if (kind != lastKind || network != lastNetwork) {
             lastKind = kind
+            if (network != lastNetwork) lastAddresses = emptySet()
+            lastNetwork = network
             repo.onNetworkChanged(kind)
         }
     }

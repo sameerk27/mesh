@@ -89,7 +89,15 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     var error by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
-    var preparing by remember { mutableStateOf<MediaKind?>(null) }
+    // Owned by the repository: a send carries on after leaving the chat.
+    val preparing = repo.preparing.collectAsState().value[contactId]
+    val sendError = repo.sendErrors.collectAsState().value[contactId]
+    LaunchedEffect(sendError) {
+        if (sendError != null) {
+            error = sendError
+            repo.sendErrorShown(contactId)
+        }
+    }
     val transfers by repo.transfers.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
     val list = messages?.getOrNull().orEmpty()
@@ -104,7 +112,11 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             // markRead emits no core event: refresh so the chats list drops its unread badge.
             runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }
-        if (list.isNotEmpty()) listState.animateScrollToItem(0)
+        // Follow new messages only from the bottom (the list is reversed: item 0),
+        // or for our own: someone reading older history stays where they are.
+        if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
+            listState.animateScrollToItem(0)
+        }
     }
     // Media the rules allow on this network (e.g. videos once back on Wi-Fi).
     LaunchedEffect(list.size, net, rules) {
@@ -113,12 +125,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
 
     fun sendMedia(p: PendingMedia, original: Boolean) {
         pending = null
-        preparing = p.kind
-        scope.launch {
-            runCatching { repo.sendMedia(contactId, p.uri, p.kind, original) }
-                .onFailure { error = it.userMessage() }
-            preparing = null
-        }
+        repo.sendMediaInBackground(contactId, p.uri, p.kind, original)
     }
 
     fun send() {

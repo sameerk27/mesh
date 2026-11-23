@@ -161,10 +161,19 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     val messages by rememberLoad(repo, id) { messages(id) }
     var reveal by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmBlock by remember { mutableStateOf(false) }
     val c = contact?.getOrNull() ?: return
 
-    fun act(block: suspend () -> Unit) = scope.launch {
-        runCatching { block() }.onFailure { error = it.userMessage() }
+    // One action at a time: a double tap must not accept twice or pop the back stack twice.
+    fun act(block: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        error = null
+        scope.launch {
+            runCatching { block() }.onFailure { error = it.userMessage() }
+            busy = false
+        }
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -216,14 +225,27 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     repo.refresh()
                     nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) }
                 }
-            })
+            }, enabled = !busy)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SecondaryButton("Verify first", { nav.navigate(Routes.safety(id)) }, Modifier.weight(1f))
-                SecondaryButton("Block", {
-                    act { repo.io { blockContact(id) }; repo.refresh(); nav.popBackStack() }
-                }, Modifier.weight(1f), danger = true)
+                SecondaryButton("Block", { confirmBlock = true }, Modifier.weight(1f), danger = true, enabled = !busy)
             }
         }
+    }
+    // As on Contact info: blocking can't be undone yet, so ask first.
+    if (confirmBlock) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmBlock = false },
+            title = { Text("Block ${c.displayName}?") },
+            text = { Text("You won't get their messages any more, and they aren't told. This can't be undone yet.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmBlock = false
+                    act { repo.io { blockContact(id) }; repo.refresh(); nav.popBackStack() }
+                }) { Text("Block", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmBlock = false }) { Text("Cancel") } },
+        )
     }
 }
 

@@ -1,5 +1,9 @@
 package org.mesh.android
 
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import android.app.KeyguardManager
 import android.content.Intent
 import android.graphics.Color
@@ -81,8 +85,17 @@ class MainActivity : ComponentActivity() {
                 pendingChat = 0L
             }
         }
+        // The chats stay composed under the lock (navigation state survives),
+        // so hide them from TalkBack and drop the focus: a hardware keyboard
+        // must not keep typing into the composer behind the lock screen.
+        val focus = LocalFocusManager.current
+        LaunchedEffect(locked) { if (locked) focus.clearFocus(force = true) }
         Box(Modifier.fillMaxSize()) {
-            MeshNav(repo)
+            val hidden = Modifier.fillMaxSize().clearAndSetSemantics {}
+                .focusProperties { onEnter = { cancelFocusChange() } }.focusGroup()
+            Box(if (locked) hidden else Modifier.fillMaxSize()) {
+                MeshNav(repo)
+            }
             if (locked) LockScreen(onUnlock = ::authenticate)
         }
     }
