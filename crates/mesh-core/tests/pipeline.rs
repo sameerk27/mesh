@@ -575,3 +575,80 @@ async fn contacts_learn_our_helpers_new_address() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// P11-d: a failed message can be sent again, and arrives once.
+#[tokio::test]
+async fn a_failed_message_is_sent_again_and_arrives_once() {
+    let net = FakeNet::new(21, Faults::default());
+    let alice = Peer::new(
+        &net,
+        "Alice",
+        false,
+        Store::open_in_memory(&[21; 32]).unwrap(),
+        Config { max_age: Duration::from_millis(500), ..fast() },
+    );
+    let bob = Peer::new(&net, "Bob", false, Store::open_in_memory(&[22; 32]).unwrap(), fast());
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    net.set_online(&bob.ik, false);
+
+    let id = alice.core.send_text(bob_id, "second try", None).unwrap();
+    until("failed", 10, || alice.core.message(&id).unwrap().unwrap().status == DeliveryStatus::Failed).await;
+
+    net.set_online(&bob.ik, true);
+    alice.core.resend(&id).unwrap();
+    assert!(
+        matches!(alice.core.resend(&id), Err(CoreError::CannotRetry(_))),
+        "only a failed message can be retried"
+    );
+    until("delivered", 10, || all_at_least(&alice.core, bob_id, DeliveryStatus::Delivered)).await;
+    assert_eq!(texts(&bob.core, alice_id, false), ["second try"]);
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P11-d: deleting is local; a whole chat goes, the contact stays.
+#[tokio::test]
+async fn deleting_messages_and_chats_is_local() {
+    let net = FakeNet::new(23, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    let one = alice.core.send_text(bob_id, "one", None).unwrap();
+    alice.core.send_text(bob_id, "two", None).unwrap();
+    until("both delivered", 10, || texts(&bob.core, alice_id, false).len() == 2).await;
+
+    alice.core.delete_message(&one).unwrap();
+    assert!(matches!(alice.core.delete_message(&one), Err(CoreError::NoSuchMessage)));
+    assert_eq!(texts(&alice.core, bob_id, true), ["two"]);
+    assert_eq!(alice.core.delete_chat(bob_id).unwrap(), 1);
+    assert!(alice.core.messages(bob_id).unwrap().is_empty());
+    assert_eq!(texts(&bob.core, alice_id, false), ["one", "two"], "Bob keeps his copies");
+
+    // The chat goes on as before.
+    alice.core.send_text(bob_id, "three", None).unwrap();
+    until("three", 10, || texts(&bob.core, alice_id, false).len() == 3).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P11-d: after unblocking, both sides can message again.
+#[tokio::test]
+async fn an_unblocked_contact_can_message_again() {
+    let net = FakeNet::new(24, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "hi", None).unwrap();
+    until("hi", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+
+    alice.core.block_contact(bob_id).unwrap();
+    alice.core.unblock_contact(bob_id).unwrap();
+    assert_eq!(alice.core.contact(bob_id).unwrap().state, ContactState::Accepted);
+
+    bob.core.send_text(alice_id, "still there?", None).unwrap();
+    until("Bob's message", 10, || texts(&alice.core, bob_id, false) == ["still there?"]).await;
+    alice.core.send_text(bob_id, "yes", None).unwrap();
+    until("Alice's reply", 10, || texts(&bob.core, alice_id, false) == ["hi", "yes"]).await;
+    alice.stop().await;
+    bob.stop().await;
+}

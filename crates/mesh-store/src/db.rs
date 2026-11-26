@@ -568,6 +568,44 @@ impl<'c> Db<'c> {
         Ok(out)
     }
 
+    /// A failed 1:1 message goes back to `Queued` to be sent again (P11-d).
+    /// Not through [`Db::advance_status`]: receipts must never move a
+    /// message backwards, but the user may. False if it isn't ours, isn't
+    /// 1:1, or hasn't failed.
+    pub fn requeue_failed(&self, id: &MessageId) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET status = ?2 WHERE id = ?1 AND outgoing = 1 AND group_ref IS NULL AND status = ?3",
+            params![id, DeliveryStatus::Queued.code(), DeliveryStatus::Failed.code()],
+        )? == 1)
+    }
+
+    /// Delete one message on this phone (P11-d, D18): its media, chunks and
+    /// per-member status go with it (foreign keys), and so do envelopes not
+    /// sent yet and receipts we still owe for it. Nothing is sent to anyone.
+    pub fn delete_message(&self, id: &MessageId) -> Result<bool> {
+        self.conn.execute("DELETE FROM outbox WHERE message_id = ?1", [id])?;
+        self.conn.execute("DELETE FROM pending_receipts WHERE message_id = ?1", [id])?;
+        Ok(self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])? == 1)
+    }
+
+    /// Delete a whole 1:1 conversation on this phone, as [`Db::delete_message`]
+    /// does for one. The contact stays. Returns how many messages went.
+    pub fn delete_conversation(&self, contact: ContactId) -> Result<usize> {
+        self.delete_where("contact_id = ?1 AND group_ref IS NULL", contact)
+    }
+
+    /// [`Db::delete_conversation`] for a group; the group itself stays.
+    pub fn delete_group_conversation(&self, group: GroupRef) -> Result<usize> {
+        self.delete_where("group_ref = ?1", group)
+    }
+
+    fn delete_where(&self, scope: &str, key: i64) -> Result<usize> {
+        let ids = format!("SELECT id FROM messages WHERE {scope}");
+        self.conn.execute(&format!("DELETE FROM outbox WHERE message_id IN ({ids})"), [key])?;
+        self.conn.execute(&format!("DELETE FROM pending_receipts WHERE message_id IN ({ids})"), [key])?;
+        Ok(self.conn.execute(&format!("DELETE FROM messages WHERE {scope}"), [key])?)
+    }
+
     /// Advance a message's status if the state machine allows it. Returns the
     /// new status when it changed. `contact` must match, so one contact's
     /// receipt can't touch another conversation.
@@ -1441,6 +1479,43 @@ mod tests {
             assert!(plan.contains("USING INDEX messages_by_"), "{plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         }
+    }
+
+    #[test]
+    fn failed_messages_requeue_and_deletes_take_their_traces() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        // Ours and failed: back to Queued once; nothing else moves.
+        db.insert_message(&msg(1, a, true, 100)).unwrap();
+        assert!(!db.requeue_failed(&[1; 16]).unwrap(), "queued, not failed");
+        db.advance_status(&[1; 16], a, DeliveryStatus::Failed).unwrap();
+        assert!(db.requeue_failed(&[1; 16]).unwrap());
+        assert_eq!(db.message(&[1; 16]).unwrap().unwrap().status, DeliveryStatus::Queued);
+        db.insert_message(&msg(2, a, false, 200)).unwrap();
+        db.conn.execute("UPDATE messages SET status = ?2 WHERE id = ?1", params![[2u8; 16], DeliveryStatus::Failed.code()]).unwrap();
+        assert!(!db.requeue_failed(&[2; 16]).unwrap(), "incoming is never requeued");
+
+        // One message: its unsent envelope, owed receipt and media go too.
+        db.push_outbox(a, Some(&[1; 16]), b"env", 10).unwrap();
+        db.push_outbox(a, None, b"intro", 10).unwrap();
+        db.add_pending_receipt(a, &[2; 16], ReceiptKind::Read).unwrap();
+        db.insert_media(&[1; 16], TransferState::Done).unwrap();
+        assert!(db.delete_message(&[1; 16]).unwrap());
+        assert!(!db.delete_message(&[1; 16]).unwrap(), "already gone");
+        assert!(db.media(&[1; 16]).unwrap().is_none());
+        assert_eq!(db.outbox_len().unwrap(), 1, "the intro, which carries no message, stays");
+
+        // A whole chat: only that contact's 1:1 messages.
+        db.insert_message(&msg(3, a, true, 300)).unwrap();
+        db.insert_message(&msg(4, b, true, 300)).unwrap();
+        assert_eq!(db.delete_conversation(a).unwrap(), 2);
+        let receipts: i64 = db.conn.query_row("SELECT count(*) FROM pending_receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(receipts, 0);
+        assert!(db.messages(a).unwrap().is_empty());
+        assert_eq!(db.messages(b).unwrap().len(), 1);
+        assert!(db.contact(a).unwrap().is_some(), "the contact stays");
     }
 
     #[test]

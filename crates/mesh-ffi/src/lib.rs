@@ -984,6 +984,36 @@ impl MeshClient {
         Ok(())
     }
 
+    /// Unblock (P11-d): back to Accepted, and they get our current card. They
+    /// go back on our phone nodes' allowlists.
+    pub fn unblock_contact(&self, id: i64) -> Result<()> {
+        self.core(|c| c.unblock_contact(id))?;
+        self.allowlist_changed();
+        Ok(())
+    }
+
+    /// Send a failed 1:1 message again (P11-d). Refused for anything else.
+    pub fn resend(&self, id: String) -> Result<()> {
+        let id = parse_message_id(&id)?;
+        self.core(|c| c.resend(&id))
+    }
+
+    /// Delete a message on this phone only (P11-d, D18).
+    pub fn delete_message(&self, id: String) -> Result<()> {
+        let id = parse_message_id(&id)?;
+        self.core(|c| c.delete_message(&id))
+    }
+
+    /// Delete a 1:1 conversation on this phone only; the contact stays.
+    pub fn delete_chat(&self, contact: i64) -> Result<u32> {
+        self.core(|c| c.delete_chat(contact)).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Delete a group's messages on this phone only; the group stays.
+    pub fn delete_group_chat(&self, group: i64) -> Result<u32> {
+        self.core(|c| c.delete_group_chat(group)).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
     pub fn set_verified(&self, id: i64, verified: bool) -> Result<()> {
         self.core(|c| c.set_verified(id, verified))
     }

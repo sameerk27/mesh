@@ -641,6 +641,11 @@ mod tests {
         assert_eq!(page, [2, 3]);
         assert_eq!(db.group_messages_from(g, (3, [3; 16]), 10).unwrap().iter().map(|m| m.id[0]).collect::<Vec<_>>(), [3]);
         assert_eq!(db.messages_before(a, None, 10).unwrap().iter().map(|m| m.id[0]).collect::<Vec<_>>(), [1]);
+        // Deleting the group's chat leaves the 1:1 one and the group.
+        assert_eq!(db.delete_group_conversation(g).unwrap(), 2);
+        assert!(db.group_messages(g).unwrap().is_empty());
+        assert_eq!(db.messages(a).unwrap().len(), 1);
+        assert!(db.group(g).unwrap().is_some());
     }
 
     #[test]

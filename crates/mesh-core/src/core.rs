@@ -1200,6 +1200,30 @@ impl MeshCore {
         Ok(())
     }
 
+    /// Unblock a contact (P11-d, D19): back to Accepted, and they get our
+    /// current card. Blocking rotated our locator secret (§6.3) and retired
+    /// their inboxes, so the card carries the new secret and fresh inboxes;
+    /// without it they could neither find us nor reach our mailbox.
+    pub fn unblock_contact(&self, id: ContactId) -> Result<()> {
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            store.write(|db| {
+                let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+                if c.state != ContactState::Blocked {
+                    return Ok(());
+                }
+                db.set_contact_state(id, ContactState::Accepted)?;
+                let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+                let card = me.make_card(db, Some(id))?;
+                enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+            })?;
+        }
+        self.wake();
+        Ok(())
+    }
+
     /// Rotate our fallback key now (normally weekly, from housekeeping, §5.2).
     pub fn rotate_fallback_key_now(&self) -> Result<()> {
         self.inner.rotate_fallback_key(true).map(|_| ())
@@ -1274,6 +1298,71 @@ impl MeshCore {
         }
         self.wake();
         Ok(id)
+    }
+
+    /// Send a failed 1:1 message again (P11-d). Same message id and time, so
+    /// a contact who did get the first copy keeps one: they drop the second
+    /// by id. The old envelope left the outbox when it failed, so this seals
+    /// a new one. Media goes out as its manifest again; the encrypted chunks
+    /// are still in the store for the contact to fetch.
+    pub fn resend(&self, id: &MessageId) -> Result<()> {
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            let contact = store.write(|db| {
+                let m = db.message(id)?.ok_or(CoreError::NoSuchMessage)?;
+                if m.group.is_some() {
+                    return Err(CoreError::CannotRetry("retrying a group message isn't supported yet"));
+                }
+                if !m.outgoing || m.status != DeliveryStatus::Failed {
+                    return Err(CoreError::CannotRetry("only a message that failed to send can be sent again"));
+                }
+                let contact = m.contact_id.ok_or(CoreError::NoSuchContact)?;
+                let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+                check_direct(&c)?;
+                let body = match m.kind {
+                    MessageKind::Text => Body::Text(Text {
+                        body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))?,
+                    }),
+                    MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
+                    MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
+                };
+                let p = Payload {
+                    message_id: id.to_vec(),
+                    sent_at_ms: m.sent_at_ms,
+                    reply_to: m.reply_to.map(|r| r.to_vec()),
+                    group: None,
+                    body: Some(body),
+                    padding: Vec::new(),
+                };
+                db.requeue_failed(id)?;
+                enqueue(db, me, &c, p, Some(id))?;
+                Ok(contact)
+            })?;
+            // Under the lock, before the outbox worker can move it on.
+            self.emit(Event::Status { id: *id, contact, status: DeliveryStatus::Queued });
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Delete a message on this phone only (P11-d, D18). A copy not sent
+    /// yet is not sent. The contact keeps theirs; nothing tells them.
+    pub fn delete_message(&self, id: &MessageId) -> Result<()> {
+        if self.inner.lock().store.write(|db| db.delete_message(id))? {
+            Ok(())
+        } else {
+            Err(CoreError::NoSuchMessage)
+        }
+    }
+
+    /// Delete a 1:1 conversation on this phone only; the contact stays.
+    pub fn delete_chat(&self, contact: ContactId) -> Result<usize> {
+        self.inner.lock().store.write(|db| {
+            db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+            Ok::<_, CoreError>(db.delete_conversation(contact)?)
+        })
     }
 
     /// Mark incoming messages up to `up_to` read and send a read receipt.

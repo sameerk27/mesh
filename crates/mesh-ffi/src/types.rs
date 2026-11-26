@@ -63,6 +63,7 @@ impl From<CoreError> for MeshError {
             | CoreError::GroupFull
             | CoreError::GroupNameTooLong
             | CoreError::GroupEmpty
+            | CoreError::CannotRetry(_)
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },
         }

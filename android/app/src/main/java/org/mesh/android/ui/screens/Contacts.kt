@@ -232,12 +232,12 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             }
         }
     }
-    // As on Contact info: blocking can't be undone yet, so ask first.
+    // As on Contact info: blocking drops their messages from now on, so ask first.
     if (confirmBlock) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirmBlock = false },
             title = { Text("Block ${c.displayName}?") },
-            text = { Text("You won't get their messages any more, and they aren't told. This can't be undone yet.") },
+            text = { Text("You won't get their messages any more, and they aren't told. You can unblock them later from their contact info.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmBlock = false
@@ -257,7 +257,21 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     var confirm by remember { mutableStateOf(false) }
     var blocking by remember { mutableStateOf(false) }
     var blockError by remember { mutableStateOf<String?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var working by remember { mutableStateOf(false) }
+    var actionError by remember { mutableStateOf<String?>(null) }
     val c = contact?.getOrNull() ?: return
+
+    /** One call at a time; a failure stays on screen (P11-d). */
+    fun act(block: suspend () -> Unit) {
+        if (working) return
+        working = true
+        actionError = null
+        scope.launch {
+            runCatching { block() }.onFailure { actionError = it.userMessage() }
+            working = false
+        }
+    }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState())) {
         Row(Modifier.padding(start = 4.dp, top = 8.dp)) { BackButton("Back to conversation") { nav.popBackStack() } }
@@ -294,8 +308,32 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 )
             } else {
                 Text("You blocked ${c.displayName}.", color = Mesh.Red, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                // P11-d, D19: they get your current card again, so they can reach you.
+                SecondaryButton("Unblock ${c.displayName}", {
+                    act { repo.io { unblockContact(id) }; repo.refresh() }
+                }, enabled = !working)
             }
+            SecondaryButton("Delete chat", { confirmDelete = true }, danger = true, enabled = !working)
+            actionError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
         }
+    }
+    if (confirmDelete) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete your chat with ${c.displayName}?") },
+            text = { Text("The messages are deleted from this phone only. ${c.displayName} keeps theirs, and isn't told.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    act {
+                        repo.io { deleteChat(id) }
+                        repo.refresh()
+                        nav.popBackStack(Routes.CHATS, false)
+                    }
+                }) { Text("Delete", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
     }
     if (confirm) {
         androidx.compose.material3.AlertDialog(
@@ -303,7 +341,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             title = { Text("Block ${c.displayName}?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("You won't get their messages any more. This can't be undone yet.")
+                    Text("You won't get their messages any more. You can unblock them later here.")
                     // Stay here on failure: leaving would look as if they were blocked.
                     blockError?.let { Text("Not blocked: $it", color = Mesh.Red, fontSize = 14.sp) }
                 }

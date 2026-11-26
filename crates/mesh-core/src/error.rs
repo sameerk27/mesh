@@ -44,6 +44,9 @@ pub enum CoreError {
     NoSuchMember,
     #[error("no such message")]
     NoSuchMessage,
+    /// Why a message can't be sent again (P11-d).
+    #[error("{0}")]
+    CannotRetry(&'static str),
     #[error("file: {0}")]
     Io(#[from] std::io::Error),
     #[error("envelope rejected: {0}")]

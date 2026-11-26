@@ -1599,6 +1599,14 @@ impl MeshCore {
         db.group_messages_from(group, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
     }
 
+    /// Delete a group's messages on this phone only; the group stays.
+    pub fn delete_group_chat(&self, group: GroupRef) -> Result<usize> {
+        self.inner.lock().store.write(|db| {
+            db.group(group)?.ok_or(CoreError::NoSuchGroup)?;
+            Ok::<_, CoreError>(db.delete_group_conversation(group)?)
+        })
+    }
+
     /// Per-member status of one of our group messages (§5.5.7 info sheet).
     pub fn message_receipts(&self, id: &MessageId) -> Result<Vec<(ContactId, DeliveryStatus)>> {
         Ok(self.inner.lock().store.db().group_status(id)?)
