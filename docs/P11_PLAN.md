@@ -137,8 +137,8 @@ Groups, Chats, Contacts, Settings, the phone-node screens and Safety/Network wer
 | A12 | Low | Unblocking a contact request that was blocked makes them a contact and sends our card (D19), which in effect accepts a request the user never accepted. | **Fixed**: Unblock confirms and says what it does. |
 | A13 | Low | Removing a node ignored errors, so a failed removal looked like it worked. Unpair closed its dialog even on failure, hiding the error. | **Fixed**: both errors are shown. |
 | A14 | Low | The battery-exemption prompt (helper mode) leaves the app without telling the app lock, so with "Immediately" the user is locked out on return. | **Fixed**: `leavingOnPurpose()` first. |
-| A15 | Low | The spare phone shows its pairing QR code until someone pairs. The first phone to scan it, even from a photo, gets admin of the node. | **Decision (D20)**: show the code only after a tap, and hide it again after 5 minutes? |
-| A16 | Low | "Stop being a node" on the spare phone needs no authentication: anyone holding it can stop the node. | **Decision (D21)**: put it behind the device's screen lock, as A10 does? |
+| A15 | Low | The spare phone shows its pairing QR code until someone pairs. The first phone to scan it, even from a photo, gets admin of the node. | **Fixed** with the D20 default: the code shows only after a tap, and hides again after 5 minutes. |
+| A16 | Low | "Stop being a node" on the spare phone needs no authentication: anyone holding it can stop the node. | **Fixed** with the D21 default: it asks for the phone's screen lock first, as A10 does. A phone without a screen lock has nothing to check against. |
 
 ## Not covered by this review
 

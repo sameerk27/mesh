@@ -50,6 +50,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
+import androidx.compose.ui.text.style.TextAlign
+import org.mesh.android.ui.LocalConfirmUser
 import kotlinx.coroutines.launch
 import org.mesh.android.core.BatteryExemption
 import org.mesh.android.core.MeshRepository
@@ -134,6 +136,16 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
     var exempt by remember { mutableStateOf(BatteryExemption.granted(context)) }
     var confirmStop by remember { mutableStateOf(false) }
     var showOld by remember { mutableStateOf(false) }
+    // D20: the pairing code makes whoever scans it first this node's admin,
+    // even from a photo. Show it only on request, and only for a while.
+    var showPairing by remember { mutableStateOf(false) }
+    LaunchedEffect(showPairing) {
+        if (showPairing) {
+            delay(PAIRING_SHOWN_MS)
+            showPairing = false
+        }
+    }
+    val confirm = LocalConfirmUser.current
     LifecycleResumeEffect(Unit) {
         exempt = BatteryExemption.granted(context)
         onPauseOrDispose { }
@@ -170,7 +182,21 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
             n == null -> Text("Starting…", color = Mesh.Muted, fontSize = 15.sp)
             else -> {
                 val pairing = n.pairingCode
-                if (pairing != null) {
+                if (pairing != null && !showPairing) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Mesh.Surface)
+                            .border(1.dp, Mesh.Line, RoundedCornerShape(20.dp)).padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Not paired yet", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Text(
+                            "Whoever scans the pairing code first manages this node. Show it only when your own phone is ready to scan.",
+                            fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp, textAlign = TextAlign.Center,
+                        )
+                        PrimaryButton("Show pairing code", { showPairing = true }, height = 48.dp)
+                    }
+                } else if (pairing != null) {
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Mesh.Surface)
                             .border(1.dp, Mesh.Line, RoundedCornerShape(20.dp)).padding(20.dp),
@@ -181,9 +207,10 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
                         QrCode(pairing, Modifier.size(240.dp), description = "Pairing code for this node")
                         Text(
                             "On your everyday phone: Network → Scan a node's QR code. The code works once; " +
-                                "after that, only paired phones can manage this node.",
+                                "after that, only paired phones can manage this node. It hides again after 5 minutes.",
                             fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
                         )
+                        TextButton(onClick = { showPairing = false }) { Text("Hide code", color = Mesh.TealDark) }
                     }
                 } else {
                     Notice(Mesh.TealTint, Mesh.TealDark) {
@@ -210,7 +237,8 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
             Icon(Icons.Outlined.Info, contentDescription = null)
             Text(HOME_IP_NOTE, fontSize = 12.sp, lineHeight = 17.sp)
         }
-        SecondaryButton("Stop being a node", { confirmStop = true })
+        // D21: anyone holding the spare phone could stop it; ask for its screen lock.
+        SecondaryButton("Stop being a node", { confirm("Stop this phone being a node") { confirmStop = true } })
     }
     if (confirmStop) {
         AlertDialog(
@@ -475,3 +503,6 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
         )
     }
 }
+
+/** How long the pairing code stays on screen once shown (D20). */
+private const val PAIRING_SHOWN_MS = 5 * 60_000L
