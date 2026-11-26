@@ -192,6 +192,9 @@ Goal: chats with up to 50 people, no server and no new crypto library. D8–D14:
 3. Alice removes Carol. Carol's app shows that she was removed, and envelopes for the group captured on Carol's mailbox after that point don't decrypt with Carol's stored sessions (checked with `mesh-cli`).
 4. A contact on an older build, without the groups bit, isn't offered in the member picker.
 
+### P11 · Android review follow-ups · L — see [P11_PLAN.md](P11_PLAN.md)
+Paged conversations, the video viewer pause, the node Wi-Fi lock check, retry/delete/unblock, and intent and re-authentication hardening (findings A1–A10). About 3 weeks.
+
 ## 4. Timeline (one full-time developer)
 
 | Phase | Weeks | Total |
