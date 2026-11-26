@@ -258,6 +258,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     var blocking by remember { mutableStateOf(false) }
     var blockError by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmUnblock by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
     val c = contact?.getOrNull() ?: return
@@ -309,13 +310,27 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             } else {
                 Text("You blocked ${c.displayName}.", color = Mesh.Red, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                 // P11-d, D19: they get your current card again, so they can reach you.
-                SecondaryButton("Unblock ${c.displayName}", {
-                    act { repo.io { unblockContact(id) }; repo.refresh() }
-                }, enabled = !working)
+                SecondaryButton("Unblock ${c.displayName}", { confirmUnblock = true }, enabled = !working)
             }
             SecondaryButton("Delete chat", { confirmDelete = true }, danger = true, enabled = !working)
             actionError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
         }
+    }
+    // Unblocking makes them a contact and sends them our card (D19), even
+    // someone who was only a request when blocked: say so first.
+    if (confirmUnblock) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmUnblock = false },
+            title = { Text("Unblock ${c.displayName}?") },
+            text = { Text("${c.displayName} becomes a contact again and gets your contact card, so they can find you and message you.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnblock = false
+                    act { repo.io { unblockContact(id) }; repo.refresh() }
+                }) { Text("Unblock") }
+            },
+            dismissButton = { TextButton(onClick = { confirmUnblock = false }) { Text("Cancel") } },
+        )
     }
     if (confirmDelete) {
         androidx.compose.material3.AlertDialog(

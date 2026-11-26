@@ -256,7 +256,11 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 confirmButton = {
                     TextButton(onClick = {
                         removing = null
-                        scope.launch { runCatching { repo.io { removeNode(n.id) } }; repo.refresh() }
+                        scope.launch {
+                            // A failure must show: otherwise the node looks removed but stays in use.
+                            runCatching { repo.io { removeNode(n.id) } }.onFailure { message = it.userMessage() to true }
+                            repo.refresh()
+                        }
                     }) { Text("Remove", color = Mesh.Red) }
                 },
                 dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel", color = Mesh.Muted) } },

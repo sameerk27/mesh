@@ -127,6 +127,19 @@ Verify before changing code.
 
 About 3 weeks in total. P11-b and P11-e can go out as one PR this week. P11-a and P11-d get a PR each.
 
+## Second pass: screens the first review skimmed (2026-11-26)
+
+Groups, Chats, Contacts, Settings, the phone-node screens and Safety/Network were read in full. No high-severity issues. The group screens guard against double taps and warn before joining. Group peers never appear as contacts. The safety number is only offered as matching when there is one to compare.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| A11 | Medium | Switching a paired node to "Open to anyone" was a single tap with no confirmation. It exposes the owner's home IP address and storage to the whole network. | **Fixed**: asks first and says so. |
+| A12 | Low | Unblocking a contact request that was blocked makes them a contact and sends our card (D19), which in effect accepts a request the user never accepted. | **Fixed**: Unblock confirms and says what it does. |
+| A13 | Low | Removing a node ignored errors, so a failed removal looked like it worked. Unpair closed its dialog even on failure, hiding the error. | **Fixed**: both errors are shown. |
+| A14 | Low | The battery-exemption prompt (helper mode) leaves the app without telling the app lock, so with "Immediately" the user is locked out on return. | **Fixed**: `leavingOnPurpose()` first. |
+| A15 | Low | The spare phone shows its pairing QR code until someone pairs. The first phone to scan it, even from a photo, gets admin of the node. | **Decision (D20)**: show the code only after a tap, and hide it again after 5 minutes? |
+| A16 | Low | "Stop being a node" on the spare phone needs no authentication: anyone holding it can stop the node. | **Decision (D21)**: put it behind the device's screen lock, as A10 does? |
+
 ## Not covered by this review
 
 Groups, Chats, Contacts, Settings, the phone-node screens and Safety/Network were only skimmed, so a pass over them should come before beta. There are no Android unit or instrumented tests (`android/app/src/` has only `main`). Adding a `test/` source set for `ChatWindow` (P11-a) and `AppLock` timing would be a cheap start.

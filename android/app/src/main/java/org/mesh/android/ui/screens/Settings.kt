@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
+import org.mesh.android.core.userMessage
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Push
 import org.mesh.android.ui.components.BackButton
@@ -247,7 +248,7 @@ private fun RotateDeviceKeyDialog(repo: MeshRepository, onDone: () -> Unit) {
                             runCatching { repo.rotateDeviceKey() }
                                 .onSuccess { onDone() }
                                 .onFailure {
-                                    error = it.message ?: "Couldn't get a new network ID"
+                                    error = it.userMessage()
                                     working = false
                                 }
                         }

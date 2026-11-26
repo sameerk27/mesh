@@ -327,7 +327,10 @@ fun HelperOfferDialog(repo: MeshRepository) {
             TextButton(onClick = {
                 done()
                 repo.setHelper(true)
-                if (!BatteryExemption.granted(context)) BatteryExemption.request(context)
+                if (!BatteryExemption.granted(context)) {
+                    repo.lock.leavingOnPurpose()
+                    BatteryExemption.request(context)
+                }
             }) { Text("Help", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = { TextButton(onClick = ::done) { Text("Not now", color = Mesh.Muted) } },
@@ -355,7 +358,11 @@ fun HelperSettings(repo: MeshRepository) {
             checked = on,
             onCheckedChange = {
                 repo.setHelper(it)
-                if (it && !BatteryExemption.granted(context)) BatteryExemption.request(context)
+                if (it && !BatteryExemption.granted(context)) {
+                    // The system screen is ours to come back from: don't trip the app lock.
+                    repo.lock.leavingOnPurpose()
+                    BatteryExemption.request(context)
+                }
             },
             colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
         )
@@ -383,6 +390,16 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmUnpair by remember { mutableStateOf(false) }
+    var confirmOpen by remember { mutableStateOf(false) }
+    fun setScope(i: NodeInfo, open: Boolean) {
+        busy = true
+        scope.launch {
+            runCatching { repo.io { setPairedNodeScope(node.id, if (open) NodeScope.OPEN else NodeScope.FRIENDS) } }
+                .onSuccess { info = i.copy(scope = if (open) NodeScope.OPEN else NodeScope.FRIENDS) }
+                .onFailure { error = it.userMessage() }
+            busy = false
+        }
+    }
     PollWhileVisible(node.id, periodMs = 4_000) {
         attempt { repo.io { pairedNodeInfo(node.id) } }
             .onSuccess { info = it; error = null }
@@ -404,15 +421,8 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
                             }
                             Switch(
                                 checked = i.scope == NodeScope.OPEN, enabled = !busy,
-                                onCheckedChange = { open ->
-                                    busy = true
-                                    scope.launch {
-                                        runCatching { repo.io { setPairedNodeScope(node.id, if (open) NodeScope.OPEN else NodeScope.FRIENDS) } }
-                                            .onSuccess { info = i.copy(scope = if (open) NodeScope.OPEN else NodeScope.FRIENDS) }
-                                            .onFailure { error = it.userMessage() }
-                                        busy = false
-                                    }
-                                },
+                                // Opening it exposes your home address to strangers: ask first.
+                                onCheckedChange = { open -> if (open) confirmOpen = true else setScope(i, false) },
                                 colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
                             )
                         }
@@ -426,6 +436,25 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
         confirmButton = { TextButton(onClick = onClose) { Text("Done", color = Mesh.TealDark) } },
         dismissButton = { TextButton(onClick = { confirmUnpair = true }) { Text("Unpair", color = Mesh.Red) } },
     )
+    if (confirmOpen) {
+        AlertDialog(
+            onDismissRequest = { confirmOpen = false },
+            title = { Text("Open your node to anyone?") },
+            text = {
+                Text(
+                    "Anyone on the Mesh network can then keep a mailbox and relay through it, not just your contacts. " +
+                        "They see your home internet address, and their mail uses its storage.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmOpen = false
+                    info?.let { setScope(it, true) }
+                }) { Text("Open to anyone", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmOpen = false }) { Text("Cancel", color = Mesh.Muted) } },
+        )
+    }
     if (confirmUnpair) {
         AlertDialog(
             onDismissRequest = { confirmUnpair = false },
@@ -435,9 +464,10 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
                 TextButton(onClick = {
                     confirmUnpair = false
                     scope.launch {
-                        runCatching { repo.io { unpairNode(node.id) } }.onFailure { error = it.userMessage() }
-                        repo.refresh()
-                        onClose()
+                        // Stay open on failure, so the error is seen; it closes once unpaired.
+                        runCatching { repo.io { unpairNode(node.id) } }
+                            .onSuccess { repo.refresh(); onClose() }
+                            .onFailure { error = it.userMessage() }
                     }
                 }) { Text("Unpair", color = Mesh.Red) }
             },
