@@ -144,4 +144,4 @@ Groups, Chats, Contacts, Settings, the phone-node screens and Safety/Network wer
 
 ## Not covered by this review
 
-Groups, Chats, Contacts, Settings, the phone-node screens and Safety/Network were only skimmed, so a pass over them should come before beta. There are no Android unit or instrumented tests (`android/app/src/` has only `main`). Adding a `test/` source set for `ChatWindow` (P11-a) and `AppLock` timing would be a cheap start.
+The screens the first review skimmed had their own pass (above). Android unit tests now exist (`android/app/src/test`, run in CI with `testDebugUnitTest`). They cover `ChatWindow` paging, `AppLock` timing, error sentences and the auto-download rules. There are still no instrumented (on-device) tests.
