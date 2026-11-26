@@ -1300,12 +1300,17 @@ impl MeshCore {
         Ok(id)
     }
 
-    /// Send a failed 1:1 message again (P11-d). Same message id and time, so
+    /// Send a failed message again (P11-d). Same message id and time, so
     /// a contact who did get the first copy keeps one: they drop the second
     /// by id. The old envelope left the outbox when it failed, so this seals
     /// a new one. Media goes out as its manifest again; the encrypted chunks
     /// are still in the store for the contact to fetch.
     pub fn resend(&self, id: &MessageId) -> Result<()> {
+        // A group message goes again to the members it failed for.
+        let group = self.inner.lock().store.db().message(id)?.ok_or(CoreError::NoSuchMessage)?.group;
+        if let Some(g) = group {
+            return self.resend_group(g, id);
+        }
         {
             let mut st = self.inner.lock();
             let State { store, me, .. } = &mut *st;
@@ -1313,7 +1318,7 @@ impl MeshCore {
             let contact = store.write(|db| {
                 let m = db.message(id)?.ok_or(CoreError::NoSuchMessage)?;
                 if m.group.is_some() {
-                    return Err(CoreError::CannotRetry("retrying a group message isn't supported yet"));
+                    return Err(CoreError::CannotRetry("not a one-to-one message"));
                 }
                 if !m.outgoing || m.status != DeliveryStatus::Failed {
                     return Err(CoreError::CannotRetry("only a message that failed to send can be sent again"));

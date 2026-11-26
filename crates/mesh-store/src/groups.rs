@@ -454,6 +454,30 @@ impl Db<'_> {
         .collect()
     }
 
+    /// Members whose copy of our group message failed (P11-d retry).
+    pub fn group_failed_members(&self, message_id: &MessageId) -> Result<Vec<ContactId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT contact_id FROM group_status WHERE message_id = ?1 AND status = ?2 ORDER BY contact_id")?;
+        let rows = stmt.query_map(params![message_id, DeliveryStatus::Failed.code()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Those members' failed copies are queued again (the user retried; a
+    /// receipt could never move a status back). The message shows the
+    /// lowest status across members again.
+    pub fn requeue_group_members(&self, message_id: &MessageId, members: &[ContactId]) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "UPDATE group_status SET status = ?3 WHERE message_id = ?1 AND contact_id = ?2 AND status = ?4",
+        )?;
+        for c in members {
+            stmt.execute(params![message_id, c, DeliveryStatus::Queued.code(), DeliveryStatus::Failed.code()])?;
+        }
+        let lowest = aggregate(self.group_status(message_id)?.into_iter().map(|(_, s)| s));
+        self.conn.execute("UPDATE messages SET status = ?2 WHERE id = ?1", params![message_id, lowest.code()])?;
+        Ok(())
+    }
+
     /// One member's status moved; the message shows the lowest across members.
     pub(crate) fn advance_group_status(
         &self,

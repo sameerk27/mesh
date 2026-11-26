@@ -445,9 +445,20 @@ impl MeshClient {
 }
 
 impl Drop for MeshClient {
+    /// Wait (briefly) for the runtime's workers: they drop the session's
+    /// tasks, and with them the core and its SQLCipher connection. Shutting
+    /// down in the background left that close running on a worker after
+    /// `drop` returned, so a process exiting right after (a test binary)
+    /// could tear down SQLCipher under it: SIGSEGV in `sqlite3FreeCodecArg`.
+    /// From inside an async context blocking isn't allowed, so there it
+    /// still shuts down in the background.
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(5));
+            }
         }
     }
 }

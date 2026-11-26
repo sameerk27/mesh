@@ -84,8 +84,8 @@ Verify before changing code.
 
 ### P11-d · Retry, delete, unblock (A4) · M
 
-**Status: done on this branch for 1:1 chats**, with the defaults D18 and D19. The Rust side is tested here; CI builds the Kotlin, and it hasn't been checked on a device. Three changes from the task list below:
-- **Retrying a group message isn't done yet.** It needs a fresh Megolm fan-out against the group's current epoch, which is a bigger change than the 1:1 case. The core refuses it with a clear error, and group bubbles offer only Copy and Delete. This is a follow-up.
+**Status: done on this branch**, with the defaults D18 and D19. The Rust side is tested here; CI builds the Kotlin, and it hasn't been checked on a device. Changes from the task list below:
+- **Group retry is on the message info sheet**, as "Send again to N members". A group message's bubble shows the best status any member reached, so a copy that failed for some members doesn't show there. The retry is a fresh Megolm encryption under the current session, sent only to the failed members still in the group, with the same message ID.
 - **No `MessageDeleted` event.** Deleting only ever starts from this phone, so the app reloads after the call. The `ChatWindow` falls back to a fresh page if its oldest message is gone.
 - **Deleting a message also drops its unsent envelope.** Olm handles the gap: the receiver skips that message key.
 

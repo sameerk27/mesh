@@ -1169,61 +1169,19 @@ impl<'a, 'c> Cx<'a, 'c> {
     /// Send `p` to the group (§5.5.6–5.5.7): share our key with members who
     /// don't have it, encrypt once, seal and queue per member, and store the
     /// message as `kind`/`body`. Returns its ID.
-    pub(crate) fn send_message(&mut self, g: GroupRef, mut p: Payload, kind: MessageKind, body: Vec<u8>) -> Result<MessageId> {
+    pub(crate) fn send_message(&mut self, g: GroupRef, p: Payload, kind: MessageKind, body: Vec<u8>) -> Result<MessageId> {
         let (row, cur) = self.current(g)?;
         if row.state != GroupState::Joined {
             return Err(CoreError::NotInGroup);
         }
-        let me = self.my_ik();
-        let mut targets = Vec::new();
-        for m in &cur.members {
-            if m.identity_key == me {
-                continue;
-            }
-            let ik = key32(&m.identity_key, "identity_key")?;
-            let Some(c) = self.db.contact_by_identity(&ik)? else { continue };
-            // A blocked member gets nothing from us (§5.5.7).
-            if c.state == ContactState::Blocked {
-                continue;
-            }
-            targets.push((c, member_card(m)?, ik));
-        }
+        let targets = self.targets(&cur, None)?;
         if targets.is_empty() {
             return Err(CoreError::GroupEmpty);
         }
-        let (mut out, mut session) = self.outbound(&row)?;
-        let sid = out.session_id();
-        let shared = self.db.megolm_shared_with(g, &sid)?;
-        let key = out.session_key();
-        for (c, _, ik) in &targets {
-            if shared.contains(ik) {
-                continue;
-            }
-            // Ahead of the message in the same queue (§5.5.5).
-            let k = GroupKey {
-                group_id: row.group_id.to_vec(),
-                session_id: sid.as_bytes().to_vec(),
-                session_key: key.clone(),
-                epoch: row.epoch,
-            };
-            self.send(c, Some(g), Body::GroupKey(k))?;
-            self.db.put_megolm_share(g, &sid, ik, &key)?;
-        }
         let id = id16(&p.message_id, "message_id")?;
         let reply_to = p.reply_to.as_deref().map(|x| id16(x, "reply_to")).transpose()?;
-        p.group = Some(mesh_proto::GroupRef {
-            group_id: row.group_id.to_vec(),
-            epoch: row.epoch,
-            state_hash: row.state_hash.to_vec(),
-        });
         let sent_at_ms = p.sent_at_ms;
-        let padded = Zeroizing::new(pad_payload(p)?);
-        let gct = GroupCiphertext {
-            group_id: row.group_id.to_vec(),
-            session_id: sid.as_bytes().to_vec(),
-            ciphertext: out.encrypt(&padded),
-        }
-        .encode_to_vec();
+        let gct = self.megolm_encrypt(&row, &targets, p)?;
         self.db.insert_message(&MessageRow {
             id,
             contact_id: None,
@@ -1236,17 +1194,123 @@ impl<'a, 'c> Cx<'a, 'c> {
             status: DeliveryStatus::Queued,
             group: Some(g),
         })?;
-        let mut recipients = Vec::with_capacity(targets.len());
-        for (c, card, _) in &targets {
-            let env = seal_envelope(&card.olm_curve25519, &me, MessageType::Group, &gct)?.encode_to_vec();
-            self.db.push_outbox_to(c.id, Some(g), Some(&id), &env, self.now)?;
-            recipients.push(c.id);
-        }
+        let recipients = self.seal_to(g, &id, &targets, &gct)?;
         self.db.init_group_status(&id, &recipients)?;
+        Ok(id)
+    }
+
+    /// Send our group message `id` again to the members whose copy failed
+    /// (P11-d), and only those still in the group. Same message id and time,
+    /// so a member who did get it keeps one; a fresh Megolm encryption under
+    /// the current session, since the old envelopes are gone.
+    pub(crate) fn resend_message(&mut self, g: GroupRef, id: &MessageId) -> Result<()> {
+        let m = self.db.message(id)?.ok_or(CoreError::NoSuchMessage)?;
+        if !m.outgoing || m.group != Some(g) {
+            return Err(CoreError::CannotRetry("only a message you sent can be sent again"));
+        }
+        let (row, cur) = self.current(g)?;
+        if row.state != GroupState::Joined {
+            return Err(CoreError::NotInGroup);
+        }
+        let failed = self.db.group_failed_members(id)?;
+        if failed.is_empty() {
+            return Err(CoreError::CannotRetry("only a message that failed to send can be sent again"));
+        }
+        let targets = self.targets(&cur, Some(&failed))?;
+        if targets.is_empty() {
+            return Err(CoreError::CannotRetry("the members it failed for have left the group"));
+        }
+        let body = match m.kind {
+            MessageKind::Text => {
+                Body::Text(Text { body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))? })
+            }
+            MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
+            MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
+        };
+        let p = Payload {
+            message_id: id.to_vec(),
+            sent_at_ms: m.sent_at_ms,
+            reply_to: m.reply_to.map(|r| r.to_vec()),
+            group: None,
+            body: Some(body),
+            padding: Vec::new(),
+        };
+        let gct = self.megolm_encrypt(&row, &targets, p)?;
+        let recipients = self.seal_to(g, id, &targets, &gct)?;
+        self.db.requeue_group_members(id, &recipients)?;
+        Ok(())
+    }
+
+    /// The members to send to: everyone else in the roster we can reach,
+    /// or only those in `only`. A blocked member gets nothing (§5.5.7).
+    fn targets(&self, cur: &GroupSnapshot, only: Option<&[ContactId]>) -> Result<Vec<(ContactRow, ContactCard, [u8; 32])>> {
+        let me = self.my_ik();
+        let mut targets = Vec::new();
+        for m in &cur.members {
+            if m.identity_key == me {
+                continue;
+            }
+            let ik = key32(&m.identity_key, "identity_key")?;
+            let Some(c) = self.db.contact_by_identity(&ik)? else { continue };
+            if c.state == ContactState::Blocked || only.is_some_and(|o| !o.contains(&c.id)) {
+                continue;
+            }
+            targets.push((c, member_card(m)?, ik));
+        }
+        Ok(targets)
+    }
+
+    /// Encrypt `p` once with our Megolm session (§5.5.5), sharing the session
+    /// key first with any target that lacks it, ahead of the message in the
+    /// same queue. Returns the `GroupCiphertext`; the session is saved.
+    fn megolm_encrypt(&mut self, row: &GroupRow, targets: &[(ContactRow, ContactCard, [u8; 32])], mut p: Payload) -> Result<Vec<u8>> {
+        let g = row.id;
+        let (mut out, mut session) = self.outbound(row)?;
+        let sid = out.session_id();
+        let shared = self.db.megolm_shared_with(g, &sid)?;
+        let key = out.session_key();
+        for (c, _, ik) in targets {
+            if shared.contains(ik) {
+                continue;
+            }
+            let k = GroupKey {
+                group_id: row.group_id.to_vec(),
+                session_id: sid.as_bytes().to_vec(),
+                session_key: key.clone(),
+                epoch: row.epoch,
+            };
+            self.send(c, Some(g), Body::GroupKey(k))?;
+            self.db.put_megolm_share(g, &sid, ik, &key)?;
+        }
+        p.group = Some(mesh_proto::GroupRef {
+            group_id: row.group_id.to_vec(),
+            epoch: row.epoch,
+            state_hash: row.state_hash.to_vec(),
+        });
+        let padded = Zeroizing::new(pad_payload(p)?);
+        let gct = GroupCiphertext {
+            group_id: row.group_id.to_vec(),
+            session_id: sid.as_bytes().to_vec(),
+            ciphertext: out.encrypt(&padded),
+        }
+        .encode_to_vec();
         session.pickle = out.pickle(&self.me.pickle_key);
         session.sent_count += 1;
         self.db.put_megolm_outbound(g, &session)?;
-        Ok(id)
+        Ok(gct)
+    }
+
+    /// Seal the group ciphertext to each target and queue it in their group
+    /// inbox (§5.5.7). Returns who it went to.
+    fn seal_to(&mut self, g: GroupRef, id: &MessageId, targets: &[(ContactRow, ContactCard, [u8; 32])], gct: &[u8]) -> Result<Vec<ContactId>> {
+        let me = self.my_ik();
+        let mut recipients = Vec::with_capacity(targets.len());
+        for (c, card, _) in targets {
+            let env = seal_envelope(&card.olm_curve25519, &me, MessageType::Group, gct)?.encode_to_vec();
+            self.db.push_outbox_to(c.id, Some(g), Some(id), &env, self.now)?;
+            recipients.push(c.id);
+        }
+        Ok(recipients)
     }
 
     // ───────────── our own changes ─────────────
@@ -1506,6 +1570,22 @@ impl MeshCore {
         self.wake_after(media);
         self.retry_held();
         Ok(id)
+    }
+
+    /// Send a group message again to the members whose copy failed (P11-d).
+    pub(crate) fn resend_group(&self, group: GroupRef, id: &MessageId) -> Result<()> {
+        let mut events = Vec::new();
+        let media = {
+            let mut st = self.inner.lock();
+            let State { store, me, groups } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            store.write(|db| Cx::new(db, me, groups, &mut events).resend_message(group, id))?;
+            // Under the lock, before the outbox worker can move it on.
+            self.emit(Event::Status { id: *id, contact: 0, status: DeliveryStatus::Queued });
+            self.emit_all(events)
+        };
+        self.wake_after(media);
+        Ok(())
     }
 
     /// Mark a group's incoming messages up to `up_to` read; their authors get

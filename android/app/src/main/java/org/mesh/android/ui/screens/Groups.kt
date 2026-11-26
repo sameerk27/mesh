@@ -437,7 +437,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                             onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
                             sender = if (sameAuthor) null else (m.senderName ?: "Someone"),
                             onInfo = if (m.outgoing) ({ info = m.id }) else null,
-                            // No "Send again" yet: a group retry needs a new Megolm fan-out (P11-d).
+                            // "Send again" is in the info sheet: it can fail for some members only.
                             onDelete = { deleting = m },
                         )
                     }
@@ -538,16 +538,39 @@ private fun OutOfSyncBanner() {
 /** Each member's status for one of our messages (§5.5.7). */
 @Composable
 private fun ReceiptsDialog(repo: MeshRepository, messageId: String, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
     val receipts by rememberLoad(repo, messageId) { messageReceipts(messageId) }
+    val list = receipts?.getOrNull().orEmpty()
+    // P11-d: a copy that failed for some members can go again, to them only.
+    // The bubble can't show it: its status is the best any member reached.
+    val failed = list.count { it.status == MessageStatus.FAILED }
+    var sending by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        confirmButton = {
+            Row {
+                if (failed > 0) {
+                    TextButton(enabled = !sending, onClick = {
+                        sending = true
+                        error = null
+                        scope.launch {
+                            runCatching { repo.io { resend(messageId) } }
+                                .onSuccess { repo.refresh() }
+                                .onFailure { error = it.userMessage() }
+                            sending = false
+                        }
+                    }) { Text(if (failed == 1) "Send again to 1 member" else "Send again to $failed members", color = Mesh.TealDark) }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
         title = { Text("Message info") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val list = receipts?.getOrNull().orEmpty()
                 if (receipts != null && list.isEmpty()) Text("No members to show.", color = Mesh.Muted)
                 list.sortedBy { it.displayName.lowercase() }.forEach { ReceiptRow(it) }
+                error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
             }
         },
     )
