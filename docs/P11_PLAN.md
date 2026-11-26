@@ -35,6 +35,10 @@ Order: P11-b and P11-e first (small and independent), P11-c in parallel (device 
 
 ### P11-a · Paged conversations (A1) · M
 
+**Status: done on this branch.** Rust is tested here; the Kotlin half is built by CI and hasn't been checked on a device yet. Two changes from the task list below:
+- The once-a-second `refresh()` during a transfer stays. A transfer that fails part-way may not send any event, and with paging a reload costs only the loaded window.
+- The speed check is a query-plan test (`pages_are_index_range_scans`: an index range, no temporary sort) instead of a timing assertion, which would be flaky in CI.
+
 | Task | Area | Size |
 |---|---|---|
 | `messages_page(contact, before: Option<(sent_at_ms, id)>, limit)` and the group variant: `ORDER BY sent_at_ms DESC, id DESC LIMIT ?`, on the existing `messages_by_conversation` and `messages_by_group` indexes. No migration. | mesh-store | S |

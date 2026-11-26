@@ -42,6 +42,8 @@ pub enum CoreError {
     GroupEmpty,
     #[error("not a member of this group")]
     NoSuchMember,
+    #[error("no such message")]
+    NoSuchMessage,
     #[error("file: {0}")]
     Io(#[from] std::io::Error),
     #[error("envelope rejected: {0}")]

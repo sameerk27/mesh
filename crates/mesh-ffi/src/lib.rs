@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::FutureExt;
-use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, Offline, Store};
+use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, MessageBody, Offline, Store};
 use mesh_net::{Multiaddr, peer_of};
 use mesh_node::{NodeConfig, PhoneMode, RunningNode};
 use tokio::runtime::Runtime;
@@ -277,6 +277,17 @@ fn forward(l: &dyn EventListener, ev: Event) {
 
 /// A contact code that fails to decode or verify is a bad code, not a crypto
 /// fault: say so in words a person can act on instead of "malformed input: base45".
+/// A page holds 1–500 messages: enough for any screen, small enough that a
+/// careless caller can't pull a whole history through the FFI.
+fn page_limit(limit: u32) -> u32 {
+    limit.clamp(1, 500)
+}
+
+/// What the app keeps loaded and reloads: up to 5,000 messages.
+fn window_limit(limit: u32) -> u32 {
+    limit.clamp(1, 5_000)
+}
+
 fn bad_contact_code(e: CoreError) -> MeshError {
     match e {
         CoreError::Crypto(_) | CoreError::Decode(_) => {
@@ -1027,8 +1038,48 @@ impl MeshClient {
         })
     }
 
+    /// The whole conversation. The app pages instead ([`Self::messages_page`]);
+    /// kept for tests and small tools.
     pub fn messages(&self, contact: i64) -> Result<Vec<MessageItem>> {
         self.core(|c| c.messages(contact)).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    /// A page of a conversation in display order (P11-a): at most `limit`
+    /// messages older than `before_id`, or the newest without it. Fewer than
+    /// `limit` means the start of the chat was reached.
+    pub fn messages_page(&self, contact: i64, before_id: Option<String>, limit: u32) -> Result<Vec<MessageItem>> {
+        let before = before_id.as_deref().map(parse_message_id).transpose()?;
+        self.core(|c| c.messages_page(contact, before.as_ref(), page_limit(limit)))
+            .map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    /// The conversation from `from_id` (inclusive) to the newest message, at
+    /// most `limit` (the newest win): what the app reloads after an event.
+    /// `NotFound` if `from_id` isn't in this chat any more; load a fresh page.
+    pub fn messages_from(&self, contact: i64, from_id: String, limit: u32) -> Result<Vec<MessageItem>> {
+        let from = parse_message_id(&from_id)?;
+        self.core(|c| c.messages_from(contact, &from, window_limit(limit))).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    /// One message, by id (the media viewer, a status change).
+    pub fn message(&self, id: String) -> Result<MessageItem> {
+        let id = parse_message_id(&id)?;
+        self.core(|c| c.message(&id)?.ok_or(CoreError::NoSuchMessage)).map(|m| MessageItem::from(&m))
+    }
+
+    /// The first message a contact sent us, if any (contact info).
+    pub fn first_incoming(&self, contact: i64) -> Result<Option<MessageItem>> {
+        self.core(|c| c.first_incoming(contact)).map(|m| m.as_ref().map(MessageItem::from))
+    }
+
+    /// A media message's preview (≤ 8 KiB WebP), empty if it has none.
+    /// Untrusted: decode with size checks.
+    pub fn thumbnail(&self, id: String) -> Result<Vec<u8>> {
+        let id = parse_message_id(&id)?;
+        self.core(|c| match c.message(&id)?.ok_or(CoreError::NoSuchMessage)?.body {
+            MessageBody::Media(m) => Ok(m.thumbnail),
+            _ => Err(CoreError::NotMedia),
+        })
     }
 
     /// Queue a text message; it goes out in the background.
@@ -1186,6 +1237,20 @@ impl MeshClient {
 
     pub fn group_messages(&self, group: i64) -> Result<Vec<MessageItem>> {
         self.core(|c| c.group_messages(group)).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    /// [`Self::messages_page`] for a group, system lines included.
+    pub fn group_messages_page(&self, group: i64, before_id: Option<String>, limit: u32) -> Result<Vec<MessageItem>> {
+        let before = before_id.as_deref().map(parse_message_id).transpose()?;
+        self.core(|c| c.group_messages_page(group, before.as_ref(), page_limit(limit)))
+            .map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    /// [`Self::messages_from`] for a group.
+    pub fn group_messages_from(&self, group: i64, from_id: String, limit: u32) -> Result<Vec<MessageItem>> {
+        let from = parse_message_id(&from_id)?;
+        self.core(|c| c.group_messages_from(group, &from, window_limit(limit)))
+            .map(|v| v.iter().map(MessageItem::from).collect())
     }
 
     pub fn send_group_text(&self, group: i64, text: String) -> Result<MessageItem> {
@@ -1441,7 +1506,21 @@ mod tests {
         std::fs::remove_file(&src).unwrap();
         let m = pic.media.clone().unwrap();
         assert!(pic.is_media && pic.text.is_none());
-        assert_eq!((m.mime.as_str(), m.size, m.width, m.thumbnail.len()), ("image/webp", 100_000, 4, 2));
+        assert_eq!((m.mime.as_str(), m.size, m.width, m.has_thumbnail), ("image/webp", 100_000, 4, true));
+        assert_eq!(a.thumbnail(pic.id.clone()).unwrap(), vec![1, 2]);
+        assert_eq!(a.message(pic.id.clone()).unwrap(), pic);
+        assert!(matches!(a.message("00".repeat(16)), Err(MeshError::NotFound { .. })));
+
+        // Pages (P11-a) join up with the whole chat, and a cursor from
+        // another chat is refused.
+        let all: Vec<_> = a.messages(bob.id).unwrap().into_iter().map(|m| m.id).collect();
+        let newest = a.messages_page(bob.id, None, 1).unwrap();
+        assert_eq!(newest.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), all[all.len() - 1..]);
+        let older = a.messages_page(bob.id, Some(newest[0].id.clone()), 500).unwrap();
+        assert_eq!(older.len(), all.len() - 1);
+        let from = a.messages_from(bob.id, all[0].clone(), 0).unwrap();
+        assert_eq!(from.len(), 1, "limit 0 is clamped to 1: the newest");
+        assert!(matches!(a.messages_page(bob.id + 1000, Some(all[0].clone()), 10), Err(MeshError::NotFound { .. })));
         assert_eq!((m.download, m.upload, m.have_bytes), (TransferStatus::Done, TransferStatus::Idle, 100_000));
         let out = da.path().join("export.webp");
         block(a.export_media(pic.id.clone(), out.display().to_string())).unwrap();

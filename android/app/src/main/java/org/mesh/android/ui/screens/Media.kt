@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import android.util.LruCache
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -140,13 +141,28 @@ private const val MAX_DECLARED_SIDE = 1 shl 15
 private const val THUMB_MAX_SIDE = 512
 private const val VIEWER_MAX_SIDE = 4096
 
-/** Decoded off the main thread, once per message (reloads hand us new arrays). */
+/**
+ * Decoded thumbnails by message id. Lists don't carry the bytes any more
+ * (P11-a), so each is fetched once and kept while it is likely to scroll
+ * back into view. At most 512 px a side, so 16 MiB holds a few dozen.
+ */
+private val thumbnails = object : LruCache<String, ImageBitmap>(16 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+}
+
+/** Fetched and decoded off the main thread, once per message. */
 @Composable
-private fun rememberThumbnail(id: String, bytes: ByteArray): ImageBitmap? {
-    val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(null, id, bytes.size) {
-        if (bytes.isNotEmpty()) value = withContext(Dispatchers.Default) {
-            runCatching { decodeUntrusted(THUMB_MAX_SIDE) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }?.asImageBitmap() }.getOrNull()
-        }
+private fun rememberThumbnail(id: String, has: Boolean): ImageBitmap? {
+    val context = LocalContext.current
+    val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(thumbnails.get(id), id, has) {
+        if (!has || value != null) return@produceState
+        val repo = (context.applicationContext as org.mesh.android.MeshApp).readyRepo() ?: return@produceState
+        value = runCatching {
+            val bytes = repo.io { thumbnail(id) }
+            withContext(Dispatchers.Default) {
+                decodeUntrusted(THUMB_MAX_SIDE) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }?.asImageBitmap()
+            }
+        }.getOrNull()?.also { thumbnails.put(id, it) }
     }
     return bitmap
 }
@@ -166,7 +182,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
         TransferStatus.IDLE, TransferStatus.FAILED -> onDownload
         TransferStatus.PENDING -> ({})
     }
-    val thumb = rememberThumbnail(m.id, media.thumbnail)
+    val thumb = rememberThumbnail(m.id, media.hasThumbnail)
 
     if (!media.isImage && !media.isVideo) {
         Row(
@@ -351,11 +367,9 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
 fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: Long, messageId: String) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // A negative id is a group (see Routes.groupMedia).
-    val messages by rememberLoad(repo, contactId) {
-        if (contactId < 0) groupMessages(-contactId) else messages(contactId)
-    }
-    val m = messages?.getOrNull()?.find { it.id == messageId }
+    // Just this message (P11-a), not the whole chat around it.
+    val loaded by rememberLoad(repo, messageId) { message(messageId) }
+    val m = loaded?.getOrNull()
     val media = m?.media
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf<String?>(null) }

@@ -637,6 +637,10 @@ mod tests {
         assert_eq!(db.group_unread_count(g).unwrap(), 1);
         assert_eq!(db.unread_group_incoming_up_to(g, &[3; 16]).unwrap(), vec![([2; 16], a)]);
         assert_eq!(db.last_group_message(g).unwrap().unwrap().id, [3; 16]);
+        let page: Vec<_> = db.group_messages_before(g, None, 10).unwrap().iter().map(|m| m.id[0]).collect();
+        assert_eq!(page, [2, 3]);
+        assert_eq!(db.group_messages_from(g, (3, [3; 16]), 10).unwrap().iter().map(|m| m.id[0]).collect::<Vec<_>>(), [3]);
+        assert_eq!(db.messages_before(a, None, 10).unwrap().iter().map(|m| m.id[0]).collect::<Vec<_>>(), [1]);
     }
 
     #[test]

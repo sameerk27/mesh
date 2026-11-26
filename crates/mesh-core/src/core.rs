@@ -22,7 +22,7 @@ use mesh_proto::{
     availability, card_features, payload::Body, receipt::Kind,
 };
 use mesh_store::{
-    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, MessageId,
+    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, MessageCursor, MessageId,
     MessageKind, MessageRow, NewContact, NodeKind, NodeRow, OutboxRow, ReceiptKind, SessionRow, Store,
     TransferState,
 };
@@ -258,6 +258,16 @@ pub type AllowEntry = ([u8; 32], Option<[u8; 32]>);
 /// Up to three enabled nodes for a card (§7.6.6): always-on nodes first
 /// (so there is at least one when we know one), then the rest; within
 /// each group the best observed uptime first.
+/// Where message `id` sits in its conversation, if `belongs` says it is
+/// in the one being paged: a cursor from another chat would page that chat's
+/// timestamps into this one.
+pub(crate) fn cursor(db: &Db<'_>, id: &MessageId, belongs: impl Fn(&MessageRow) -> bool) -> Result<MessageCursor> {
+    match db.message(id)? {
+        Some(m) if belongs(&m) => Ok((m.sent_at_ms, m.id)),
+        _ => Err(CoreError::NoSuchMessage),
+    }
+}
+
 pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
     let mut nodes: Vec<NodeRow> = nodes.into_iter().filter(|n| n.enabled).collect();
     nodes.sort_by(|a, b| {
@@ -1287,6 +1297,31 @@ impl MeshCore {
         let st = self.inner.lock();
         let db = st.store.db();
         db.messages(contact)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// A page of a conversation (P11-a): at most `limit` messages older than
+    /// `before`, or the newest without it. Display order.
+    pub fn messages_page(&self, contact: ContactId, before: Option<&MessageId>, limit: u32) -> Result<Vec<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let at = before.map(|id| cursor(&db, id, |m| m.group.is_none() && m.contact_id == Some(contact))).transpose()?;
+        db.messages_before(contact, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// A conversation from `from` (inclusive) to its newest message, at most
+    /// `limit` (the newest win). The app reloads what it shows with this.
+    pub fn messages_from(&self, contact: ContactId, from: &MessageId, limit: u32) -> Result<Vec<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let at = cursor(&db, from, |m| m.group.is_none() && m.contact_id == Some(contact))?;
+        db.messages_from(contact, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// The first message a contact sent us (contact info, screen 12).
+    pub fn first_incoming(&self, contact: ContactId) -> Result<Option<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        db.first_incoming(contact)?.map(|r| crate::media::view(&db, r)).transpose()
     }
 
     pub fn message(&self, id: &MessageId) -> Result<Option<MessageView>> {

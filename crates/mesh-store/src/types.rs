@@ -6,6 +6,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub type ContactId = i64;
 /// `Payload.message_id` (§5.3).
 pub type MessageId = [u8; 16];
+/// A position in a conversation's display order: `(sent_at_ms, id)` (§5.3).
+pub type MessageCursor = (u64, MessageId);
 /// `(inbox_id, node_id, bound contact)` of one of our inboxes (§7.2).
 pub type InboxRow = ([u8; 32], i64, Option<ContactId>);
 

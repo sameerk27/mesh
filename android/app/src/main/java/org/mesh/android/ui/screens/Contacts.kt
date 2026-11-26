@@ -158,7 +158,7 @@ private fun VerifiedLabel(p: ContactItem) {
 fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     val scope = rememberCoroutineScope()
     val contact by rememberLoad(repo, id) { contact(id) }
-    val messages by rememberLoad(repo, id) { messages(id) }
+    val firstIncoming by rememberLoad(repo, id) { firstIncoming(id) }
     var reveal by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -197,7 +197,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     Text("Not verified · added you with your code", color = Mesh.AmberInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            val first = messages?.getOrNull()?.firstOrNull { !it.outgoing }
+            val first = firstIncoming?.getOrNull()
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(18.dp)).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),

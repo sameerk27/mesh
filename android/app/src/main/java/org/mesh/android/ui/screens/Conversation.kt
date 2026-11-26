@@ -69,6 +69,8 @@ import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.StatusIcon
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.LoadOlderNearTop
+import org.mesh.android.ui.rememberChatWindow
 import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
@@ -81,7 +83,12 @@ import org.mesh.ffi.MessageStatus
 fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: Long) {
     val scope = rememberCoroutineScope()
     val contact by rememberLoad(repo, contactId) { contact(contactId) }
-    val messages by rememberLoad(repo, contactId) { messages(contactId) }
+    // Paged (P11-a): the newest messages, and older ones as the user scrolls up.
+    val window = rememberChatWindow(
+        repo, contactId,
+        page = { before, limit -> messagesPage(contactId, before, limit) },
+        from = { fromId, limit -> messagesFrom(contactId, fromId, limit) },
+    )
     val path by rememberLoad(repo, contactId) { lastPath(contactId) }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
@@ -100,7 +107,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     }
     val transfers by repo.transfers.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
-    val list = messages?.getOrNull().orEmpty()
+    val list = window.messages
     val c = contact?.getOrNull()
     val listState = rememberLazyListState()
 
@@ -112,12 +119,16 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             // markRead emits no core event: refresh so the chats list drops its unread badge.
             runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }
-        // Follow new messages only from the bottom (the list is reversed: item 0),
-        // or for our own: someone reading older history stays where they are.
+    }
+    // Follow new messages only from the bottom (the list is reversed: item 0),
+    // or for our own: someone reading older history stays where they are.
+    // Keyed on the newest message alone: loading older pages must not scroll.
+    LaunchedEffect(list.lastOrNull()?.id) {
         if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
             listState.animateScrollToItem(0)
         }
     }
+    LoadOlderNearTop(window, listState)
     // Media the rules allow on this network (e.g. videos once back on Wi-Fi).
     LaunchedEffect(list.size, net, rules) {
         repo.io { repo.autoDownload(list) }
@@ -220,7 +231,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     )
                 }
             }
-            if (messages != null && list.isEmpty()) {
+            if (window.loaded && list.isEmpty()) {
                 item {
                     Text(
                         "Messages are end-to-end encrypted. Say hello.",

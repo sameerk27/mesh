@@ -1583,6 +1583,22 @@ impl MeshCore {
         db.group_messages(group)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
     }
 
+    /// [`MeshCore::messages_page`] for a group, system lines included.
+    pub fn group_messages_page(&self, group: GroupRef, before: Option<&MessageId>, limit: u32) -> Result<Vec<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let at = before.map(|id| crate::core::cursor(&db, id, |m| m.group == Some(group))).transpose()?;
+        db.group_messages_before(group, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// [`MeshCore::messages_from`] for a group.
+    pub fn group_messages_from(&self, group: GroupRef, from: &MessageId, limit: u32) -> Result<Vec<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let at = crate::core::cursor(&db, from, |m| m.group == Some(group))?;
+        db.group_messages_from(group, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
     /// Per-member status of one of our group messages (§5.5.7 info sheet).
     pub fn message_receipts(&self, id: &MessageId) -> Result<Vec<(ContactId, DeliveryStatus)>> {
         Ok(self.inner.lock().store.db().group_status(id)?)

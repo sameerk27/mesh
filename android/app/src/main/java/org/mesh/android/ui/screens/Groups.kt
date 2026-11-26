@@ -75,6 +75,8 @@ import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.LoadOlderNearTop
+import org.mesh.android.ui.rememberChatWindow
 import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
@@ -317,7 +319,12 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
 fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
     val scope = rememberCoroutineScope()
     val group by rememberLoad(repo, groupId) { group(groupId) }
-    val messages by rememberLoad(repo, groupId) { groupMessages(groupId) }
+    // Paged (P11-a), like a 1:1 chat.
+    val window = rememberChatWindow(
+        repo, groupId,
+        page = { before, limit -> groupMessagesPage(groupId, before, limit) },
+        from = { fromId, limit -> groupMessagesFrom(groupId, fromId, limit) },
+    )
     val net by repo.net.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
     val transfers by repo.transfers.collectAsState()
@@ -335,7 +342,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         }
     }
     var info by remember { mutableStateOf<String?>(null) }
-    val list = messages?.getOrNull().orEmpty()
+    val list = window.messages
     val g = group?.getOrNull()
     val listState = rememberLazyListState()
     val canSend = g?.status == GroupStatus.JOINED
@@ -346,12 +353,15 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         if (canSee && list.any { !it.outgoing && !it.isSystem && it.status != MessageStatus.READ }) {
             runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
         }
-        // Follow new messages only from the bottom (the list is reversed: item 0),
-        // or for our own: someone reading older history stays where they are.
+    }
+    // Follow new messages only from the bottom (the list is reversed: item 0),
+    // or for our own. Keyed on the newest message: older pages must not scroll.
+    LaunchedEffect(list.lastOrNull()?.id) {
         if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
             listState.animateScrollToItem(0)
         }
     }
+    LoadOlderNearTop(window, listState)
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
 
     fun send() {
@@ -430,7 +440,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     }
                 }
             }
-            if (messages != null && list.isEmpty()) {
+            if (window.loaded && list.isEmpty()) {
                 item {
                     Text(
                         "Group messages are end-to-end encrypted. Only members can read them.",
