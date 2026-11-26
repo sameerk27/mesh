@@ -73,6 +73,8 @@ Order: P11-b and P11-e first (small and independent), P11-c in parallel (device 
 
 ### P11-c · Node Wi-Fi lock (A3) · S (device time)
 
+**Status: ready to run.** Debug builds take the lock mode from `files/wifi_lock`, written with `adb shell run-as`, so the test needs no rebuild. The node logs the lock it took (tag `MeshLocks`). The steps and results table are in [P8_DEMO.md §4](P8_DEMO.md).
+
 Verify before changing code.
 
 | Task | Size |
