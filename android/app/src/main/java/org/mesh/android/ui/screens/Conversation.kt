@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -69,6 +72,8 @@ import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.StatusIcon
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.LoadOlderNearTop
+import org.mesh.android.ui.rememberChatWindow
 import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
@@ -81,7 +86,12 @@ import org.mesh.ffi.MessageStatus
 fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: Long) {
     val scope = rememberCoroutineScope()
     val contact by rememberLoad(repo, contactId) { contact(contactId) }
-    val messages by rememberLoad(repo, contactId) { messages(contactId) }
+    // Paged (P11-a): the newest messages, and older ones as the user scrolls up.
+    val window = rememberChatWindow(
+        repo, contactId,
+        page = { before, limit -> messagesPage(contactId, before, limit) },
+        from = { fromId, limit -> messagesFrom(contactId, fromId, limit) },
+    )
     val path by rememberLoad(repo, contactId) { lastPath(contactId) }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
@@ -89,6 +99,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     var error by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
+    var deleting by remember { mutableStateOf<MessageItem?>(null) }
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[contactId]
     val sendError = repo.sendErrors.collectAsState().value[contactId]
@@ -100,7 +111,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     }
     val transfers by repo.transfers.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
-    val list = messages?.getOrNull().orEmpty()
+    val list = window.messages
     val c = contact?.getOrNull()
     val listState = rememberLazyListState()
 
@@ -112,12 +123,16 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             // markRead emits no core event: refresh so the chats list drops its unread badge.
             runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }
-        // Follow new messages only from the bottom (the list is reversed: item 0),
-        // or for our own: someone reading older history stays where they are.
+    }
+    // Follow new messages only from the bottom (the list is reversed: item 0),
+    // or for our own: someone reading older history stays where they are.
+    // Keyed on the newest message alone: loading older pages must not scroll.
+    LaunchedEffect(list.lastOrNull()?.id) {
         if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
             listState.animateScrollToItem(0)
         }
     }
+    LoadOlderNearTop(window, listState)
     // Media the rules allow on this network (e.g. videos once back on Wi-Fi).
     LaunchedEffect(list.size, net, rules) {
         repo.io { repo.autoDownload(list) }
@@ -217,10 +232,16 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                         m, c?.displayName ?: "", transfers[m.id],
                         onOpen = { nav.navigate(Routes.media(contactId, m.id)) },
                         onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
+                        onRetry = if (m.outgoing && m.status == MessageStatus.FAILED) ({
+                            scope.launch {
+                                runCatching { repo.io { resend(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
+                            }
+                        }) else null,
+                        onDelete = { deleting = m },
                     )
                 }
             }
-            if (messages != null && list.isEmpty()) {
+            if (window.loaded && list.isEmpty()) {
                 item {
                     Text(
                         "Messages are end-to-end encrypted. Say hello.",
@@ -253,6 +274,14 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         }
         pending?.let { p ->
             SendMediaDialog(p, c?.displayName ?: "", onSend = { sendMedia(p, it) }, onDismiss = { pending = null })
+        }
+        deleting?.let { m ->
+            DeleteMessageDialog("${c?.displayName ?: "They"} keeps their copy.", onDismiss = { deleting = null }, onDelete = {
+                deleting = null
+                scope.launch {
+                    runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
+                }
+            })
         }
         HorizontalDivider(color = Mesh.Line)
         Row(
@@ -307,6 +336,7 @@ private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
  * One message bubble. In a group, [sender] names the author of an incoming
  * message and [onInfo] opens the per-member status sheet of our own.
  */
+@OptIn(ExperimentalFoundationApi::class) // combinedClickable, on older foundation versions
 @Composable
 internal fun Bubble(
     m: MessageItem,
@@ -316,11 +346,26 @@ internal fun Bubble(
     onDownload: () -> Unit,
     sender: String? = null,
     onInfo: (() -> Unit)? = null,
+    onRetry: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
 ) {
     val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
+    // Long press (P11-d): copy the text, send a failed message again, or
+    // delete it from this phone. System lines have no menu.
+    var menu by remember { mutableStateOf(false) }
+    @Suppress("DEPRECATION") // LocalClipboard is suspend-only; setText is all this needs
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val text = m.text?.takeIf { m.media == null }
+    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null)
+    Box(Modifier.fillMaxWidth()) {
     Column(
-        Modifier.fillMaxWidth().then(if (onInfo != null) Modifier.clickable(onClick = onInfo) else Modifier),
+        Modifier.fillMaxWidth().combinedClickable(
+            enabled = onInfo != null || hasMenu,
+            onClick = { onInfo?.invoke() },
+            onLongClick = if (hasMenu) ({ menu = true }) else null,
+            onLongClickLabel = if (hasMenu) "Message options" else null,
+        ),
         horizontalAlignment = if (m.outgoing) Alignment.End else Alignment.Start,
     ) {
         if (sender != null && !m.outgoing) {
@@ -373,8 +418,39 @@ internal fun Bubble(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Mesh.Red, modifier = Modifier.size(14.dp))
-                Text("Couldn't reach $name or their mailbox in time", color = Mesh.Red, fontSize = 12.sp)
+                Text(
+                    if (onRetry != null) "Couldn't reach $name or their mailbox in time · press and hold to retry"
+                    else "Couldn't reach $name or their mailbox in time",
+                    color = Mesh.Red, fontSize = 12.sp,
+                )
             }
         }
     }
+    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        if (text != null) {
+            DropdownMenuItem(text = { Text("Copy") }, onClick = {
+                menu = false
+                clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+            })
+        }
+        if (onRetry != null) {
+            DropdownMenuItem(text = { Text("Send again") }, onClick = { menu = false; onRetry() })
+        }
+        if (onDelete != null) {
+            DropdownMenuItem(text = { Text("Delete", color = Mesh.Red) }, onClick = { menu = false; onDelete() })
+        }
+    }
+    }
+}
+
+/** Ask before deleting a message from this phone (P11-d, D18). */
+@Composable
+internal fun DeleteMessageDialog(othersKeep: String, onDelete: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete this message?") },
+        text = { Text("It's deleted from this phone only. $othersKeep") },
+        confirmButton = { TextButton(onClick = onDelete) { Text("Delete", color = Mesh.Red) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

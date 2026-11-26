@@ -63,6 +63,13 @@ fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRo
     Ok(m)
 }
 
+/// Which conversation a page is read from.
+#[derive(Clone, Copy)]
+enum Conversation {
+    Contact(ContactId),
+    Group(GroupRef),
+}
+
 const MESSAGE_COLS: &str =
     "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status, group_ref";
 
@@ -494,6 +501,109 @@ impl<'c> Db<'c> {
         ))?;
         let rows = stmt.query_map([contact], message_row)?;
         rows.map(|r| finish_message(r?)).collect()
+    }
+
+    /// A page of a 1:1 conversation (P11-a): at most `limit` messages older
+    /// than `before`, or the newest ones without it. Display order.
+    pub fn messages_before(&self, contact: ContactId, before: Option<MessageCursor>, limit: u32) -> Result<Vec<MessageRow>> {
+        self.page(Conversation::Contact(contact), before, None, limit)
+    }
+
+    /// A 1:1 conversation from `from` (inclusive) to the newest message, at
+    /// most `limit` of them (the newest win). Display order. The app reloads
+    /// what it has on screen with this.
+    pub fn messages_from(&self, contact: ContactId, from: MessageCursor, limit: u32) -> Result<Vec<MessageRow>> {
+        self.page(Conversation::Contact(contact), None, Some(from), limit)
+    }
+
+    /// [`Db::messages_before`] for a group.
+    pub fn group_messages_before(&self, group: GroupRef, before: Option<MessageCursor>, limit: u32) -> Result<Vec<MessageRow>> {
+        self.page(Conversation::Group(group), before, None, limit)
+    }
+
+    /// [`Db::messages_from`] for a group.
+    pub fn group_messages_from(&self, group: GroupRef, from: MessageCursor, limit: u32) -> Result<Vec<MessageRow>> {
+        self.page(Conversation::Group(group), None, Some(from), limit)
+    }
+
+    /// The first message a contact sent us in a 1:1 chat, if any.
+    pub fn first_incoming(&self, contact: ContactId) -> Result<Option<MessageRow>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 AND group_ref IS NULL AND outgoing = 0
+                     ORDER BY sent_at_ms, id LIMIT 1"
+                ),
+                [contact],
+                message_row,
+            )
+            .optional()?
+            .map(finish_message)
+            .transpose()
+    }
+
+    /// Newest first in SQL, so each bound is an index range on
+    /// `messages_by_conversation` / `messages_by_group` and the page costs
+    /// O(limit), not O(history). The conditions are spelled out per case so
+    /// SQLite sees plain range constraints.
+    fn page(&self, conv: Conversation, before: Option<MessageCursor>, from: Option<MessageCursor>, limit: u32) -> Result<Vec<MessageRow>> {
+        let (scope, key) = match conv {
+            Conversation::Contact(c) => ("contact_id = ?1 AND group_ref IS NULL", c),
+            Conversation::Group(g) => ("group_ref = ?1", g),
+        };
+        let (bound, at) = match (before, from) {
+            (Some(b), _) => ("AND (sent_at_ms, id) < (?3, ?4)", Some(b)),
+            (None, Some(f)) => ("AND (sent_at_ms, id) >= (?3, ?4)", Some(f)),
+            (None, None) => ("", None),
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE {scope} {bound} ORDER BY sent_at_ms DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = match at {
+            Some((ms, id)) => stmt.query_map(params![key, limit, ms as i64, id], message_row)?.collect::<Vec<_>>(),
+            None => stmt.query_map(params![key, limit], message_row)?.collect(),
+        };
+        let mut out = rows.into_iter().map(|r| finish_message(r?)).collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// A failed 1:1 message goes back to `Queued` to be sent again (P11-d).
+    /// Not through [`Db::advance_status`]: receipts must never move a
+    /// message backwards, but the user may. False if it isn't ours, isn't
+    /// 1:1, or hasn't failed.
+    pub fn requeue_failed(&self, id: &MessageId) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET status = ?2 WHERE id = ?1 AND outgoing = 1 AND group_ref IS NULL AND status = ?3",
+            params![id, DeliveryStatus::Queued.code(), DeliveryStatus::Failed.code()],
+        )? == 1)
+    }
+
+    /// Delete one message on this phone (P11-d, D18): its media, chunks and
+    /// per-member status go with it (foreign keys), and so do envelopes not
+    /// sent yet and receipts we still owe for it. Nothing is sent to anyone.
+    pub fn delete_message(&self, id: &MessageId) -> Result<bool> {
+        self.conn.execute("DELETE FROM outbox WHERE message_id = ?1", [id])?;
+        self.conn.execute("DELETE FROM pending_receipts WHERE message_id = ?1", [id])?;
+        Ok(self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])? == 1)
+    }
+
+    /// Delete a whole 1:1 conversation on this phone, as [`Db::delete_message`]
+    /// does for one. The contact stays. Returns how many messages went.
+    pub fn delete_conversation(&self, contact: ContactId) -> Result<usize> {
+        self.delete_where("contact_id = ?1 AND group_ref IS NULL", contact)
+    }
+
+    /// [`Db::delete_conversation`] for a group; the group itself stays.
+    pub fn delete_group_conversation(&self, group: GroupRef) -> Result<usize> {
+        self.delete_where("group_ref = ?1", group)
+    }
+
+    fn delete_where(&self, scope: &str, key: i64) -> Result<usize> {
+        let ids = format!("SELECT id FROM messages WHERE {scope}");
+        self.conn.execute(&format!("DELETE FROM outbox WHERE message_id IN ({ids})"), [key])?;
+        self.conn.execute(&format!("DELETE FROM pending_receipts WHERE message_id IN ({ids})"), [key])?;
+        Ok(self.conn.execute(&format!("DELETE FROM messages WHERE {scope}"), [key])?)
     }
 
     /// Advance a message's status if the state machine allows it. Returns the
@@ -1302,6 +1412,110 @@ mod tests {
         // Corrupt rows are reported, not mis-read.
         db.conn.execute("UPDATE messages SET status = 42 WHERE id = ?1", [[2u8; 16]]).unwrap();
         assert!(matches!(db.message(&[2; 16]), Err(StoreError::Corrupt(_))));
+    }
+
+    /// A message with a 4-byte counter id, for long conversations.
+    fn numbered(n: u32, contact: ContactId, sent_at_ms: u64) -> MessageRow {
+        let mut id = [0; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        MessageRow { id, ..msg(0, contact, n.is_multiple_of(2), sent_at_ms) }
+    }
+
+    #[test]
+    fn pages_cover_a_conversation_without_gaps_or_repeats() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        // 25 messages, three per millisecond: ties are broken by id (§5.3).
+        for n in 0..25u32 {
+            db.insert_message(&numbered(n, a, u64::from(n / 3))).unwrap();
+        }
+        db.insert_message(&numbered(99, b, 5)).unwrap();
+        let all: Vec<_> = db.messages(a).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(all.len(), 25);
+
+        // Newest page, then older pages from the oldest message held.
+        let mut pages = vec![db.messages_before(a, None, 10).unwrap()];
+        loop {
+            let first = &pages.last().unwrap()[0];
+            let older = db.messages_before(a, Some((first.sent_at_ms, first.id)), 10).unwrap();
+            if older.is_empty() {
+                break;
+            }
+            pages.push(older);
+        }
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [10, 10, 5]);
+        let paged: Vec<_> = pages.iter().rev().flatten().map(|m| m.id).collect();
+        assert_eq!(paged, all, "pages must join up in display order");
+
+        // From a message to the newest, inclusive; the newest win past the limit.
+        let m = db.message(&all[20]).unwrap().unwrap();
+        let from: Vec<_> = db.messages_from(a, (m.sent_at_ms, m.id), 100).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(from, all[20..]);
+        let capped: Vec<_> = db.messages_from(a, (m.sent_at_ms, m.id), 2).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(capped, all[23..]);
+
+        assert_eq!(db.first_incoming(a).unwrap().unwrap().id, all[1], "message 0 is ours");
+        assert!(db.first_incoming(contact(&db, 3)).unwrap().is_none());
+    }
+
+    #[test]
+    fn pages_are_index_range_scans() {
+        // The point of paging (P11-a): no full scan and no sort of the history.
+        let s = store();
+        let db = s.db();
+        for (scope, bound) in [
+            ("contact_id = 1 AND group_ref IS NULL", ""),
+            ("contact_id = 1 AND group_ref IS NULL", "AND (sent_at_ms, id) < (5, x'00')"),
+            ("group_ref = 1", "AND (sent_at_ms, id) >= (5, x'00')"),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT {MESSAGE_COLS} FROM messages WHERE {scope} {bound} ORDER BY sent_at_ms DESC, id DESC LIMIT 10"
+            );
+            let mut stmt = db.conn.prepare(&sql).unwrap();
+            let plan: Vec<String> = stmt.query_map([], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+            let plan = plan.join(" | ");
+            assert!(plan.contains("USING INDEX messages_by_"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn failed_messages_requeue_and_deletes_take_their_traces() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        // Ours and failed: back to Queued once; nothing else moves.
+        db.insert_message(&msg(1, a, true, 100)).unwrap();
+        assert!(!db.requeue_failed(&[1; 16]).unwrap(), "queued, not failed");
+        db.advance_status(&[1; 16], a, DeliveryStatus::Failed).unwrap();
+        assert!(db.requeue_failed(&[1; 16]).unwrap());
+        assert_eq!(db.message(&[1; 16]).unwrap().unwrap().status, DeliveryStatus::Queued);
+        db.insert_message(&msg(2, a, false, 200)).unwrap();
+        db.conn.execute("UPDATE messages SET status = ?2 WHERE id = ?1", params![[2u8; 16], DeliveryStatus::Failed.code()]).unwrap();
+        assert!(!db.requeue_failed(&[2; 16]).unwrap(), "incoming is never requeued");
+
+        // One message: its unsent envelope, owed receipt and media go too.
+        db.push_outbox(a, Some(&[1; 16]), b"env", 10).unwrap();
+        db.push_outbox(a, None, b"intro", 10).unwrap();
+        db.add_pending_receipt(a, &[2; 16], ReceiptKind::Read).unwrap();
+        db.insert_media(&[1; 16], TransferState::Done).unwrap();
+        assert!(db.delete_message(&[1; 16]).unwrap());
+        assert!(!db.delete_message(&[1; 16]).unwrap(), "already gone");
+        assert!(db.media(&[1; 16]).unwrap().is_none());
+        assert_eq!(db.outbox_len().unwrap(), 1, "the intro, which carries no message, stays");
+
+        // A whole chat: only that contact's 1:1 messages.
+        db.insert_message(&msg(3, a, true, 300)).unwrap();
+        db.insert_message(&msg(4, b, true, 300)).unwrap();
+        assert_eq!(db.delete_conversation(a).unwrap(), 2);
+        let receipts: i64 = db.conn.query_row("SELECT count(*) FROM pending_receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(receipts, 0);
+        assert!(db.messages(a).unwrap().is_empty());
+        assert_eq!(db.messages(b).unwrap().len(), 1);
+        assert!(db.contact(a).unwrap().is_some(), "the contact stays");
     }
 
     #[test]

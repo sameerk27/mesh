@@ -61,3 +61,59 @@ Measure how many routers do UPnP while you test (BUILD_PLAN.md risks): note "Rea
 | Everyone using your phone node | Sees your home IP (said on the setup and helper screens); never your DK or IK: the node has its own key in `<data>/node/node.key`. |
 | Stranger with your card | Can still deposit (sealed sender), but can't register on or relay through a `friends` node. |
 | Someone who captured an admin request | Can't replay it: per-admin timestamps only go up, and are stored. |
+
+## 4. Wi-Fi lock with the screen off (P11-c, finding A3)
+
+**Question.** Does the Wi-Fi lock a phone node holds keep inbound connections alive with the screen off? On Android 10+ the node takes `WIFI_MODE_FULL_LOW_LATENCY`, which as we understand it only takes effect with the app in front and the screen on. `WIFI_MODE_FULL_HIGH_PERF` is the older mode, deprecated in Android 10; we understand it stops working on Android 14. Neither point is confirmed, so we measure.
+
+**You need:**
+- Two phones with the debug build: one on Android 10–13, one on Android 14 or later.
+- A laptop on the same Wi-Fi.
+- USB debugging on.
+
+Run each phone through the three modes, 30 minutes each, screen off.
+
+**Steps (per phone, per mode):**
+
+1. Set the mode: `LOW_LATENCY`, `HIGH_PERF` or `NONE`. A missing or unknown value means the default: `LOW_LATENCY` on Android 10+, `HIGH_PERF` before.
+
+   ```bash
+   adb shell run-as org.mesh.android.debug sh -c 'echo HIGH_PERF > files/wifi_lock'
+   ```
+
+2. Make it a dedicated node (onboarding → "Spare phone? Use this phone as a node") or restart its node: Stop being a node, then set it up again. The mode is read when the node starts.
+
+3. Check which lock it took. Expected: `node locks held: wake lock, Wi-Fi lock HIGH_PERF`.
+
+   ```bash
+   adb logcat -s MeshLocks
+   ```
+
+4. Note the phone's Wi-Fi address and node port. Tap "Code for older Mesh apps" and read the `/ip4/<address>/tcp/<port>` part, usually port 4001.
+
+5. Plug the phone into the charger, turn the screen off, and leave it.
+
+6. From the laptop, try a TCP connection every 30 seconds for 30 minutes. Replace `<PHONE_IP>` and `<PORT>`.
+
+   ```bash
+   for i in $(seq 1 60); do printf '%s ' "$(date +%T)"; nc -z -w 5 <PHONE_IP> <PORT> && echo ok || echo FAIL; sleep 30; done | tee wifi-lock-<phone>-<mode>.log
+   ```
+
+7. Count the failures.
+
+   ```bash
+   grep -c FAIL wifi-lock-<phone>-<mode>.log
+   ```
+
+**Results** (fill in):
+
+| Phone (model, Android version) | Mode | Failed probes (of 60) | Notes |
+|---|---|---|---|
+| [TBC] | LOW_LATENCY | [TBC] | |
+| [TBC] | HIGH_PERF | [TBC] | |
+| [TBC] | NONE | [TBC] | |
+| [TBC] | LOW_LATENCY | [TBC] | |
+| [TBC] | HIGH_PERF | [TBC] | |
+| [TBC] | NONE | [TBC] | |
+
+**Then:** `Locks` (`android/app/src/main/java/org/mesh/android/core/PhoneNode.kt`) defaults to whichever mode had the fewest failures on each API level. If no mode helps on Android 14+, the node setup screen should say so: keep the screen on, or rely on a relay.

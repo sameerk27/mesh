@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
+import org.mesh.android.core.userMessage
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Push
 import org.mesh.android.ui.components.BackButton
@@ -57,6 +58,7 @@ import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.components.timeLabel
+import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 
@@ -205,7 +207,10 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
                 "Notifications say only how many messages arrived, without names or text. " +
                     "With previews on, the lock screen still hides them until you unlock.",
                 hide,
-            ) { repo.settings.setHidePreviews(it) }
+            ) {
+                repo.settings.setHidePreviews(it)
+                if (it) repo.notifier.hideShown()
+            }
         }
 
         // ───── Screen 14: privacy and backup (P7) ─────
@@ -222,6 +227,7 @@ private fun RotateDeviceKeyDialog(repo: MeshRepository, onDone: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val confirm = LocalConfirmUser.current
     AlertDialog(
         onDismissRequest = { if (!working) onDone() },
         title = { Text("Get a new network ID?") },
@@ -235,14 +241,17 @@ private fun RotateDeviceKeyDialog(repo: MeshRepository, onDone: () -> Unit) {
             TextButton(
                 enabled = !working,
                 onClick = {
-                    working = true
-                    scope.launch {
-                        runCatching { repo.rotateDeviceKey() }
-                            .onSuccess { onDone() }
-                            .onFailure {
-                                error = it.message ?: "Couldn't get a new network ID"
-                                working = false
-                            }
+                    // A new ID changes how contacts reach us: confirm it's the owner (A10).
+                    confirm("Get a new network ID") {
+                        working = true
+                        scope.launch {
+                            runCatching { repo.rotateDeviceKey() }
+                                .onSuccess { onDone() }
+                                .onFailure {
+                                    error = it.userMessage()
+                                    working = false
+                                }
+                        }
                     }
                 },
             ) { Text(if (working) "Reconnecting…" else "Get new ID") }

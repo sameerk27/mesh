@@ -42,7 +42,9 @@ impl From<CoreError> for MeshError {
         match e {
             CoreError::NoIdentity => Self::NoIdentity { msg },
             CoreError::NoMailboxNode => Self::NoNode { msg },
-            CoreError::NoSuchContact | CoreError::NoSuchGroup | CoreError::NoSuchMember => Self::NotFound { msg },
+            CoreError::NoSuchContact | CoreError::NoSuchGroup | CoreError::NoSuchMember | CoreError::NoSuchMessage => {
+                Self::NotFound { msg }
+            }
             CoreError::Store(_) | CoreError::Io(_) => Self::Storage { msg },
             CoreError::NotMedia => Self::NotFound { msg },
             CoreError::Net(_) => Self::Network { msg },
@@ -61,6 +63,7 @@ impl From<CoreError> for MeshError {
             | CoreError::GroupFull
             | CoreError::GroupNameTooLong
             | CoreError::GroupEmpty
+            | CoreError::CannotRetry(_)
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },
         }
@@ -199,8 +202,9 @@ pub struct MediaItem {
     pub width: u32,
     pub height: u32,
     pub duration_ms: u32,
-    /// ≤ 8 KiB WebP; may be empty.
-    pub thumbnail: Vec<u8>,
+    /// A ≤ 8 KiB WebP preview exists; fetch it with `MeshClient::thumbnail`
+    /// (P11-a: lists don't carry the bytes, so a reload stays cheap).
+    pub has_thumbnail: bool,
     /// Incoming: tap-to-download state. Outgoing: always `Done`.
     pub download: TransferStatus,
     /// Outgoing: copy to the recipient's mailbox, when one was needed.
@@ -252,7 +256,7 @@ impl From<&MessageView> for MessageItem {
                     width: x.width,
                     height: x.height,
                     duration_ms: x.duration_ms,
-                    thumbnail: x.thumbnail.clone(),
+                    has_thumbnail: !x.thumbnail.is_empty(),
                     download: st.download.into(),
                     upload: st.upload.into(),
                     have_bytes: st.have_bytes,

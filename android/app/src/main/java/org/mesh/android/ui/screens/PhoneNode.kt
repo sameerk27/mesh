@@ -50,6 +50,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
+import androidx.compose.ui.text.style.TextAlign
+import org.mesh.android.ui.LocalConfirmUser
 import kotlinx.coroutines.launch
 import org.mesh.android.core.BatteryExemption
 import org.mesh.android.core.MeshRepository
@@ -134,6 +136,16 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
     var exempt by remember { mutableStateOf(BatteryExemption.granted(context)) }
     var confirmStop by remember { mutableStateOf(false) }
     var showOld by remember { mutableStateOf(false) }
+    // D20: the pairing code makes whoever scans it first this node's admin,
+    // even from a photo. Show it only on request, and only for a while.
+    var showPairing by remember { mutableStateOf(false) }
+    LaunchedEffect(showPairing) {
+        if (showPairing) {
+            delay(PAIRING_SHOWN_MS)
+            showPairing = false
+        }
+    }
+    val confirm = LocalConfirmUser.current
     LifecycleResumeEffect(Unit) {
         exempt = BatteryExemption.granted(context)
         onPauseOrDispose { }
@@ -170,7 +182,21 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
             n == null -> Text("Starting…", color = Mesh.Muted, fontSize = 15.sp)
             else -> {
                 val pairing = n.pairingCode
-                if (pairing != null) {
+                if (pairing != null && !showPairing) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Mesh.Surface)
+                            .border(1.dp, Mesh.Line, RoundedCornerShape(20.dp)).padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Not paired yet", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Text(
+                            "Whoever scans the pairing code first manages this node. Show it only when your own phone is ready to scan.",
+                            fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp, textAlign = TextAlign.Center,
+                        )
+                        PrimaryButton("Show pairing code", { showPairing = true }, height = 48.dp)
+                    }
+                } else if (pairing != null) {
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Mesh.Surface)
                             .border(1.dp, Mesh.Line, RoundedCornerShape(20.dp)).padding(20.dp),
@@ -181,9 +207,10 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
                         QrCode(pairing, Modifier.size(240.dp), description = "Pairing code for this node")
                         Text(
                             "On your everyday phone: Network → Scan a node's QR code. The code works once; " +
-                                "after that, only paired phones can manage this node.",
+                                "after that, only paired phones can manage this node. It hides again after 5 minutes.",
                             fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
                         )
+                        TextButton(onClick = { showPairing = false }) { Text("Hide code", color = Mesh.TealDark) }
                     }
                 } else {
                     Notice(Mesh.TealTint, Mesh.TealDark) {
@@ -210,7 +237,8 @@ fun NodeStatusScreen(repo: MeshRepository, nav: NavHostController) {
             Icon(Icons.Outlined.Info, contentDescription = null)
             Text(HOME_IP_NOTE, fontSize = 12.sp, lineHeight = 17.sp)
         }
-        SecondaryButton("Stop being a node", { confirmStop = true })
+        // D21: anyone holding the spare phone could stop it; ask for its screen lock.
+        SecondaryButton("Stop being a node", { confirm("Stop this phone being a node") { confirmStop = true } })
     }
     if (confirmStop) {
         AlertDialog(
@@ -327,7 +355,10 @@ fun HelperOfferDialog(repo: MeshRepository) {
             TextButton(onClick = {
                 done()
                 repo.setHelper(true)
-                if (!BatteryExemption.granted(context)) BatteryExemption.request(context)
+                if (!BatteryExemption.granted(context)) {
+                    repo.lock.leavingOnPurpose()
+                    BatteryExemption.request(context)
+                }
             }) { Text("Help", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = { TextButton(onClick = ::done) { Text("Not now", color = Mesh.Muted) } },
@@ -355,7 +386,11 @@ fun HelperSettings(repo: MeshRepository) {
             checked = on,
             onCheckedChange = {
                 repo.setHelper(it)
-                if (it && !BatteryExemption.granted(context)) BatteryExemption.request(context)
+                if (it && !BatteryExemption.granted(context)) {
+                    // The system screen is ours to come back from: don't trip the app lock.
+                    repo.lock.leavingOnPurpose()
+                    BatteryExemption.request(context)
+                }
             },
             colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
         )
@@ -383,6 +418,16 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmUnpair by remember { mutableStateOf(false) }
+    var confirmOpen by remember { mutableStateOf(false) }
+    fun setScope(i: NodeInfo, open: Boolean) {
+        busy = true
+        scope.launch {
+            runCatching { repo.io { setPairedNodeScope(node.id, if (open) NodeScope.OPEN else NodeScope.FRIENDS) } }
+                .onSuccess { info = i.copy(scope = if (open) NodeScope.OPEN else NodeScope.FRIENDS) }
+                .onFailure { error = it.userMessage() }
+            busy = false
+        }
+    }
     PollWhileVisible(node.id, periodMs = 4_000) {
         attempt { repo.io { pairedNodeInfo(node.id) } }
             .onSuccess { info = it; error = null }
@@ -404,15 +449,8 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
                             }
                             Switch(
                                 checked = i.scope == NodeScope.OPEN, enabled = !busy,
-                                onCheckedChange = { open ->
-                                    busy = true
-                                    scope.launch {
-                                        runCatching { repo.io { setPairedNodeScope(node.id, if (open) NodeScope.OPEN else NodeScope.FRIENDS) } }
-                                            .onSuccess { info = i.copy(scope = if (open) NodeScope.OPEN else NodeScope.FRIENDS) }
-                                            .onFailure { error = it.userMessage() }
-                                        busy = false
-                                    }
-                                },
+                                // Opening it exposes your home address to strangers: ask first.
+                                onCheckedChange = { open -> if (open) confirmOpen = true else setScope(i, false) },
                                 colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
                             )
                         }
@@ -426,6 +464,25 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
         confirmButton = { TextButton(onClick = onClose) { Text("Done", color = Mesh.TealDark) } },
         dismissButton = { TextButton(onClick = { confirmUnpair = true }) { Text("Unpair", color = Mesh.Red) } },
     )
+    if (confirmOpen) {
+        AlertDialog(
+            onDismissRequest = { confirmOpen = false },
+            title = { Text("Open your node to anyone?") },
+            text = {
+                Text(
+                    "Anyone on the Mesh network can then keep a mailbox and relay through it, not just your contacts. " +
+                        "They see your home internet address, and their mail uses its storage.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmOpen = false
+                    info?.let { setScope(it, true) }
+                }) { Text("Open to anyone", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmOpen = false }) { Text("Cancel", color = Mesh.Muted) } },
+        )
+    }
     if (confirmUnpair) {
         AlertDialog(
             onDismissRequest = { confirmUnpair = false },
@@ -435,9 +492,10 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
                 TextButton(onClick = {
                     confirmUnpair = false
                     scope.launch {
-                        runCatching { repo.io { unpairNode(node.id) } }.onFailure { error = it.userMessage() }
-                        repo.refresh()
-                        onClose()
+                        // Stay open on failure, so the error is seen; it closes once unpaired.
+                        runCatching { repo.io { unpairNode(node.id) } }
+                            .onSuccess { repo.refresh(); onClose() }
+                            .onFailure { error = it.userMessage() }
                     }
                 }) { Text("Unpair", color = Mesh.Red) }
             },
@@ -445,3 +503,6 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
         )
     }
 }
+
+/** How long the pairing code stays on screen once shown (D20). */
+private const val PAIRING_SHOWN_MS = 5 * 60_000L

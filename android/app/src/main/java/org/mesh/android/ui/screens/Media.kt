@@ -63,10 +63,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import android.util.LruCache
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem as PlayerItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -135,13 +141,28 @@ private const val MAX_DECLARED_SIDE = 1 shl 15
 private const val THUMB_MAX_SIDE = 512
 private const val VIEWER_MAX_SIDE = 4096
 
-/** Decoded off the main thread, once per message (reloads hand us new arrays). */
+/**
+ * Decoded thumbnails by message id. Lists don't carry the bytes any more
+ * (P11-a), so each is fetched once and kept while it is likely to scroll
+ * back into view. At most 512 px a side, so 16 MiB holds a few dozen.
+ */
+private val thumbnails = object : LruCache<String, ImageBitmap>(16 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+}
+
+/** Fetched and decoded off the main thread, once per message. */
 @Composable
-private fun rememberThumbnail(id: String, bytes: ByteArray): ImageBitmap? {
-    val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(null, id, bytes.size) {
-        if (bytes.isNotEmpty()) value = withContext(Dispatchers.Default) {
-            runCatching { decodeUntrusted(THUMB_MAX_SIDE) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }?.asImageBitmap() }.getOrNull()
-        }
+private fun rememberThumbnail(id: String, has: Boolean): ImageBitmap? {
+    val context = LocalContext.current
+    val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(thumbnails.get(id), id, has) {
+        if (!has || value != null) return@produceState
+        val repo = (context.applicationContext as org.mesh.android.MeshApp).readyRepo() ?: return@produceState
+        value = runCatching {
+            val bytes = repo.io { thumbnail(id) }
+            withContext(Dispatchers.Default) {
+                decodeUntrusted(THUMB_MAX_SIDE) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }?.asImageBitmap()
+            }
+        }.getOrNull()?.also { thumbnails.put(id, it) }
     }
     return bitmap
 }
@@ -161,7 +182,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
         TransferStatus.IDLE, TransferStatus.FAILED -> onDownload
         TransferStatus.PENDING -> ({})
     }
-    val thumb = rememberThumbnail(m.id, media.thumbnail)
+    val thumb = rememberThumbnail(m.id, media.hasThumbnail)
 
     if (!media.isImage && !media.isVideo) {
         Row(
@@ -319,7 +340,7 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
                 }
                 Text(
                     when (pending.kind) {
-                        MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px."
+                        MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
                         MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
                         MediaKind.FILE -> "Files are sent as they are, up to 25 MB."
                     },
@@ -346,11 +367,9 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
 fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: Long, messageId: String) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // A negative id is a group (see Routes.groupMedia).
-    val messages by rememberLoad(repo, contactId) {
-        if (contactId < 0) groupMessages(-contactId) else messages(contactId)
-    }
-    val m = messages?.getOrNull()?.find { it.id == messageId }
+    // Just this message (P11-a), not the whole chat around it.
+    val loaded by rememberLoad(repo, messageId) { message(messageId) }
+    val m = loaded?.getOrNull()
     val media = m?.media
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -366,6 +385,8 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
     val ext = media?.mime?.let(::extensionFor)
     DisposableEffect(ext) { onDispose { if (ext != null) repo.closeMedia(messageId, ext) } }
     DarkSystemBars()
+    // The viewer stays composed under the app lock: a video must stop there (A2).
+    val locked by repo.lock.locked.collectAsState()
 
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(media?.mime ?: "application/octet-stream")) { uri ->
         val f = file
@@ -386,7 +407,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
                 }
             }
             media?.mime?.startsWith("image/") == true -> ZoomableImage(f)
-            media?.mime?.startsWith("video/") == true -> VideoPlayer(f)
+            media?.mime?.startsWith("video/") == true -> VideoPlayer(f, paused = locked)
             else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
                 Text("${media?.mime} · ${sizeLabel(media?.size?.toLong() ?: 0)}", color = Color.White)
@@ -435,17 +456,36 @@ private fun ZoomableImage(file: File) {
     }
 }
 
+/**
+ * Plays a decrypted video. It stops when Mesh leaves the screen or the app
+ * lock covers it ([paused]): a private video must not carry on playing in
+ * the background (A2). It takes audio focus like any media player and
+ * pauses when headphones are unplugged. Playing again is the user's tap.
+ */
 @Composable
-private fun VideoPlayer(file: File) {
+private fun VideoPlayer(file: File, paused: Boolean) {
     val context = LocalContext.current
     val player = remember(file) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(PlayerItem.fromUri(Uri.fromFile(file)))
-            prepare()
-            playWhenReady = true
-        }
+        ExoPlayer.Builder(context)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                /* handleAudioFocus = */ true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .build().apply {
+                setMediaItem(PlayerItem.fromUri(Uri.fromFile(file)))
+                prepare()
+                playWhenReady = !paused
+            }
     }
     DisposableEffect(player) { onDispose { player.release() } }
+    LaunchedEffect(player, paused) { if (paused) player.pause() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(player, lifecycle) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) player.pause() }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     AndroidView(
         factory = { PlayerView(it).apply { this.player = player } },
         modifier = Modifier.fillMaxSize().navigationBarsPadding(),

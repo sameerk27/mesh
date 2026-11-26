@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -53,6 +54,12 @@ class MeshRepository(context: Context) : EventListener {
 
     private val _me = MutableStateFlow<MyIdentity?>(null)
 
+    private val _uiVisible = MutableStateFlow(false)
+    /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
+    var uiVisible: Boolean
+        get() = _uiVisible.value
+        set(v) { _uiVisible.value = v }
+
     // Also before `client`: callbacks use them, and if one of these threw
     // after the core opened, nothing would close it before a start-up retry
     // opened a second core on the same database.
@@ -90,8 +97,6 @@ class MeshRepository(context: Context) : EventListener {
 
     private var poller: Job? = null
 
-    /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
-    @Volatile var uiVisible = false
 
     /** The conversation on screen, if any: no notifications for it. */
     @Volatile private var openChat: Long? = null
@@ -343,8 +348,11 @@ class MeshRepository(context: Context) : EventListener {
                 startBackoffMs = START_RETRY_MIN_MS
                 online = true
                 if (poller?.isActive != true) {
+                    // Only while a screen shows it (A8): always-connected mode
+                    // otherwise asked the core every 4 s with nobody looking.
                     poller = scope.launch {
                         while (isActive) {
+                            _uiVisible.first { it }
                             _connection.value = runCatching { client.connection() }.getOrNull()
                             delay(4_000)
                         }

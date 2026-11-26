@@ -136,7 +136,9 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                         else -> ScanResult.Failed("That code belongs to someone else, not this contact. Nothing was changed.")
                     }
                     ScanMode.CONTACT -> when {
-                        isContact -> ScanResult.Added(repo.io { addContact(code, true) })
+                        // Added unverified: a QR code can be photographed and sent on, so
+                        // the sheet asks whether this was in person (A6, D15).
+                        isContact -> ScanResult.Added(repo.io { addContact(code, false) })
                         else -> ScanResult.Failed("That is a node code. To add a node, scan it from Network.")
                     }
                 }
@@ -175,13 +177,33 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                 Viewfinder(Modifier.size(248.dp))
                 if (busy) CircularProgressIndicator(color = Mesh.ScanAccent)
             }
-            result?.let { ResultSheet(it, mode, nav) { result = null } }
+            result?.let { r ->
+                ResultSheet(
+                    r, mode, nav,
+                    onRetry = { result = null },
+                    onInPerson = { c ->
+                        scope.launch {
+                            result = runCatching {
+                                repo.io { setVerified(c.id, true) }
+                                ScanResult.Added(repo.io { contact(c.id) })
+                            }.getOrElse { ScanResult.Failed(it.userMessage()) }
+                            repo.refresh()
+                        }
+                    },
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun ResultSheet(r: ScanResult, mode: ScanMode, nav: NavHostController, onRetry: () -> Unit) {
+private fun ResultSheet(
+    r: ScanResult,
+    mode: ScanMode,
+    nav: NavHostController,
+    onRetry: () -> Unit,
+    onInPerson: (ContactItem) -> Unit,
+) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Mesh.Surface)
             .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp),
@@ -202,11 +224,20 @@ private fun ResultSheet(r: ScanResult, mode: ScanMode, nav: NavHostController, o
                     )
                 }
                 Text(
-                    if (r is ScanResult.Verified) "Codes match. ${c.displayName} is now marked as verified."
-                    else "Scanned in person, so ${c.displayName} is marked as verified automatically. Show them your code next so they can add you too.",
+                    when {
+                        r is ScanResult.Verified -> "Codes match. ${c.displayName} is now marked as verified."
+                        c.verified -> "${c.displayName} is marked as verified. Show them your code next so they can add you too."
+                        else -> "Did you scan this from ${c.displayName}'s phone, in person? A code someone sent you as a photo " +
+                            "or screenshot doesn't prove who made it."
+                    },
                     fontSize = 14.sp, lineHeight = 21.sp, color = Mesh.Ink2,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (r is ScanResult.Added && !c.verified) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SecondaryButton("Yes, in person", { onInPerson(c) }, Modifier.weight(1f))
+                        SecondaryButton("No, leave unverified", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
+                    }
+                } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (mode == ScanMode.VERIFY) {
                         PrimaryButton("Done", { nav.popBackStack() }, Modifier.weight(1f), height = 52.dp)
                     } else {

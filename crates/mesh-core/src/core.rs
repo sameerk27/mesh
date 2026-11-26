@@ -22,7 +22,7 @@ use mesh_proto::{
     availability, card_features, payload::Body, receipt::Kind,
 };
 use mesh_store::{
-    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, MessageId,
+    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, MessageCursor, MessageId,
     MessageKind, MessageRow, NewContact, NodeKind, NodeRow, OutboxRow, ReceiptKind, SessionRow, Store,
     TransferState,
 };
@@ -258,6 +258,16 @@ pub type AllowEntry = ([u8; 32], Option<[u8; 32]>);
 /// Up to three enabled nodes for a card (§7.6.6): always-on nodes first
 /// (so there is at least one when we know one), then the rest; within
 /// each group the best observed uptime first.
+/// Where message `id` sits in its conversation, if `belongs` says it is
+/// in the one being paged: a cursor from another chat would page that chat's
+/// timestamps into this one.
+pub(crate) fn cursor(db: &Db<'_>, id: &MessageId, belongs: impl Fn(&MessageRow) -> bool) -> Result<MessageCursor> {
+    match db.message(id)? {
+        Some(m) if belongs(&m) => Ok((m.sent_at_ms, m.id)),
+        _ => Err(CoreError::NoSuchMessage),
+    }
+}
+
 pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
     let mut nodes: Vec<NodeRow> = nodes.into_iter().filter(|n| n.enabled).collect();
     nodes.sort_by(|a, b| {
@@ -1190,6 +1200,30 @@ impl MeshCore {
         Ok(())
     }
 
+    /// Unblock a contact (P11-d, D19): back to Accepted, and they get our
+    /// current card. Blocking rotated our locator secret (§6.3) and retired
+    /// their inboxes, so the card carries the new secret and fresh inboxes;
+    /// without it they could neither find us nor reach our mailbox.
+    pub fn unblock_contact(&self, id: ContactId) -> Result<()> {
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            store.write(|db| {
+                let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+                if c.state != ContactState::Blocked {
+                    return Ok(());
+                }
+                db.set_contact_state(id, ContactState::Accepted)?;
+                let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+                let card = me.make_card(db, Some(id))?;
+                enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+            })?;
+        }
+        self.wake();
+        Ok(())
+    }
+
     /// Rotate our fallback key now (normally weekly, from housekeeping, §5.2).
     pub fn rotate_fallback_key_now(&self) -> Result<()> {
         self.inner.rotate_fallback_key(true).map(|_| ())
@@ -1266,6 +1300,76 @@ impl MeshCore {
         Ok(id)
     }
 
+    /// Send a failed message again (P11-d). Same message id and time, so
+    /// a contact who did get the first copy keeps one: they drop the second
+    /// by id. The old envelope left the outbox when it failed, so this seals
+    /// a new one. Media goes out as its manifest again; the encrypted chunks
+    /// are still in the store for the contact to fetch.
+    pub fn resend(&self, id: &MessageId) -> Result<()> {
+        // A group message goes again to the members it failed for.
+        let group = self.inner.lock().store.db().message(id)?.ok_or(CoreError::NoSuchMessage)?.group;
+        if let Some(g) = group {
+            return self.resend_group(g, id);
+        }
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            let contact = store.write(|db| {
+                let m = db.message(id)?.ok_or(CoreError::NoSuchMessage)?;
+                if m.group.is_some() {
+                    return Err(CoreError::CannotRetry("not a one-to-one message"));
+                }
+                if !m.outgoing || m.status != DeliveryStatus::Failed {
+                    return Err(CoreError::CannotRetry("only a message that failed to send can be sent again"));
+                }
+                let contact = m.contact_id.ok_or(CoreError::NoSuchContact)?;
+                let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+                check_direct(&c)?;
+                let body = match m.kind {
+                    MessageKind::Text => Body::Text(Text {
+                        body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))?,
+                    }),
+                    MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
+                    MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
+                };
+                let p = Payload {
+                    message_id: id.to_vec(),
+                    sent_at_ms: m.sent_at_ms,
+                    reply_to: m.reply_to.map(|r| r.to_vec()),
+                    group: None,
+                    body: Some(body),
+                    padding: Vec::new(),
+                };
+                db.requeue_failed(id)?;
+                enqueue(db, me, &c, p, Some(id))?;
+                Ok(contact)
+            })?;
+            // Under the lock, before the outbox worker can move it on.
+            self.emit(Event::Status { id: *id, contact, status: DeliveryStatus::Queued });
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Delete a message on this phone only (P11-d, D18). A copy not sent
+    /// yet is not sent. The contact keeps theirs; nothing tells them.
+    pub fn delete_message(&self, id: &MessageId) -> Result<()> {
+        if self.inner.lock().store.write(|db| db.delete_message(id))? {
+            Ok(())
+        } else {
+            Err(CoreError::NoSuchMessage)
+        }
+    }
+
+    /// Delete a 1:1 conversation on this phone only; the contact stays.
+    pub fn delete_chat(&self, contact: ContactId) -> Result<usize> {
+        self.inner.lock().store.write(|db| {
+            db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+            Ok::<_, CoreError>(db.delete_conversation(contact)?)
+        })
+    }
+
     /// Mark incoming messages up to `up_to` read and send a read receipt.
     pub fn mark_read(&self, contact: ContactId, up_to: MessageId) -> Result<()> {
         self.inner.lock().store.write(|db| {
@@ -1287,6 +1391,31 @@ impl MeshCore {
         let st = self.inner.lock();
         let db = st.store.db();
         db.messages(contact)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// A page of a conversation (P11-a): at most `limit` messages older than
+    /// `before`, or the newest without it. Display order.
+    pub fn messages_page(&self, contact: ContactId, before: Option<&MessageId>, limit: u32) -> Result<Vec<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let at = before.map(|id| cursor(&db, id, |m| m.group.is_none() && m.contact_id == Some(contact))).transpose()?;
+        db.messages_before(contact, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// A conversation from `from` (inclusive) to its newest message, at most
+    /// `limit` (the newest win). The app reloads what it shows with this.
+    pub fn messages_from(&self, contact: ContactId, from: &MessageId, limit: u32) -> Result<Vec<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let at = cursor(&db, from, |m| m.group.is_none() && m.contact_id == Some(contact))?;
+        db.messages_from(contact, at, limit)?.into_iter().map(|r| crate::media::view(&db, r)).collect()
+    }
+
+    /// The first message a contact sent us (contact info, screen 12).
+    pub fn first_incoming(&self, contact: ContactId) -> Result<Option<MessageView>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        db.first_incoming(contact)?.map(|r| crate::media::view(&db, r)).transpose()
     }
 
     pub fn message(&self, id: &MessageId) -> Result<Option<MessageView>> {

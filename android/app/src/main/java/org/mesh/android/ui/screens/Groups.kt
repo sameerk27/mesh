@@ -75,6 +75,8 @@ import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
+import org.mesh.android.ui.LoadOlderNearTop
+import org.mesh.android.ui.rememberChatWindow
 import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
@@ -317,7 +319,12 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
 fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
     val scope = rememberCoroutineScope()
     val group by rememberLoad(repo, groupId) { group(groupId) }
-    val messages by rememberLoad(repo, groupId) { groupMessages(groupId) }
+    // Paged (P11-a), like a 1:1 chat.
+    val window = rememberChatWindow(
+        repo, groupId,
+        page = { before, limit -> groupMessagesPage(groupId, before, limit) },
+        from = { fromId, limit -> groupMessagesFrom(groupId, fromId, limit) },
+    )
     val net by repo.net.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
     val transfers by repo.transfers.collectAsState()
@@ -335,7 +342,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         }
     }
     var info by remember { mutableStateOf<String?>(null) }
-    val list = messages?.getOrNull().orEmpty()
+    var deleting by remember { mutableStateOf<MessageItem?>(null) }
+    val list = window.messages
     val g = group?.getOrNull()
     val listState = rememberLazyListState()
     val canSend = g?.status == GroupStatus.JOINED
@@ -346,12 +354,15 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         if (canSee && list.any { !it.outgoing && !it.isSystem && it.status != MessageStatus.READ }) {
             runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
         }
-        // Follow new messages only from the bottom (the list is reversed: item 0),
-        // or for our own: someone reading older history stays where they are.
+    }
+    // Follow new messages only from the bottom (the list is reversed: item 0),
+    // or for our own. Keyed on the newest message: older pages must not scroll.
+    LaunchedEffect(list.lastOrNull()?.id) {
         if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
             listState.animateScrollToItem(0)
         }
     }
+    LoadOlderNearTop(window, listState)
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
 
     fun send() {
@@ -426,11 +437,13 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                             onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
                             sender = if (sameAuthor) null else (m.senderName ?: "Someone"),
                             onInfo = if (m.outgoing) ({ info = m.id }) else null,
+                            // "Send again" is in the info sheet: it can fail for some members only.
+                            onDelete = { deleting = m },
                         )
                     }
                 }
             }
-            if (messages != null && list.isEmpty()) {
+            if (window.loaded && list.isEmpty()) {
                 item {
                     Text(
                         "Group messages are end-to-end encrypted. Only members can read them.",
@@ -453,6 +466,14 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
             }
         }
         pending?.let { p -> SendMediaDialog(p, g?.name ?: "", onSend = { sendMedia(p, it) }, onDismiss = { pending = null }) }
+        deleting?.let { m ->
+            DeleteMessageDialog("The other members keep theirs.", onDismiss = { deleting = null }, onDelete = {
+                deleting = null
+                scope.launch {
+                    runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
+                }
+            })
+        }
         info?.let { id -> ReceiptsDialog(repo, id) { info = null } }
 
         HorizontalDivider(color = Mesh.Line)
@@ -517,16 +538,39 @@ private fun OutOfSyncBanner() {
 /** Each member's status for one of our messages (§5.5.7). */
 @Composable
 private fun ReceiptsDialog(repo: MeshRepository, messageId: String, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
     val receipts by rememberLoad(repo, messageId) { messageReceipts(messageId) }
+    val list = receipts?.getOrNull().orEmpty()
+    // P11-d: a copy that failed for some members can go again, to them only.
+    // The bubble can't show it: its status is the best any member reached.
+    val failed = list.count { it.status == MessageStatus.FAILED }
+    var sending by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        confirmButton = {
+            Row {
+                if (failed > 0) {
+                    TextButton(enabled = !sending, onClick = {
+                        sending = true
+                        error = null
+                        scope.launch {
+                            runCatching { repo.io { resend(messageId) } }
+                                .onSuccess { repo.refresh() }
+                                .onFailure { error = it.userMessage() }
+                            sending = false
+                        }
+                    }) { Text(if (failed == 1) "Send again to 1 member" else "Send again to $failed members", color = Mesh.TealDark) }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
         title = { Text("Message info") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val list = receipts?.getOrNull().orEmpty()
                 if (receipts != null && list.isEmpty()) Text("No members to show.", color = Mesh.Muted)
                 list.sortedBy { it.displayName.lowercase() }.forEach { ReceiptRow(it) }
+                error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
             }
         },
     )
@@ -561,6 +605,7 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
     var error by remember { mutableStateOf<String?>(null) }
     var renaming by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
     var acting by remember { mutableStateOf<GroupMemberItem?>(null) }
     var removing by remember { mutableStateOf<GroupMemberItem?>(null) }
     val g = group?.getOrNull() ?: return
@@ -602,9 +647,26 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
             }
             error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
         }
-        if (joined) {
-            SecondaryButton("Leave group", onClick = { confirmLeave = true }, danger = true, modifier = Modifier.padding(20.dp))
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // P11-d, D18: this phone only; the group and its members stay.
+            SecondaryButton("Delete chat", onClick = { confirmDelete = true }, danger = true)
+            if (joined) SecondaryButton("Leave group", onClick = { confirmLeave = true }, danger = true)
         }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete the messages in ${g.name}?") },
+            text = { Text("They're deleted from this phone only. You stay in the group, and the other members keep theirs.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    act { repo.io { deleteGroupChat(groupId) } }
+                }) { Text("Delete", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
     }
 
     if (renaming) {

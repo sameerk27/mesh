@@ -40,6 +40,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,6 +87,14 @@ import org.mesh.android.ui.screens.ScanScreen
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.MeshClient
+import android.util.Log
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.mesh.ffi.MeshException
+import org.mesh.ffi.MessageItem
 
 object Routes {
     const val ONBOARDING = "onboarding"
@@ -134,6 +143,111 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 }
 
 private const val RELOAD_GAP_MS = 100L
+
+/**
+ * The messages of one conversation that are on hand (P11-a). It starts
+ * with the newest [PAGE] and grows as the user scrolls up ([loadOlder]).
+ * After a core event it reloads only what it holds, from its oldest message
+ * to the newest, so the cost follows what's loaded, not the chat's history.
+ * Before, every event copied the whole conversation, thumbnails included,
+ * across the FFI.
+ */
+class ChatWindow internal constructor(
+    private val repo: MeshRepository,
+    private val page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
+    private val from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
+) {
+    /** Display order, oldest first. */
+    var messages by mutableStateOf<List<MessageItem>>(emptyList())
+        private set
+
+    /** Older messages exist that aren't loaded yet. */
+    var hasOlder by mutableStateOf(false)
+        private set
+
+    /** The first load finished (an empty list then means an empty chat). */
+    var loaded by mutableStateOf(false)
+        private set
+
+    private val lock = Mutex()
+
+    /** Reload what's held; after a core event. */
+    internal suspend fun reload() = lock.withLock {
+        val held = messages
+        val oldest = held.firstOrNull()
+        val next = attempt {
+            if (oldest == null) {
+                repo.io { this.page(null, PAGE.toUInt()) }.also { hasOlder = it.size >= PAGE }
+            } else {
+                try {
+                    repo.io { this.from(oldest.id, WINDOW.toUInt()) }.also { if (it.size >= WINDOW) hasOlder = true }
+                } catch (e: MeshException.NotFound) {
+                    // The oldest message we held is gone (deleted): start again from the newest.
+                    val size = maxOf(PAGE, held.size)
+                    repo.io { this.page(null, size.toUInt()) }.also { hasOlder = it.size >= size }
+                }
+            }
+        }
+        next.onSuccess { messages = it }.onFailure { Log.w("ChatWindow", "reload failed", it) }
+        loaded = true
+    }
+
+    /** The user scrolled near the top: load the page before the oldest held. */
+    suspend fun loadOlder() = lock.withLock {
+        val oldest = messages.firstOrNull() ?: return@withLock
+        if (!hasOlder) return@withLock
+        attempt { repo.io { this.page(oldest.id, PAGE.toUInt()) } }
+            .onSuccess { older ->
+                hasOlder = older.size >= PAGE
+                messages = older + messages
+            }
+            .onFailure { Log.w("ChatWindow", "older page failed", it) }
+    }
+
+    companion object {
+        const val PAGE = 50
+        /** The most a window holds; a reload past it keeps the newest. */
+        const val WINDOW = 5_000
+    }
+}
+
+/**
+ * A [ChatWindow] for one conversation, reloaded after core events like
+ * [rememberLoad] (one load at a time, the latest change next, spaced
+ * [RELOAD_GAP_MS] apart).
+ */
+@Composable
+fun rememberChatWindow(
+    repo: MeshRepository,
+    key: Any?,
+    page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
+    from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
+): ChatWindow {
+    val window = remember(key) { ChatWindow(repo, page, from) }
+    LaunchedEffect(window) {
+        repo.version.collect {
+            window.reload()
+            delay(RELOAD_GAP_MS)
+        }
+    }
+    return window
+}
+
+/**
+ * Load older pages as the user nears the top of a reversed chat list
+ * (the oldest loaded message is the last item).
+ */
+@Composable
+fun LoadOlderNearTop(window: ChatWindow, listState: androidx.compose.foundation.lazy.LazyListState) {
+    LaunchedEffect(window, listState) {
+        // With the count, a page that leaves the user still near the top
+        // is followed by the next one (a bare Boolean wouldn't change).
+        snapshotFlow {
+            val info = listState.layoutInfo
+            ((info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 10) to info.totalItemsCount
+        }.collect { (near, _) -> if (near && window.hasOlder) window.loadOlder() }
+    }
+}
 
 /**
  * Poll [block] every [periodMs] while this screen is started (visible), and
@@ -186,6 +300,15 @@ fun rememberUserCanSee(repo: MeshRepository): Boolean {
     val state by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     return !locked && state.isAtLeast(Lifecycle.State.RESUMED)
 }
+
+/**
+ * Ask for the fingerprint, face or screen lock before a sensitive action
+ * (A10, D16): `confirm(reason) { action() }`. The action runs only once the
+ * user confirms, at once if the phone has no screen lock. Provided by
+ * MainActivity; the default does nothing, so a screen outside it can't
+ * skip the check.
+ */
+val LocalConfirmUser = staticCompositionLocalOf<(reason: String, onConfirmed: () -> Unit) -> Unit> { { _, _ -> } }
 
 @Composable
 fun MeshNav(repo: MeshRepository) {
