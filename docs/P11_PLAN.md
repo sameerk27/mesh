@@ -52,6 +52,8 @@ Order: P11-b and P11-e first (small and independent), P11-c in parallel (device 
 
 ### P11-b · Small Android fixes (A2, A5, A8, A9) · S
 
+**Status: done on this branch** with the defaults D15–D17. CI builds it; the device checks below haven't been run yet.
+
 | Task | File | Size |
 |---|---|---|
 | A2: pause the player on `ON_STOP` (lifecycle observer in `VideoPlayer`) and whenever `repo.lock.locked` is true. `setAudioAttributes(…, handleAudioFocus = true)` and `setHandleAudioBecomingNoisy(true)`. | `ui/screens/Media.kt` | S |
@@ -90,6 +92,8 @@ Verify before changing code.
 **Done when:** the tests pass. On two phones: block, unblock and chat again. Force a failure (flight mode past the retry cap), retry, and the message arrives once.
 
 ### P11-e · Intents and re-authentication (A6, A7, A10) · S
+
+**Status: done on this branch** with the defaults D15–D17. CI builds it; the device checks below haven't been run yet.
 
 | Task | File | Size |
 |---|---|---|

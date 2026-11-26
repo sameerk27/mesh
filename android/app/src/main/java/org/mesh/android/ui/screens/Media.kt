@@ -63,10 +63,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem as PlayerItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -319,7 +324,7 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
                 }
                 Text(
                     when (pending.kind) {
-                        MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px."
+                        MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
                         MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
                         MediaKind.FILE -> "Files are sent as they are, up to 25 MB."
                     },
@@ -366,6 +371,8 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
     val ext = media?.mime?.let(::extensionFor)
     DisposableEffect(ext) { onDispose { if (ext != null) repo.closeMedia(messageId, ext) } }
     DarkSystemBars()
+    // The viewer stays composed under the app lock: a video must stop there (A2).
+    val locked by repo.lock.locked.collectAsState()
 
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(media?.mime ?: "application/octet-stream")) { uri ->
         val f = file
@@ -386,7 +393,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
                 }
             }
             media?.mime?.startsWith("image/") == true -> ZoomableImage(f)
-            media?.mime?.startsWith("video/") == true -> VideoPlayer(f)
+            media?.mime?.startsWith("video/") == true -> VideoPlayer(f, paused = locked)
             else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
                 Text("${media?.mime} · ${sizeLabel(media?.size?.toLong() ?: 0)}", color = Color.White)
@@ -435,17 +442,36 @@ private fun ZoomableImage(file: File) {
     }
 }
 
+/**
+ * Plays a decrypted video. It stops when Mesh leaves the screen or the app
+ * lock covers it ([paused]): a private video must not carry on playing in
+ * the background (A2). It takes audio focus like any media player and
+ * pauses when headphones are unplugged. Playing again is the user's tap.
+ */
 @Composable
-private fun VideoPlayer(file: File) {
+private fun VideoPlayer(file: File, paused: Boolean) {
     val context = LocalContext.current
     val player = remember(file) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(PlayerItem.fromUri(Uri.fromFile(file)))
-            prepare()
-            playWhenReady = true
-        }
+        ExoPlayer.Builder(context)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                /* handleAudioFocus = */ true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .build().apply {
+                setMediaItem(PlayerItem.fromUri(Uri.fromFile(file)))
+                prepare()
+                playWhenReady = !paused
+            }
     }
     DisposableEffect(player) { onDispose { player.release() } }
+    LaunchedEffect(player, paused) { if (paused) player.pause() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(player, lifecycle) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) player.pause() }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     AndroidView(
         factory = { PlayerView(it).apply { this.player = player } },
         modifier = Modifier.fillMaxSize().navigationBarsPadding(),

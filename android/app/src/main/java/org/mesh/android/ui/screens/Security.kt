@@ -54,6 +54,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
+import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.core.AppLock
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.userMessage
@@ -88,6 +89,7 @@ fun LockScreen(onUnlock: () -> Unit) {
 fun AppLockSettings(repo: MeshRepository) {
     val on by repo.lock.enabled.collectAsState()
     val timeout by repo.lock.timeout.collectAsState()
+    val confirm = LocalConfirmUser.current
     var note by remember { mutableStateOf<String?>(null) }
     Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -103,9 +105,13 @@ fun AppLockSettings(repo: MeshRepository) {
             onCheckedChange = {
                 if (it && !repo.lock.deviceSecure()) {
                     note = "Set a screen lock (PIN, pattern or password) in Android settings first."
+                } else if (!it) {
+                    // Whoever holds the unlocked phone mustn't switch the lock off unasked (A10).
+                    note = null
+                    confirm("Turn off app lock") { repo.lock.setEnabled(false) }
                 } else {
                     note = null
-                    repo.lock.setEnabled(it)
+                    repo.lock.setEnabled(true)
                 }
             },
             colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
@@ -135,6 +141,7 @@ fun AppLockSettings(repo: MeshRepository) {
 @Composable
 fun BackupSettings(repo: MeshRepository) {
     var asking by remember { mutableStateOf(false) }
+    val confirm = LocalConfirmUser.current
     // Owned by the repository: the backup outlives a recreated screen.
     val backup by repo.backup.collectAsState()
     val busy = backup.busy
@@ -178,7 +185,8 @@ fun BackupSettings(repo: MeshRepository) {
                 Muted("Encrypting…")
             }
         } else {
-            SecondaryButton("Create backup", { asking = true })
+            // A backup holds the identity and every message: confirm it's the owner (A10).
+            SecondaryButton("Create backup", { confirm("Create a backup of your identity and messages") { asking = true } })
         }
     }
     if (asking) {

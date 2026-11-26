@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -99,10 +100,29 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         nm.cancel(HIDDEN_ID)
     }
 
+    /**
+     * Previews were just hidden (A9): take down every chat and request
+     * notification that already shows a name or text. Read from the system,
+     * not from [lines], which a process restart empties.
+     */
+    @Synchronized
+    fun hideShown() {
+        lines.clear()
+        val shown = runCatching {
+            context.getSystemService(NotificationManager::class.java).activeNotifications.map { it.id }
+        }.getOrDefault(emptyList())
+        shown.filter { it.isChatId() || it.isRequestId() }.forEach { nm.cancel(it) }
+    }
+
     private fun chatId(contact: Long) = CHAT_ID_BASE + (contact % 100_000).toInt()
 
+    // Groups use negative keys, so chat IDs sit on both sides of the base.
+    private fun Int.isChatId() = this > CHAT_ID_BASE - 100_000 && this < CHAT_ID_BASE + 100_000
+    private fun Int.isRequestId() = this > REQUEST_ID_BASE - 100_000 && this < REQUEST_ID_BASE + 100_000
+
     private fun base(channel: String, contact: Long?): NotificationCompat.Builder {
-        val intent = Intent(context, MainActivity::class.java)
+        // Through the non-exported alias: MainActivity trusts the chat extra only from it (A7).
+        val intent = Intent().setComponent(ComponentName(context, MainActivity.OPEN_CHAT))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (contact != null) intent.putExtra(MainActivity.EXTRA_CONTACT, contact)
         val open = PendingIntent.getActivity(

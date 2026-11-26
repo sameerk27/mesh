@@ -40,6 +40,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -186,6 +187,15 @@ fun rememberUserCanSee(repo: MeshRepository): Boolean {
     val state by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     return !locked && state.isAtLeast(Lifecycle.State.RESUMED)
 }
+
+/**
+ * Ask for the fingerprint, face or screen lock before a sensitive action
+ * (A10, D16): `confirm(reason) { action() }`. The action runs only once the
+ * user confirms, at once if the phone has no screen lock. Provided by
+ * MainActivity; the default does nothing, so a screen outside it can't
+ * skip the check.
+ */
+val LocalConfirmUser = staticCompositionLocalOf<(reason: String, onConfirmed: () -> Unit) -> Unit> { { _, _ -> } }
 
 @Composable
 fun MeshNav(repo: MeshRepository) {
