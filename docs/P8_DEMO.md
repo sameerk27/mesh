@@ -22,9 +22,9 @@ The whole flow also runs on one machine: `cargo test -p mesh-core --test phone_n
 
 ## 1. What is not built yet
 
-- **`MailboxUpdate` is not sent.** A card already handed out keeps the mailboxes it had. When you pair a node or take a contact's, show your code again to people who should use the new one.
+- **`MailboxUpdate` is not sent; a re-signed card is (P12-d).** When the nodes your card names change, every accepted contact gets your card again (`ContactIntro`). That covers adding, pairing or removing a node, and the helper's first start. No need to show your code again. A node taken from a contact's card when you add them doesn't trigger this yet (P12-c changes how those are taken). A QR code you printed or posted keeps the nodes it had.
 - **Choosing which contacts a node serves.** A paired node and a helper serve all your accepted contacts.
-- **Node addresses that change.** Cards carry a node's addresses, not just its PeerId. When a home IP or a helper's Wi-Fi changes, cards handed out earlier point at the old address until `MailboxUpdate` exists, or until you show your code again.
+- **Node addresses that change.** Cards carry a node's addresses, not just its PeerId. A helper that moves sends contacts its new address (§7.6.9). A paired node or a server whose IP changes doesn't yet: remove it and add it again under the new address, and contacts get the new card (P12-d).
 
 ## 2. Phones
 

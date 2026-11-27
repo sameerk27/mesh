@@ -644,6 +644,27 @@ fn send_card_to_contacts(db: &Db<'_>, me: &mut Me) -> Result<()> {
     Ok(())
 }
 
+/// The nodes our cards name right now (§7.6.6), as a sorted set of ids.
+fn card_nodes(db: &Db<'_>) -> Result<Vec<i64>> {
+    let mut ids: Vec<i64> = pick_mailboxes(db.nodes()?).into_iter().map(|n| n.id).collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// P12-d: after a change to our node list, contacts get our card again if
+/// the nodes it names changed (`before` from [`card_nodes`]), so they stop
+/// depositing at a node we dropped and learn of a new one without us
+/// showing our code again. Compared only around explicit changes, never on
+/// uptime re-ranking, so cards don't churn. True if anything was queued.
+fn cards_follow_nodes(db: &Db<'_>, me: Option<&mut Me>, before: &[i64]) -> Result<bool> {
+    let Some(me) = me else { return Ok(false) }; // a dedicated node phone has no cards
+    if card_nodes(db)? == before {
+        return Ok(false);
+    }
+    send_card_to_contacts(db, me)?;
+    Ok(true)
+}
+
 /// Most retired secrets remembered; records under older ones expire on
 /// their own within the 36 h record TTL.
 const MAX_RETIRED_SECRETS: usize = 8;
@@ -951,16 +972,35 @@ impl MeshCore {
         self.inner.lock().me.as_ref().map(|m| m.display_name.clone())
     }
 
-    /// Add a community node (multiaddr) to put in our cards.
+    /// Add a community node (multiaddr) to put in our cards. Contacts get
+    /// our card again if it now names this node (P12-d).
     pub fn add_node(&self, addr: &str) -> Result<i64> {
-        Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
+        self.change_nodes(|db| Ok(db.add_node(addr, now_ms() / 1000)?))
     }
 
     /// Add our own dedicated phone node after pairing (§7.6.5): always-on,
     /// and we administer it.
     pub fn add_paired_node(&self, addr: &str) -> Result<i64> {
-        let db = self.inner.lock();
-        Ok(db.store.db().add_node_with(addr, NodeKind::Paired, availability::ALWAYS_ON, now_ms() / 1000)?)
+        self.change_nodes(|db| Ok(db.add_node_with(addr, NodeKind::Paired, availability::ALWAYS_ON, now_ms() / 1000)?))
+    }
+
+    /// Run a change to our node list in one transaction, then send contacts
+    /// our card if the nodes it names changed (P12-d).
+    fn change_nodes<T>(&self, f: impl FnOnce(&Db<'_>) -> Result<T>) -> Result<T> {
+        let (out, sent) = {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            store.write(|db| {
+                let before = card_nodes(db)?;
+                let out = f(db)?;
+                let sent = cards_follow_nodes(db, me.as_mut(), &before)?;
+                Ok::<_, CoreError>((out, sent))
+            })?
+        };
+        if sent {
+            self.wake();
+        }
+        Ok(out)
     }
 
     /// The helper node on this phone is at `addr` (§7.6.1). It goes into our
@@ -976,7 +1016,12 @@ impl MeshCore {
             let State { store, me, .. } = &mut *st;
             store.write(|db| {
                 let before = db.nodes()?.into_iter().find(|n| n.kind == NodeKind::Own);
+                let named = card_nodes(db)?;
                 let id = db.upsert_own_node(addr, now_ms() / 1000)?;
+                // The helper's first start puts it in our cards: everyone gets them (P12-d).
+                if cards_follow_nodes(db, me.as_mut(), &named)? {
+                    return Ok::<_, CoreError>((id, true));
+                }
                 let moved = before.is_some_and(|n| n.id == id && n.addr != addr);
                 let mut sent = false;
                 if let (true, Some(me)) = (moved, me.as_mut()) {
@@ -1067,9 +1112,10 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().nodes()?)
     }
 
-    /// Forget a node, its mailbox account and the inboxes on it.
+    /// Forget a node, its mailbox account and the inboxes on it. Contacts
+    /// get our card again without it, so they stop depositing there (P12-d).
     pub fn remove_node(&self, id: i64) -> Result<()> {
-        Ok(self.inner.lock().store.db().remove_node(id)?)
+        self.change_nodes(|db| Ok(db.remove_node(id)?))
     }
 
     /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.

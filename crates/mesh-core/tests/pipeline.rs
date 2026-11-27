@@ -652,3 +652,30 @@ async fn an_unblocked_contact_can_message_again() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// P12-d: when Bob's nodes change, Alice's copy of his card follows,
+/// without Bob showing his code again.
+#[tokio::test]
+async fn contacts_learn_when_our_nodes_change() {
+    const SECOND: &str = "/dns4/second.example/udp/4001/quic-v1/p2p/12D3KooWSecond";
+    let net = FakeNet::new(25, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, _alice_id) = pair(&alice, &bob);
+    let bob_nodes = || alice.core.contact_node_addrs().unwrap();
+    // Alice's card for Bob, as he made it when they paired.
+    until("Alice has Bob's card", 10, || bob_nodes().contains(&NODE.to_string())).await;
+    assert!(!bob_nodes().contains(&SECOND.to_string()));
+    let card_at = |c: &MeshCore| c.contact(bob_id).unwrap().card_issued_at;
+    let first = card_at(&alice.core);
+
+    let second = bob.core.add_node(SECOND).unwrap();
+    until("Alice learns Bob's new node", 10, || bob_nodes().contains(&SECOND.to_string())).await;
+    assert!(card_at(&alice.core) >= first);
+
+    bob.core.remove_node(second).unwrap();
+    until("Alice forgets it", 10, || !bob_nodes().contains(&SECOND.to_string())).await;
+    assert!(bob_nodes().contains(&NODE.to_string()), "the node Bob kept stays");
+    alice.stop().await;
+    bob.stop().await;
+}

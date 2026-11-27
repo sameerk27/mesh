@@ -103,6 +103,12 @@ Nodes in `friends` scope already admit only the owner's accepted contacts (§7.6
 | Tests: adding a contact adopts nothing; Use registers a mailbox (with a FriendProof on a `friends` node); Stop using removes it from our cards | mesh-core | S |
 
 ### P12-d · Cards that stay current (G5) · S
+
+**Status: done on this branch.**
+- `MeshCore::change_nodes` wraps `add_node`, `add_paired_node` and `remove_node`, and `set_own_node` (the helper's first start) does the same check. Each compares the nodes our card names (`pick_mailboxes`) before and after. If they changed, every accepted contact gets our card again as a `ContactIntro`. The card lists fresh inboxes on a new node, and none on a removed one.
+- Uptime re-ranking never triggers a re-send.
+- Test: `contacts_learn_when_our_nodes_change`. Bob adds a node and Alice's copy of his card names it; he removes it and it's gone. The test fails with the re-send disabled.
+- Still open: a node taken from a contact's card on adding them (P12-c), and a paired node or server whose IP changes in place.
 | Task | Area | Size |
 |---|---|---|
 | One `node_list_changed()` path: after pair, unpair, add, remove, helper on or off, and address change, re-send our card to accepted contacts | mesh-core | S |
