@@ -72,6 +72,7 @@ import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.NodeKind
 import org.mesh.ffi.NodeStatus
+import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.Reachability
 
 /** Screen 5: safety number (§4.3). */
@@ -199,6 +200,7 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             }
         }
         connection?.let { c ->
+            ReachableHeadline(reachLine(c, net, localReach))
             Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
                 // "Online" means a node is actually reachable, as on the Chats strip,
                 // not just that the networking engine is running.
@@ -276,11 +278,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
             PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
             SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
-            Text(
-                "Have a spare phone? Install Mesh on it, choose \u201cUse this phone as a node\u201d, then scan its code here to pair it.",
-                fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
-            )
         }
+        RunANode { nav.navigate(Routes.SETTINGS) }
         AutoDownloadRules(repo)
     }
 }
@@ -375,5 +374,73 @@ private fun Stat(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
         Text(label, fontSize = 15.sp, modifier = Modifier.weight(1f))
         Text(value, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Ink2)
+    }
+}
+
+/** How contacts can reach this phone right now, in one line (P12-e). Good news or not. */
+internal fun reachLine(c: ConnectionInfo, net: NetKind, localReach: Reachability?): Pair<String, Boolean> = when {
+    !c.online -> "Offline: messages wait on this phone until Mesh connects." to false
+    net == NetKind.NONE -> "No internet: messages wait on this phone." to false
+    c.nodes == 0u -> "No node yet, so contacts can't reach you. Scan a friend's code or add a node below." to false
+    c.nodesConnected == 0u -> "Connecting to your nodes\u2026" to false
+    c.direct || localReach == Reachability.PUBLIC -> "Reachable directly: contacts connect straight to this phone." to true
+    c.relays > 0u -> "Reachable through a relay: contacts connect through your node, and directly when the networks allow." to true
+    else -> "Reachable by mailbox only: messages wait on your node until this phone checks." to true
+}
+
+@Composable
+private fun ReachableHeadline(line: Pair<String, Boolean>) {
+    val (text, good) = line
+    Row(
+        Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(if (good) Mesh.TealTint else Mesh.AmberBg).padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(8.dp).background(if (good) Mesh.Teal else Mesh.AmberInk, CircleShape))
+        Text(text, color = if (good) Mesh.TealDark else Mesh.AmberInk, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.weight(1f))
+    }
+}
+
+/**
+ * The ways to run a node, with what each costs the owner (P12-e). A node
+ * holds your mail while your phone is off and lets contacts reach you.
+ */
+@Composable
+private fun RunANode(onHelper: () -> Unit) {
+    Text(
+        "RUN A NODE", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+        modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 8.dp),
+    )
+    Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+        NodeOption(
+            "This phone, while charging",
+            "Holds mail for your contacts while plugged in on Wi-Fi. Never uses mobile data. Contacts see your home internet address.",
+            action = "Settings" to onHelper,
+        )
+        HorizontalDivider(color = Mesh.LineSoft)
+        NodeOption(
+            "A spare phone at home",
+            "Always on. Install Mesh on it, choose \u201cUse this phone as a node\u201d, then scan its pairing code here. " +
+                "Needs a router that lets it be reached; it uses your home connection and power.",
+        )
+        HorizontalDivider(color = Mesh.LineSoft)
+        NodeOption(
+            "A server",
+            "Most reliable, and works when everyone is on mobile data. Run mesh-node on a server with a public address, " +
+                "open UDP and TCP port 4001, and add its code above.",
+        )
+    }
+    Spacer(Modifier.height(16.dp))
+}
+
+@Composable
+private fun NodeOption(title: String, detail: String, action: Pair<String, () -> Unit>? = null) {
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(detail, fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp)
+        }
+        action?.let { (label, onClick) -> TextButton(onClick = onClick) { Text(label, color = Mesh.TealDark) } }
     }
 }

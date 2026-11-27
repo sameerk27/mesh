@@ -126,6 +126,12 @@ Nodes in `friends` scope already admit only the owner's accepted contacts (§7.6
 | Test: Bob removes his node; Alice's next deposit goes to Bob's remaining mailbox | mesh-core | S |
 
 ### P12-e · First run and health (G2, G6) · S
+
+**Status: done on this branch, apart from what needs P12-a.**
+- **No dead end:** the contact-code screen no longer stops at "Add a community node first". It says "Scan a friend's code first: if they have a node, you can use it" (D23 takes their node), with "Or add a node" beside it.
+- **Reachability headline:** the Network screen opens with one line. It says the phone is reachable directly, through a relay, or by mailbox only, or names the problem: offline, no internet, no node, connecting. `reachLine` has a JVM test, `ReachLineTest`.
+- **"Run a node":** a section on the Network screen comparing this phone while charging (links to Settings), a spare phone at home and a server, each with what it costs the owner.
+- **Waits for P12-a:** dropping the node step from onboarding. Until default nodes ship, a new user needs a friend's node, their own, or a server.
 | Task | Area | Size |
 |---|---|---|
 | Onboarding: name, then straight to the chats list, connected through default nodes. No node step. | android | S |
