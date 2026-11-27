@@ -679,3 +679,34 @@ async fn contacts_learn_when_our_nodes_change() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// P12-c: with a node of our own, a contact's nodes are offered, not taken.
+/// Only an address their card offers can be used.
+#[tokio::test]
+async fn contacts_nodes_are_offered_and_chosen() {
+    const HOME: &str = "/dns4/home.example/udp/4001/quic-v1/p2p/12D3KooWHome";
+    let net = FakeNet::new(26, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    bob.core.add_paired_node(HOME).unwrap(); // always-on: his card offers it
+    let (bob_id, _) = pair(&alice, &bob);
+
+    let offered = alice.core.offered_nodes(bob_id).unwrap();
+    let home = offered.iter().find(|o| o.addr == HOME).expect("Bob's card offers his node");
+    assert_eq!(home.availability, mesh_proto::availability::ALWAYS_ON);
+    assert_eq!(home.node_id, None, "Alice has a node already: nothing taken");
+    assert!(!alice.core.nodes().unwrap().iter().any(|n| n.addr == HOME));
+
+    let id = alice.core.use_offered_node(bob_id, HOME).unwrap();
+    assert_eq!(alice.core.offered_nodes(bob_id).unwrap().iter().find(|o| o.addr == HOME).unwrap().node_id, Some(id));
+    assert!(alice.core.nodes().unwrap().iter().any(|n| n.id == id && n.kind == NodeKind::Contact));
+    assert!(
+        matches!(alice.core.use_offered_node(bob_id, "/dns4/evil.example/tcp/1/p2p/12D3KooWEvil"), Err(CoreError::Rejected(_))),
+        "only what the card offers"
+    );
+
+    alice.core.remove_node(id).unwrap();
+    assert_eq!(alice.core.offered_nodes(bob_id).unwrap().iter().find(|o| o.addr == HOME).unwrap().node_id, None);
+    alice.stop().await;
+    bob.stop().await;
+}

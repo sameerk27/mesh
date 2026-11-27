@@ -86,7 +86,8 @@ enum class ScanMode {
 }
 
 private sealed interface ScanResult {
-    data class Added(val contact: ContactItem) : ScanResult
+    /** [unusedOffers]: nodes their card offers that we don't use yet (P12-c). */
+    data class Added(val contact: ContactItem, val unusedOffers: Int = 0) : ScanResult
     data class Verified(val contact: ContactItem) : ScanResult
     data class NodeAdded(val count: Int) : ScanResult
     data object NodePaired : ScanResult
@@ -138,7 +139,9 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                     ScanMode.CONTACT -> when {
                         // Added unverified: a QR code can be photographed and sent on, so
                         // the sheet asks whether this was in person (A6, D15).
-                        isContact -> ScanResult.Added(repo.io { addContact(code, false) })
+                        isContact -> repo.io { addContact(code, false) }.let { c ->
+                            ScanResult.Added(c, repo.io { offeredNodes(c.id) }.count { it.nodeId == null })
+                        }
                         else -> ScanResult.Failed("That is a node code. To add a node, scan it from Network.")
                     }
                 }
@@ -185,7 +188,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                         scope.launch {
                             result = runCatching {
                                 repo.io { setVerified(c.id, true) }
-                                ScanResult.Added(repo.io { contact(c.id) })
+                                ScanResult.Added(repo.io { contact(c.id) }, (r as? ScanResult.Added)?.unusedOffers ?: 0)
                             }.getOrElse { ScanResult.Failed(it.userMessage()) }
                             repo.refresh()
                         }
@@ -232,6 +235,13 @@ private fun ResultSheet(
                     },
                     fontSize = 14.sp, lineHeight = 21.sp, color = Mesh.Ink2,
                 )
+                if (r is ScanResult.Added && r.unusedOffers > 0) {
+                    Text(
+                        "${c.displayName} offers ${if (r.unusedOffers == 1) "a node" else "${r.unusedOffers} nodes"} you can use for your mailbox. " +
+                            "Choose on their contact info.",
+                        fontSize = 13.sp, lineHeight = 19.sp, color = Mesh.TealDark,
+                    )
+                }
                 if (r is ScanResult.Added && !c.verified) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         SecondaryButton("Yes, in person", { onInPerson(c) }, Modifier.weight(1f))

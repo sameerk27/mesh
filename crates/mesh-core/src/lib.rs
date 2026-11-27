@@ -22,7 +22,7 @@ mod wire;
 
 pub use crate::agent::{Agent, AgentConfig, Path};
 pub use crate::backup::restore_backup;
-pub use crate::core::{AllowEntry, Config, Inbound, MailboxAccount, MeshCore};
+pub use crate::core::{AllowEntry, Config, Inbound, MailboxAccount, MeshCore, OfferedNode};
 pub use error::{CoreError, Result};
 pub use event::{Event, MediaStatus, MessageBody, MessageView};
 pub use groups::{GroupMemberView, GroupView};

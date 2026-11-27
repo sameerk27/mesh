@@ -416,6 +416,26 @@ pub struct NodeItem {
     pub always_on: bool,
 }
 
+/// A node a contact offers in their card (P12-c).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OfferedNodeItem {
+    pub addr: String,
+    /// A server or dedicated phone; otherwise a helper phone that comes and goes.
+    pub always_on: bool,
+    /// Our node row when we use it; stop with `remove_node`.
+    pub node_id: Option<i64>,
+}
+
+impl From<&mesh_core::OfferedNode> for OfferedNodeItem {
+    fn from(o: &mesh_core::OfferedNode) -> Self {
+        Self {
+            addr: o.addr.clone(),
+            always_on: o.availability == mesh_proto::availability::ALWAYS_ON,
+            node_id: o.node_id,
+        }
+    }
+}
+
 /// Where a node in our list came from (§7.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeKind {

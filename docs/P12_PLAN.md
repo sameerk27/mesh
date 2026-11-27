@@ -95,6 +95,16 @@ Nodes in `friends` scope already admit only the owner's accepted contacts (§7.6
 | Test: two clients and a node on `::1` deliver directly over IPv6 | mesh-core | S |
 
 ### P12-c · Contacts' nodes, visible and chosen (G4) · M
+
+**Status: done on this branch** (D23 as written).
+- **Core:** silent adoption is gone. `offered_nodes(contact)` lists the mailboxes a contact's card offers, and which we use. `use_offered_node(contact, addr)` accepts only an address that card offers, from an accepted contact. It goes through `change_nodes`, so our cards follow (P12-d). Stop with `remove_node`.
+- **D23's exception:** with no enabled node at all, adding a contact takes up to 3 of their offers. A node-less user couldn't otherwise send their card at all; the phone-node test caught this.
+- **FFI:** `offered_nodes`, `use_offered_node`, and the `OfferedNodeItem` record.
+- **Android:**
+  - Contact info has a "{name} offers N nodes" section with Use / Stop using. Each node shows "Always on" or "A phone: only while it charges on Wi-Fi".
+  - The result sheet after scanning a code says when the new contact offers nodes you don't use yet.
+- **Tests:** `contacts_nodes_are_offered_and_chosen` (offered not taken, use, an address the card doesn't offer is refused, stop). `paired_phone_node_serves_friends_only` now checks the no-node exception.
+- **PROTOCOL §7.6.9** is updated to match.
 | Task | Area | Size |
 |---|---|---|
 | Stop silent adoption. Keep the offered nodes per contact, read from their card, in a new `offered_nodes` view. | mesh-core, mesh-store | S |

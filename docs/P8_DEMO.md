@@ -22,7 +22,7 @@ The whole flow also runs on one machine: `cargo test -p mesh-core --test phone_n
 
 ## 1. What is not built yet
 
-- **`MailboxUpdate` is not sent; a re-signed card is (P12-d).** When the nodes your card names change, every accepted contact gets your card again (`ContactIntro`). That covers adding, pairing or removing a node, and the helper's first start. No need to show your code again. A node taken from a contact's card when you add them doesn't trigger this yet (P12-c changes how those are taken). A QR code you printed or posted keeps the nodes it had.
+- **`MailboxUpdate` is not sent; a re-signed card is (P12-d).** When the nodes your card names change, every accepted contact gets your card again (`ContactIntro`). That covers adding, pairing or removing a node, and the helper's first start. No need to show your code again. Using a node a contact offers (P12-c: contact info → Use) triggers it too. A QR code you printed or posted keeps the nodes it had.
 - **Choosing which contacts a node serves.** A paired node and a helper serve all your accepted contacts.
 - **Node addresses that change.** Cards carry a node's addresses, not just its PeerId. A helper that moves sends contacts its new address (§7.6.9). A paired node or a server whose IP changes doesn't yet: remove it and add it again under the new address, and contacts get the new card (P12-d).
 
@@ -43,7 +43,7 @@ Build and install as in docs/P4_DEMO.md. You need three phones: Alice, Bob and a
 
 **Helper mode (done-criterion 2).**
 1. Bob: Settings → **Help the network** on (or accept the suggestion after onboarding). Plug Bob's phone in on Wi-Fi: the setting shows "Running …" within a minute and a "Helping the network while charging" notification appears. Bob's Network screen lists "this phone's helper", and his code now includes it.
-2. Alice (with no other node) scans Bob's new code, so she takes Bob's helper as a mailbox ("a contact's phone" on her Network screen), then shows her code to Carol.
+2. Alice (with no other node) scans Bob's new code. Having no node, she takes Bob's helper as a mailbox ("a contact's phone" on her Network screen; with a node of her own she'd tap Use on Bob's contact info, P12-c). Then she shows her code to Carol.
 3. Alice goes offline. Carol messages Alice: it shows "In Alice's mailbox". Alice comes back and gets it from Bob's phone.
 4. Unplug Bob first, then repeat step 3: Carol's message waits as "In Alice's mailbox" but stays in Carol's outbox. It arrives once Bob plugs in again, or as soon as Carol's direct retry reaches Alice.
 

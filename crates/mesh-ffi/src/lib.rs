@@ -875,6 +875,20 @@ impl MeshClient {
         .await
     }
 
+    /// The nodes contact `contact` offers, and which we use (P12-c).
+    pub fn offered_nodes(&self, contact: i64) -> Result<Vec<OfferedNodeItem>> {
+        self.core(|c| c.offered_nodes(contact)).map(|v| v.iter().map(OfferedNodeItem::from).collect())
+    }
+
+    /// Keep a mailbox on a node contact `contact` offers (P12-c). Networking
+    /// restarts so it is dialled at once, as for [`Self::add_node`]. Stop
+    /// with [`Self::remove_node`].
+    pub async fn use_offered_node(&self, contact: i64, addr: String) -> Result<i64> {
+        let id = self.core(|c| c.use_offered_node(contact, &addr))?;
+        self.run(|s| async move { s.restart(true).await }).await?;
+        Ok(id)
+    }
+
     pub async fn remove_node(&self, id: i64) -> Result<()> {
         self.core(|c| c.remove_node(id))?;
         self.run(|s| async move { s.restart(true).await }).await

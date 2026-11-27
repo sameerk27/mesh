@@ -364,7 +364,7 @@ private fun NodeRow(n: NodeStatus, online: Boolean, onOpen: () -> Unit, onRemove
 }
 
 /** `/ip4/203.0.113.7/udp/4001/…` → `203.0.113.7`; `/dns4/node.example/…` → `node.example`. */
-private fun nodeHost(addr: String): String {
+internal fun nodeHost(addr: String): String {
     val parts = addr.split('/').filter { it.isNotEmpty() }
     val i = parts.indexOfFirst { it in setOf("ip4", "ip6", "dns", "dns4", "dns6") }
     return if (i >= 0 && i + 1 < parts.size) parts[i + 1] else addr.take(24)
