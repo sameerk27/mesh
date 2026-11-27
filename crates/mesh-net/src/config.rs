@@ -179,9 +179,14 @@ impl NetConfig {
     pub fn client() -> Self {
         Self {
             role: Role::Client,
+            // Dual-stack (P12-b): mobile networks increasingly hand out IPv6, and
+            // a public IPv6 address is how a phone node becomes reachable
+            // (§7.6.3). IPv6 is best-effort: a device without it listens on IPv4.
             listen: vec![
                 "/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("valid multiaddr"),
                 "/ip4/0.0.0.0/tcp/0".parse().expect("valid multiaddr"),
+                "/ip6/::/udp/0/quic-v1".parse().expect("valid multiaddr"),
+                "/ip6/::/tcp/0".parse().expect("valid multiaddr"),
             ],
             bootstrap: Vec::new(),
             external: Vec::new(),
@@ -207,9 +212,12 @@ impl NetConfig {
     pub fn node(port: u16) -> Self {
         Self {
             role: Role::Node,
+            // Same port on IPv4 and IPv6; libp2p sets IPV6_V6ONLY, so they don't clash.
             listen: vec![
                 format!("/ip4/0.0.0.0/udp/{port}/quic-v1").parse().expect("valid multiaddr"),
                 format!("/ip4/0.0.0.0/tcp/{port}").parse().expect("valid multiaddr"),
+                format!("/ip6/::/udp/{port}/quic-v1").parse().expect("valid multiaddr"),
+                format!("/ip6/::/tcp/{port}").parse().expect("valid multiaddr"),
             ],
             mdns: false,
             dcutr: false,

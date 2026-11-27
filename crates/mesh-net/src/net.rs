@@ -219,6 +219,11 @@ pub fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
 }
 
+/// An address on IPv6 (`/ip6/…`).
+fn is_ip6(addr: &Multiaddr) -> bool {
+    matches!(addr.iter().next(), Some(Protocol::Ip6(_)))
+}
+
 /// Whether `ip` is a public unicast address (std's `is_global` is unstable).
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
@@ -329,8 +334,20 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         grace_until: tokio::time::Instant::now() + config.reachability_grace,
         upnp_failed: false,
     };
+    // IPv6 is best-effort (P12-b): a phone or host without it (no IPv6
+    // stack, or IPv6 turned off) can't even open an IPv6 socket, and must
+    // still come up on IPv4. Any other listen failure is an error, and so is
+    // ending up with no listener at all.
+    let mut listening = 0;
     for addr in &config.listen {
-        driver.swarm.listen_on(addr.clone()).map_err(|e| build_err(&e))?;
+        match driver.swarm.listen_on(addr.clone()) {
+            Ok(_) => listening += 1,
+            Err(e) if is_ip6(addr) => tracing::info!(%addr, error = %e, "no IPv6 here; listening on IPv4 only"),
+            Err(e) => return Err(build_err(&e)),
+        }
+    }
+    if listening == 0 && !config.listen.is_empty() {
+        return Err(NetError::Transport("could not listen on any address".into()));
     }
     for addr in &config.external {
         driver.swarm.add_external_address(addr.clone());
@@ -857,6 +874,81 @@ mod tests {
         server.relay_server = false;
         let (s, _sev) = spawn(&[10; 32], server).unwrap();
         assert_eq!(s.addresses().await.unwrap().reachability, Reachability::Public);
+    }
+
+    /// Whether this host can open an IPv6 socket at all (some CI sandboxes can't).
+    fn host_has_ipv6() -> bool {
+        std::net::TcpListener::bind("[::1]:0").is_ok()
+    }
+
+    /// Listen addresses once the swarm has opened them.
+    async fn listening(h: &NetHandle) -> Vec<Multiaddr> {
+        for _ in 0..100 {
+            let l = h.addresses().await.unwrap().listen;
+            if !l.is_empty() {
+                return l;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never listened");
+    }
+
+    /// P12-b: clients and nodes listen on IPv4 and IPv6, nodes on one port.
+    #[test]
+    fn default_listen_addresses_are_dual_stack() {
+        let has = |cfg: &NetConfig, s: &str| cfg.listen.iter().any(|a| a.to_string() == s);
+        let c = NetConfig::client();
+        for s in ["/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/tcp/0", "/ip6/::/udp/0/quic-v1", "/ip6/::/tcp/0"] {
+            assert!(has(&c, s), "client {s}");
+        }
+        let n = NetConfig::phone_node(4001);
+        for s in ["/ip4/0.0.0.0/udp/4001/quic-v1", "/ip4/0.0.0.0/tcp/4001", "/ip6/::/udp/4001/quic-v1", "/ip6/::/tcp/4001"] {
+            assert!(has(&n, s), "node {s}");
+        }
+    }
+
+    /// P12-b: a host without IPv6 still comes up, on IPv4; a host with it
+    /// listens on both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ipv6_is_best_effort() {
+        let mut cfg = NetConfig::client();
+        cfg.mdns = false;
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap(), "/ip6/::1/tcp/0".parse().unwrap()];
+        let (h, _ev) = spawn(&[31; 32], cfg).expect("starts with or without IPv6");
+        let l = listening(&h).await;
+        assert!(l.iter().any(|a| matches!(a.iter().next(), Some(Protocol::Ip4(_)))), "{l:?}");
+        if host_has_ipv6() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let l = h.addresses().await.unwrap().listen;
+            assert!(l.iter().any(is_ip6), "{l:?}");
+        }
+
+        // With nothing else to listen on, an unusable IPv6 is an error.
+        let mut only6 = NetConfig::client();
+        only6.mdns = false;
+        only6.listen = vec!["/ip6/::1/tcp/0".parse().unwrap()];
+        assert_eq!(spawn(&[32; 32], only6).is_ok(), host_has_ipv6());
+    }
+
+    /// P12-b: two peers reach each other directly over IPv6.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peers_connect_over_ipv6() {
+        if !host_has_ipv6() {
+            eprintln!("no IPv6 on this host: nothing to connect over");
+            return;
+        }
+        let v6 = || {
+            let mut c = NetConfig::client();
+            c.mdns = false;
+            c.listen = vec!["/ip6/::1/tcp/0".parse().unwrap()];
+            c
+        };
+        let (a, _aev) = spawn(&[33; 32], v6()).unwrap();
+        let (b, _bev) = spawn(&[34; 32], v6()).unwrap();
+        let addr = listening(&a).await.into_iter().find(is_ip6).expect("an IPv6 listener");
+        b.dial(a.peer_id(), vec![addr]).await.unwrap();
+        let conns = b.connections(a.peer_id()).await.unwrap();
+        assert!(conns.iter().any(|c| is_ip6(&c.remote) && !c.relayed), "{conns:?}");
     }
 
     /// §7.6.4: a `friends`-scoped relay takes reservations only from

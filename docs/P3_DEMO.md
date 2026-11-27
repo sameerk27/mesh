@@ -11,7 +11,15 @@ cargo build --release -p mesh-node
   --external /ip4/<VPS-IP>/udp/4001/quic-v1 --external /ip4/<VPS-IP>/tcp/4001
 ```
 
-Open UDP and TCP 4001 in the firewall. The node prints a `MESHNODE1:` line; copy it.
+Open UDP and TCP 4001 in the firewall, for IPv4 and IPv6 (with `ufw`, `sudo ufw allow 4001/udp` and `sudo ufw allow 4001/tcp` cover both when `IPV6=yes`, the default). The node prints a `MESHNODE1:` line; copy it.
+
+If the server has a public IPv6 address, announce it too, so phones on IPv6 networks can reach it directly. The node listens on IPv6 itself (P12-b):
+
+```bash
+./target/release/mesh-node --data-dir /var/lib/mesh-node \
+  --external /ip4/<VPS-IP>/udp/4001/quic-v1 --external /ip4/<VPS-IP>/tcp/4001 \
+  --external /ip6/<VPS-IPv6>/udp/4001/quic-v1 --external /ip6/<VPS-IPv6>/tcp/4001
+```
 For a permanent install use `deploy/mesh-node.service` or `deploy/Dockerfile`.
 
 ## 2. Each laptop

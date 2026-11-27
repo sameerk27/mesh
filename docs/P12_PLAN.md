@@ -81,6 +81,13 @@ Nodes in `friends` scope already admit only the owner's accepted contacts (§7.6
 | Tests: fresh identity, card made with no user-added node; bootstrap order puts defaults last | mesh-core | S |
 
 ### P12-b · IPv6 (G3) · S
+
+**Status: done on this branch.**
+- Clients and nodes (phone and server) listen on `/ip6/::` beside `/ip4/0.0.0.0`, on the same port for nodes. libp2p sets `IPV6_V6ONLY`, so the two don't clash.
+- IPv6 is best-effort: a host that can't open an IPv6 socket logs it and comes up on IPv4. Any other listen failure, or no listener at all, is still an error.
+- The address rules (`is_public_ip`, `is_lan_dialable`) already handled IPv6, so locators and the helper's address pick up confirmed global IPv6 with no further change.
+- Tests: `default_listen_addresses_are_dual_stack`, `ipv6_is_best_effort` (it fails with the fallback removed), and `peers_connect_over_ipv6`. That last one returns early on a host without IPv6, as this sandbox is; CI runners have IPv6 loopback.
+- Not measured yet: whether mobile carriers let IPv6 connections in (P12-f).
 | Task | Area | Size |
 |---|---|---|
 | Dual-stack listen addresses in `NetConfig::client()` and `NetConfig::node()`; the port fallback covers both | mesh-net | S |
