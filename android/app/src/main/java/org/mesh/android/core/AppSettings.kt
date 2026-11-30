@@ -45,6 +45,19 @@ class AppSettings(context: Context) {
         get() = prefs.getLong(DEDICATED_STORAGE, 4096L)
         set(v) = prefs.edit().putLong(DEDICATED_STORAGE, v).apply()
 
+    private val _helperMobileData = MutableStateFlow(prefs.getBoolean(HELPER_MOBILE_DATA, false))
+    /**
+     * The helper may also run on mobile data, not only unmetered Wi-Fi. Off
+     * unless the owner agrees: it spends their data plan, but on many mobile
+     * networks it is the only way the phone gets a public IPv6 address.
+     */
+    val helperMobileData: StateFlow<Boolean> = _helperMobileData.asStateFlow()
+
+    fun setHelperMobileData(on: Boolean) {
+        prefs.edit().putBoolean(HELPER_MOBILE_DATA, on).apply()
+        _helperMobileData.value = on
+    }
+
     /** Helper mode was suggested once after onboarding (decision D5). */
     var helperOffered: Boolean
         get() = prefs.getBoolean(HELPER_OFFERED, false)
@@ -84,5 +97,6 @@ class AppSettings(context: Context) {
         const val NODE_ROLE = "node_role"
         const val DEDICATED_STORAGE = "dedicated_storage_mib"
         const val HELPER_OFFERED = "helper_offered"
+        const val HELPER_MOBILE_DATA = "helper_mobile_data"
     }
 }

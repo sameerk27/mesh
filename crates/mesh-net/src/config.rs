@@ -140,7 +140,8 @@ impl ConnLimits {
 #[derive(Debug, Clone)]
 pub struct NetConfig {
     pub role: Role,
-    /// Addresses to listen on, e.g. `/ip4/0.0.0.0/udp/0/quic-v1`.
+    /// Addresses to listen on, e.g. `/ip4/0.0.0.0/udp/0/quic-v1`. IPv6
+    /// addresses are best effort: a host without IPv6 just skips them.
     pub listen: Vec<Multiaddr>,
     /// Community nodes to bootstrap from; each must end in `/p2p/<PeerId>`.
     pub bootstrap: Vec<Multiaddr>,
@@ -179,9 +180,13 @@ impl NetConfig {
     pub fn client() -> Self {
         Self {
             role: Role::Client,
+            // IPv6 too: on mobile data (Jio, for one) the phone's only public
+            // address is IPv6, and its IPv4 is a 464XLAT shim nobody can dial.
             listen: vec![
                 "/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("valid multiaddr"),
                 "/ip4/0.0.0.0/tcp/0".parse().expect("valid multiaddr"),
+                "/ip6/::/udp/0/quic-v1".parse().expect("valid multiaddr"),
+                "/ip6/::/tcp/0".parse().expect("valid multiaddr"),
             ],
             bootstrap: Vec::new(),
             external: Vec::new(),
@@ -210,6 +215,8 @@ impl NetConfig {
             listen: vec![
                 format!("/ip4/0.0.0.0/udp/{port}/quic-v1").parse().expect("valid multiaddr"),
                 format!("/ip4/0.0.0.0/tcp/{port}").parse().expect("valid multiaddr"),
+                format!("/ip6/::/udp/{port}/quic-v1").parse().expect("valid multiaddr"),
+                format!("/ip6/::/tcp/{port}").parse().expect("valid multiaddr"),
             ],
             mdns: false,
             dcutr: false,

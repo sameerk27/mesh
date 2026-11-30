@@ -133,6 +133,8 @@ async fn online(cli: &Cli) -> Res<Agent> {
         net.listen = vec![
             format!("/ip4/0.0.0.0/udp/{}/quic-v1", cli.port).parse()?,
             format!("/ip4/0.0.0.0/tcp/{}", cli.port).parse()?,
+            format!("/ip6/::/udp/{}/quic-v1", cli.port).parse()?,
+            format!("/ip6/::/tcp/{}", cli.port).parse()?,
         ];
     }
     let cfg = AgentConfig {

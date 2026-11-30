@@ -256,6 +256,11 @@ fn is_public_v4(ip: std::net::Ipv4Addr) -> bool {
         || o[0] >= 240) // reserved
 }
 
+/// An address that starts with an IPv6 host, such as `/ip6/::/tcp/0`.
+fn is_ip6(addr: &Multiaddr) -> bool {
+    matches!(addr.iter().next(), Some(Protocol::Ip6(_)))
+}
+
 /// A direct (not relayed) address with a public IP: one that peers on
 /// other networks can dial (§7.6.3).
 pub fn is_public_addr(addr: &Multiaddr) -> bool {
@@ -329,7 +334,18 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         grace_until: tokio::time::Instant::now() + config.reachability_grace,
         upnp_failed: false,
     };
+    // A host with IPv6 switched off (some containers) can't bind `::`; IPv4
+    // still works there, so skip IPv6 rather than fail. Any other listen
+    // error, such as a port in use, still fails, so mesh-node can fall back
+    // to a random port.
+    let has_ipv4 = config.listen.iter().any(|a| !is_ip6(a));
+    let ipv6_ok = !config.listen.iter().any(is_ip6)
+        || std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok();
     for addr in &config.listen {
+        if is_ip6(addr) && !ipv6_ok && has_ipv4 {
+            tracing::warn!(%addr, "no IPv6 on this host; not listening on it");
+            continue;
+        }
         driver.swarm.listen_on(addr.clone()).map_err(|e| build_err(&e))?;
     }
     for addr in &config.external {

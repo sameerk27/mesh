@@ -51,7 +51,12 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import org.mesh.android.core.BatteryExemption
+import org.mesh.android.core.PublicIpv6
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NodeRole
 import org.mesh.android.core.userMessage
@@ -302,19 +307,105 @@ private fun duration(secs: Long): String = when {
 // ───────────── helper mode (§7.6.1, decision D5) ─────────────
 
 private const val HELPER_TEXT =
-    "While this phone is plugged in on Wi-Fi, it holds encrypted mail for your contacts when their phones are off " +
-        "(up to 512 MB). It stops as soon as you unplug or leave Wi-Fi, and never uses mobile data."
+    "While this phone is plugged in, it holds encrypted mail for your contacts when their phones are off " +
+        "(up to 512 MB). It runs on Wi-Fi, and on mobile data only if you allow it. It stops as soon as you unplug."
+
+/** What to ask before the helper starts, from the network the phone is on now. */
+private enum class NetworkPrompt {
+    /** On Wi-Fi with no public IPv6: contacts can't connect in, and mobile data may fix that. */
+    SWITCH_TO_MOBILE,
+    /** On mobile data with public IPv6: contacts can connect in, at the cost of data. */
+    USE_MOBILE,
+}
+
+private fun networkPrompt(context: Context): NetworkPrompt? {
+    val now = PublicIpv6.current(context)
+    return when {
+        now.link == PublicIpv6.Link.WIFI && !now.publicV6 -> NetworkPrompt.SWITCH_TO_MOBILE
+        now.link == PublicIpv6.Link.MOBILE && now.publicV6 -> NetworkPrompt.USE_MOBILE
+        else -> null
+    }
+}
+
+/** Opens the Wi-Fi switch, so the owner can move to mobile data. */
+private fun openWifiSettings(context: Context) {
+    val panel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Intent(Settings.Panel.ACTION_WIFI) else Intent(Settings.ACTION_WIFI_SETTINGS)
+    runCatching { context.startActivity(panel.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+}
+
+/**
+ * Turns the helper on. Asks for the battery exemption first if it's
+ * missing; otherwise, when the owner chose mobile data while on Wi-Fi,
+ * opens the Wi-Fi switch. Two system screens at once would bury one; the
+ * Settings card offers the Wi-Fi switch again while it still matters.
+ */
+private fun startHelper(repo: MeshRepository, context: Context, mobileData: Boolean, offerWifiSwitch: Boolean) {
+    repo.setHelperMobileData(mobileData)
+    repo.setHelper(true)
+    when {
+        !BatteryExemption.granted(context) -> BatteryExemption.request(context)
+        offerWifiSwitch -> openWifiSettings(context)
+    }
+}
+
+/**
+ * Turning the helper on: checks for a public IPv6 address first and, when
+ * mobile data would make the phone reachable, asks about using it. Returns
+ * the action to run and the dialog to place in the composition.
+ */
+@Composable
+private fun rememberHelperStarter(repo: MeshRepository): Pair<() -> Unit, @Composable () -> Unit> {
+    val context = LocalContext.current
+    var prompt by remember { mutableStateOf<NetworkPrompt?>(null) }
+    val start: () -> Unit = {
+        val p = networkPrompt(context)
+        if (p == null) startHelper(repo, context, mobileData = false, offerWifiSwitch = false) else prompt = p
+    }
+    val dialog: @Composable () -> Unit = {
+        prompt?.let { p ->
+            val why = when (p) {
+                NetworkPrompt.SWITCH_TO_MOBILE ->
+                    "Your Wi-Fi doesn't give this phone a public IPv6 address, so your contacts' phones can't connect to it " +
+                        "directly. Many mobile networks do.\n\nTo help over mobile data, turn Wi-Fi off while the phone is " +
+                        "plugged in. This uses your data plan."
+                NetworkPrompt.USE_MOBILE ->
+                    "Your mobile network gives this phone a public IPv6 address, so your contacts' phones can connect to it " +
+                        "directly.\n\nHelping over mobile data uses your data plan while the phone is plugged in. " +
+                        "Without it, this phone only helps on Wi-Fi."
+            }
+            AlertDialog(
+                onDismissRequest = { prompt = null },
+                title = { Text("Help over mobile data?") },
+                text = { Text(why) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        prompt = null
+                        startHelper(repo, context, mobileData = true, offerWifiSwitch = p == NetworkPrompt.SWITCH_TO_MOBILE)
+                    }) { Text("Use mobile data", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        prompt = null
+                        startHelper(repo, context, mobileData = false, offerWifiSwitch = false)
+                    }) { Text("Wi-Fi only", color = Mesh.Muted) }
+                },
+            )
+        }
+    }
+    return start to dialog
+}
 
 /** Suggested once after onboarding; off until accepted. */
 @Composable
 fun HelperOfferDialog(repo: MeshRepository) {
     val me by repo.me.collectAsState()
     var show by remember { mutableStateOf(false) }
+    val (turnOn, networkDialog) = rememberHelperStarter(repo)
+    networkDialog()
     LaunchedEffect(me) {
         if (me != null && !repo.settings.helperOffered && repo.settings.nodeRole.value == NodeRole.OFF) show = true
     }
     if (!show) return
-    val context = LocalContext.current
     fun done() {
         repo.settings.helperOffered = true
         show = false
@@ -326,8 +417,7 @@ fun HelperOfferDialog(repo: MeshRepository) {
         confirmButton = {
             TextButton(onClick = {
                 done()
-                repo.setHelper(true)
-                if (!BatteryExemption.granted(context)) BatteryExemption.request(context)
+                turnOn()
             }) { Text("Help", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = { TextButton(onClick = ::done) { Text("Not now", color = Mesh.Muted) } },
@@ -339,10 +429,17 @@ fun HelperOfferDialog(repo: MeshRepository) {
 fun HelperSettings(repo: MeshRepository) {
     val context = LocalContext.current
     val role by repo.settings.nodeRole.collectAsState()
+    val mobileData by repo.settings.helperMobileData.collectAsState()
     val on = role == NodeRole.HELPER
+    val (turnOn, networkDialog) = rememberHelperStarter(repo)
+    networkDialog()
     var node by remember { mutableStateOf<LocalNode?>(null) }
+    var network by remember { mutableStateOf(PublicIpv6.current(context)) }
     if (on) {
-        PollWhileVisible(periodMs = 5_000) { node = attempt { repo.io { localNode() } }.getOrNull() }
+        PollWhileVisible(periodMs = 5_000) {
+            node = attempt { repo.io { localNode() } }.getOrNull()
+            network = PublicIpv6.current(context)
+        }
     } else {
         LaunchedEffect(Unit) { node = null }
     }
@@ -353,21 +450,46 @@ fun HelperSettings(repo: MeshRepository) {
         }
         Switch(
             checked = on,
-            onCheckedChange = {
-                repo.setHelper(it)
-                if (it && !BatteryExemption.granted(context)) BatteryExemption.request(context)
-            },
+            onCheckedChange = { if (it) turnOn() else repo.setHelper(false) },
             colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
         )
     }
     if (on) {
+        HorizontalDivider(color = Mesh.LineSoft)
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Also use mobile data", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Mobile networks often give the phone a public IPv6 address, so contacts can connect to it directly. " +
+                        "Uses your data plan.",
+                    fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
+                )
+            }
+            Switch(
+                checked = mobileData,
+                onCheckedChange = { repo.setHelperMobileData(it) },
+                colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+            )
+        }
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val n = node
             Text(
-                if (n == null) "Waiting for the charger and Wi-Fi."
-                else "Running: ${reachabilityText(n.info.reachability).first.lowercase()}, ${heldFor(n.info.accounts)}.",
+                when {
+                    n != null -> "Running: ${reachabilityText(n.info.reachability).first.lowercase()}, ${heldFor(n.info.accounts)}."
+                    mobileData -> "Waiting for the charger and a connection."
+                    else -> "Waiting for the charger and Wi-Fi."
+                },
                 fontSize = 13.sp, color = Mesh.TealDark,
             )
+            if (mobileData && network.link == PublicIpv6.Link.WIFI && !network.publicV6) {
+                Text(
+                    "On Wi-Fi without a public IPv6 address, so contacts can't connect in. Turn Wi-Fi off to help over mobile data.",
+                    fontSize = 12.sp, color = Mesh.AmberInk, lineHeight = 17.sp,
+                )
+                TextButton(onClick = { openWifiSettings(context) }) {
+                    Text("Wi-Fi settings", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold)
+                }
+            }
             Text(HOME_IP_NOTE, fontSize = 12.sp, color = Mesh.Muted, lineHeight = 17.sp)
         }
     }

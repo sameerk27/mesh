@@ -421,9 +421,18 @@ class MeshRepository(context: Context) : EventListener {
             Helper.schedule(app)
         } else {
             if (settings.nodeRole.value == NodeRole.HELPER) settings.setNodeRole(NodeRole.OFF)
+            // Ask again next time rather than keep spending data unasked.
+            settings.setHelperMobileData(false)
             Helper.cancel(app)
             scope.launch { runCatching { stopNode() } }
         }
+    }
+
+    /** Let the helper run on mobile data too, or only on unmetered Wi-Fi. */
+    fun setHelperMobileData(on: Boolean) {
+        if (settings.helperMobileData.value == on) return
+        settings.setHelperMobileData(on)
+        if (settings.nodeRole.value == NodeRole.HELPER) Helper.networkRuleChanged(app)
     }
 
     /** First launch on a spare phone: be a dedicated node (§7.6.5). */

@@ -632,12 +632,14 @@ FCM is not used. A user who wants to rely on Google can choose a UnifiedPush dis
 | Mode | Where | Runs when | Roles | Who may use it |
 |---|---|---|---|---|
 | **Off** | any phone | — | none (plain client) | — |
-| **Helper** | the user's everyday phone | Only while **plugged in and on unmetered Wi-Fi** (charging or held at a charge limit) | Mailbox always; DHT server and relay only while reachable (§7.6.3) | The owner's contacts (`friends` scope) |
+| **Helper** | the user's everyday phone | Only while **plugged in and on unmetered Wi-Fi** (charging or held at a charge limit), or on any network if the owner allows mobile data | Mailbox always; DHT server and relay only while reachable (§7.6.3) | The owner's contacts (`friends` scope) |
 | **Dedicated** | a spare phone left plugged in at home | Always, starting at boot | All roles of §7.1, push sender optional | `friends` (default) or `open` |
 
 A dedicated node is a separate install of the same APK. At first launch the user picks **"Use this phone as a node"** instead of creating an identity. That phone never holds an IK or any chats.
 
 Requiring charging is a deliberate choice. A phone on the charger is not in Doze, so it can keep sockets open without wake-lock tricks, and it isn't using its own battery. Requiring unmetered Wi-Fi keeps other people's traffic off the owner's data plan.
+
+**Mobile data (opt-in).** Many mobile networks give phones a public IPv6 address and let inbound connections through (tested on Jio in Dec 2026: inbound TCP and UDP both reached the phone), while most home Wi-Fi gives no public address. So turning the helper on checks the active network first. On Wi-Fi with no global IPv6 address it suggests switching to mobile data; on mobile data with one it asks whether to use it. Mobile data stays off unless the owner agrees, because it spends their data plan, and turning the helper off clears the choice. Phones and nodes listen on IPv6 as well as IPv4 (best effort: a host without IPv6 just skips it).
 
 #### 7.6.2 Node key and process
 
