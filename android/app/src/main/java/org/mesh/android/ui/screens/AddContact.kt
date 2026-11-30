@@ -89,7 +89,7 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                     when {
                         r == null -> CircularProgressIndicator(color = Mesh.Teal)
                         r.isSuccess -> QrCode(r.getOrThrow(), Modifier.size(232.dp), "Your contact QR code")
-                        else -> NoCard(r.exceptionOrNull()!!) { nav.navigate(Routes.NETWORK) }
+                        else -> NoCard(r.exceptionOrNull()!!, onScan = { nav.navigate(Routes.scan(ScanMode.CONTACT)) }) { nav.navigate(Routes.NETWORK) }
                     }
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -139,10 +139,20 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
 }
 
 @Composable
-private fun NoCard(e: Throwable, onAddNode: () -> Unit) {
+private fun NoCard(e: Throwable, onScan: () -> Unit, onAddNode: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(e.userMessage(), textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp)
-        if (e is MeshException.NoNode) PrimaryButton("Add a node", onAddNode, height = 48.dp)
+        if (e is MeshException.NoNode) {
+            // P12-e: no dead end. Scanning a friend who has a node takes it
+            // (P12-c, D23), and then this code works.
+            Text(
+                "Your code needs a node. Scan a friend's code first: if they have a node, you can use it.",
+                textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp, lineHeight = 20.sp,
+            )
+            PrimaryButton("Scan a friend's code", onScan, height = 44.dp)
+            TextButton(onClick = onAddNode) { Text("Or add a node", color = Mesh.TealDark) }
+        } else {
+            Text(e.userMessage(), textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp)
+        }
     }
 }
 

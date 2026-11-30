@@ -297,24 +297,33 @@ pub(crate) fn contact_node_addrs(db: &Db<'_>) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// A contact who runs a phone node (or knows a server) lets us keep a
-/// mailbox there: with fewer than 3 enabled nodes, take the nodes from their
-/// card that announce an availability (§7.6.6, §7.6.7). Old cards say 0 and
-/// are left alone. Cards we already handed out don't list the new node.
-fn adopt_contact_nodes(db: &Db<'_>, card: &ContactCard) -> Result<()> {
-    let now = now_ms() / 1000;
+/// A node a contact offers in their card (P12-c): one we may keep a
+/// mailbox on, if we choose to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferedNode {
+    /// The node's address (ends in `/p2p/<PeerId>`).
+    pub addr: String,
+    /// `availability` from their card: always-on or intermittent (§7.6.6).
+    pub availability: u32,
+    /// Our node row for it, when we already use it.
+    pub node_id: Option<i64>,
+}
+
+/// The nodes `card` offers: mailboxes that announce an availability (old
+/// cards say 0 and offer nothing) at a dialable address (§7.6.6, §7.6.7).
+fn offers(card: &ContactCard) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
     for mb in &card.mailboxes {
         if mb.availability == availability::UNKNOWN {
             continue;
         }
-        let enabled = db.nodes()?.into_iter().filter(|n| n.enabled).count();
-        let Some(addr) = mb.node_addrs.iter().find(|a| a.contains("/p2p/")) else { continue };
-        let known = db.nodes()?.iter().any(|n| &n.addr == addr);
-        if known || enabled < 3 {
-            db.add_node_with(addr, NodeKind::Contact, mb.availability, now)?;
+        if let Some(addr) = mb.node_addrs.iter().find(|a| a.contains("/p2p/"))
+            && !out.iter().any(|(a, _)| a == addr)
+        {
+            out.push((addr.clone(), mb.availability));
         }
     }
-    Ok(())
+    out
 }
 
 /// Contact card stored with a contact, decoded (it was verified when added).
@@ -644,6 +653,27 @@ fn send_card_to_contacts(db: &Db<'_>, me: &mut Me) -> Result<()> {
     Ok(())
 }
 
+/// The nodes our cards name right now (§7.6.6), as a sorted set of ids.
+fn card_nodes(db: &Db<'_>) -> Result<Vec<i64>> {
+    let mut ids: Vec<i64> = pick_mailboxes(db.nodes()?).into_iter().map(|n| n.id).collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// P12-d: after a change to our node list, contacts get our card again if
+/// the nodes it names changed (`before` from [`card_nodes`]), so they stop
+/// depositing at a node we dropped and learn of a new one without us
+/// showing our code again. Compared only around explicit changes, never on
+/// uptime re-ranking, so cards don't churn. True if anything was queued.
+fn cards_follow_nodes(db: &Db<'_>, me: Option<&mut Me>, before: &[i64]) -> Result<bool> {
+    let Some(me) = me else { return Ok(false) }; // a dedicated node phone has no cards
+    if card_nodes(db)? == before {
+        return Ok(false);
+    }
+    send_card_to_contacts(db, me)?;
+    Ok(true)
+}
+
 /// Most retired secrets remembered; records under older ones expire on
 /// their own within the 36 h record TTL.
 const MAX_RETIRED_SECRETS: usize = 8;
@@ -951,16 +981,35 @@ impl MeshCore {
         self.inner.lock().me.as_ref().map(|m| m.display_name.clone())
     }
 
-    /// Add a community node (multiaddr) to put in our cards.
+    /// Add a community node (multiaddr) to put in our cards. Contacts get
+    /// our card again if it now names this node (P12-d).
     pub fn add_node(&self, addr: &str) -> Result<i64> {
-        Ok(self.inner.lock().store.db().add_node(addr, now_ms() / 1000)?)
+        self.change_nodes(|db| Ok(db.add_node(addr, now_ms() / 1000)?))
     }
 
     /// Add our own dedicated phone node after pairing (§7.6.5): always-on,
     /// and we administer it.
     pub fn add_paired_node(&self, addr: &str) -> Result<i64> {
-        let db = self.inner.lock();
-        Ok(db.store.db().add_node_with(addr, NodeKind::Paired, availability::ALWAYS_ON, now_ms() / 1000)?)
+        self.change_nodes(|db| Ok(db.add_node_with(addr, NodeKind::Paired, availability::ALWAYS_ON, now_ms() / 1000)?))
+    }
+
+    /// Run a change to our node list in one transaction, then send contacts
+    /// our card if the nodes it names changed (P12-d).
+    fn change_nodes<T>(&self, f: impl FnOnce(&Db<'_>) -> Result<T>) -> Result<T> {
+        let (out, sent) = {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            store.write(|db| {
+                let before = card_nodes(db)?;
+                let out = f(db)?;
+                let sent = cards_follow_nodes(db, me.as_mut(), &before)?;
+                Ok::<_, CoreError>((out, sent))
+            })?
+        };
+        if sent {
+            self.wake();
+        }
+        Ok(out)
     }
 
     /// The helper node on this phone is at `addr` (§7.6.1). It goes into our
@@ -976,7 +1025,12 @@ impl MeshCore {
             let State { store, me, .. } = &mut *st;
             store.write(|db| {
                 let before = db.nodes()?.into_iter().find(|n| n.kind == NodeKind::Own);
+                let named = card_nodes(db)?;
                 let id = db.upsert_own_node(addr, now_ms() / 1000)?;
+                // The helper's first start puts it in our cards: everyone gets them (P12-d).
+                if cards_follow_nodes(db, me.as_mut(), &named)? {
+                    return Ok::<_, CoreError>((id, true));
+                }
                 let moved = before.is_some_and(|n| n.id == id && n.addr != addr);
                 let mut sent = false;
                 if let (true, Some(me)) = (moved, me.as_mut()) {
@@ -1067,9 +1121,44 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().nodes()?)
     }
 
-    /// Forget a node, its mailbox account and the inboxes on it.
+    /// The nodes contact `contact` offers in their card, and which we use
+    /// (P12-c). Taking one is the user's choice: [`Self::use_offered_node`].
+    pub fn offered_nodes(&self, contact: ContactId) -> Result<Vec<OfferedNode>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+        let ours = db.nodes()?;
+        Ok(offers(&card_of(&c)?)
+            .into_iter()
+            .map(|(addr, availability)| {
+                let node_id = ours.iter().find(|n| n.addr == addr).map(|n| n.id);
+                OfferedNode { addr, availability, node_id }
+            })
+            .collect())
+    }
+
+    /// Keep a mailbox on a node contact `contact` offers (P12-c). Only an
+    /// address their card offers is accepted, and only from a contact we
+    /// accepted. Our cards then name it if it ranks in our top three, and
+    /// contacts get them (P12-d). Stop with [`Self::remove_node`].
+    pub fn use_offered_node(&self, contact: ContactId, addr: &str) -> Result<i64> {
+        self.change_nodes(|db| {
+            let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+            if c.state != ContactState::Accepted {
+                return Err(CoreError::ContactNotAccepted);
+            }
+            let (_, availability) = offers(&card_of(&c)?)
+                .into_iter()
+                .find(|(a, _)| a == addr)
+                .ok_or(CoreError::Rejected("that node isn't offered by this contact"))?;
+            Ok(db.add_node_with(addr, NodeKind::Contact, availability, now_ms() / 1000)?)
+        })
+    }
+
+    /// Forget a node, its mailbox account and the inboxes on it. Contacts
+    /// get our card again without it, so they stop depositing there (P12-d).
     pub fn remove_node(&self, id: i64) -> Result<()> {
-        Ok(self.inner.lock().store.db().remove_node(id)?)
+        self.change_nodes(|db| Ok(db.remove_node(id)?))
     }
 
     /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.
@@ -1099,8 +1188,17 @@ impl MeshCore {
         if ik == me.ik.public() {
             return Err(CoreError::OwnCard);
         }
+        // Their nodes are offered, not taken (P12-c): see `offered_nodes`.
+        // Except with no node at all: without one we can't even send our
+        // card, so we use what they offer (D23). It shows on their contact
+        // info like any other, where the user can stop using it.
         store.write(|db| {
-            adopt_contact_nodes(db, &card)?;
+            if db.nodes()?.iter().all(|n| !n.enabled) {
+                let now = now_ms() / 1000;
+                for (addr, availability) in offers(&card).into_iter().take(3) {
+                    db.add_node_with(&addr, NodeKind::Contact, availability, now)?;
+                }
+            }
             if let Some(c) = db.contact_by_identity(&ik)? {
                 if c.state == ContactState::Blocked {
                     return Err(CoreError::ContactBlocked);

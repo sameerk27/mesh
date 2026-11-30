@@ -261,6 +261,8 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     var confirmUnblock by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
+    // Nodes this contact offers (P12-c), and which we use.
+    val offered by rememberLoad(repo, id) { offeredNodes(id) }
     val c = contact?.getOrNull() ?: return
 
     /** One call at a time; a failure stays on screen (P11-d). */
@@ -300,6 +302,12 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                         fontSize = 13.sp, color = Mesh.Muted, lineHeight = 19.sp,
                     )
                 }
+            }
+            offered?.getOrNull()?.takeIf { it.isNotEmpty() }?.let { nodes ->
+                OfferedNodes(c.displayName, nodes, enabled = !working && c.status == ContactStatus.ACCEPTED,
+                    onUse = { addr -> act { repo.io { useOfferedNode(id, addr) }; repo.refresh() } },
+                    onStop = { nodeId -> act { repo.io { removeNode(nodeId) }; repo.refresh() } },
+                )
             }
             if (c.status != ContactStatus.BLOCKED) {
                 SecondaryButton("Block ${c.displayName}", { confirm = true }, danger = true)
@@ -379,5 +387,56 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             },
             dismissButton = { TextButton(enabled = !blocking, onClick = { confirm = false; blockError = null }) { Text("Cancel") } },
         )
+    }
+}
+
+/**
+ * The nodes a contact offers in their card (P12-c): use one to keep a
+ * mailbox there, or stop. Their node only lets in people they accepted.
+ */
+@Composable
+private fun OfferedNodes(
+    name: String,
+    nodes: List<org.mesh.ffi.OfferedNodeItem>,
+    enabled: Boolean,
+    onUse: (String) -> Unit,
+    onStop: (Long) -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp)),
+    ) {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                if (nodes.size == 1) "$name offers a node" else "$name offers ${nodes.size} nodes",
+                fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "Use one to keep a mailbox there: messages wait on it while your phone is off. " +
+                    "$name's node sees your internet address, never what you send.",
+                fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
+            )
+        }
+        nodes.forEach { n ->
+            HorizontalDivider(color = Mesh.LineSoft)
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(nodeHost(n.addr), fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        (if (n.alwaysOn) "Always on" else "A phone: only while it charges on Wi-Fi") +
+                            (if (n.nodeId != null) " · in use" else ""),
+                        fontSize = 12.sp, color = if (n.nodeId != null) Mesh.TealDark else Mesh.Muted,
+                    )
+                }
+                val id = n.nodeId
+                if (id == null) {
+                    TextButton(onClick = { onUse(n.addr) }, enabled = enabled) { Text("Use", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+                } else {
+                    TextButton(onClick = { onStop(id) }, enabled = enabled) { Text("Stop using", color = Mesh.Muted) }
+                }
+            }
+        }
     }
 }

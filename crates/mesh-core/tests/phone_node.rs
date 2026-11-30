@@ -83,15 +83,20 @@ async fn paired_phone_node_serves_friends_only() {
     let stats = alice.node_stats(node_id).await.unwrap();
     assert_eq!((stats.scope(), stats.admins, stats.accounts), (NodeScope::Friends, 1, 1));
 
-    // Bob has no node: he takes Alice's from her card.
+    // Bob has no node at all, so adding Alice uses the one her card offers
+    // (D23): without it he couldn't even send his card. It shows as in use.
     let bob = start_agent(&dir.path().join("bob"), "Bob", false).await;
     let alice_at_bob = bob.add_contact(&alice_card).await.unwrap();
+    let offered = bob.core().offered_nodes(alice_at_bob).unwrap();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].availability, availability::ALWAYS_ON);
+    assert!(offered[0].node_id.is_some(), "taken: Bob had no node");
     let bob_nodes = bob.core().nodes().unwrap();
     assert_eq!(bob_nodes.len(), 1);
     assert_eq!(bob_nodes[0].kind, NodeKind::Contact);
     let bob_card = bob.core().my_contact_card_qr().unwrap();
 
-    // Carol has Alice's card too, but Alice never adds her.
+    // Carol has Alice's card too (and so her node), but Alice never adds her.
     let carol = start_agent(&dir.path().join("carol"), "Carol", false).await;
     carol.add_contact(&alice_card).await.unwrap();
     carol.sync_mailboxes().await.unwrap();

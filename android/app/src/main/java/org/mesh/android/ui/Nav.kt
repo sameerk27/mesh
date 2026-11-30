@@ -145,73 +145,6 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 private const val RELOAD_GAP_MS = 100L
 
 /**
- * The messages of one conversation that are on hand (P11-a). It starts
- * with the newest [PAGE] and grows as the user scrolls up ([loadOlder]).
- * After a core event it reloads only what it holds, from its oldest message
- * to the newest, so the cost follows what's loaded, not the chat's history.
- * Before, every event copied the whole conversation, thumbnails included,
- * across the FFI.
- */
-class ChatWindow internal constructor(
-    private val repo: MeshRepository,
-    private val page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
-    private val from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
-) {
-    /** Display order, oldest first. */
-    var messages by mutableStateOf<List<MessageItem>>(emptyList())
-        private set
-
-    /** Older messages exist that aren't loaded yet. */
-    var hasOlder by mutableStateOf(false)
-        private set
-
-    /** The first load finished (an empty list then means an empty chat). */
-    var loaded by mutableStateOf(false)
-        private set
-
-    private val lock = Mutex()
-
-    /** Reload what's held; after a core event. */
-    internal suspend fun reload() = lock.withLock {
-        val held = messages
-        val oldest = held.firstOrNull()
-        val next = attempt {
-            if (oldest == null) {
-                repo.io { this.page(null, PAGE.toUInt()) }.also { hasOlder = it.size >= PAGE }
-            } else {
-                try {
-                    repo.io { this.from(oldest.id, WINDOW.toUInt()) }.also { if (it.size >= WINDOW) hasOlder = true }
-                } catch (e: MeshException.NotFound) {
-                    // The oldest message we held is gone (deleted): start again from the newest.
-                    val size = maxOf(PAGE, held.size)
-                    repo.io { this.page(null, size.toUInt()) }.also { hasOlder = it.size >= size }
-                }
-            }
-        }
-        next.onSuccess { messages = it }.onFailure { Log.w("ChatWindow", "reload failed", it) }
-        loaded = true
-    }
-
-    /** The user scrolled near the top: load the page before the oldest held. */
-    suspend fun loadOlder() = lock.withLock {
-        val oldest = messages.firstOrNull() ?: return@withLock
-        if (!hasOlder) return@withLock
-        attempt { repo.io { this.page(oldest.id, PAGE.toUInt()) } }
-            .onSuccess { older ->
-                hasOlder = older.size >= PAGE
-                messages = older + messages
-            }
-            .onFailure { Log.w("ChatWindow", "older page failed", it) }
-    }
-
-    companion object {
-        const val PAGE = 50
-        /** The most a window holds; a reload past it keeps the newest. */
-        const val WINDOW = 5_000
-    }
-}
-
-/**
  * A [ChatWindow] for one conversation, reloaded after core events like
  * [rememberLoad] (one load at a time, the latest change next, spaced
  * [RELOAD_GAP_MS] apart).
@@ -223,7 +156,12 @@ fun rememberChatWindow(
     page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
     from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
 ): ChatWindow {
-    val window = remember(key) { ChatWindow(repo, page, from) }
+    val window = remember(key) {
+        ChatWindow(
+            loadPage = { before, limit -> repo.io { this.page(before, limit.toUInt()) } },
+            loadFrom = { fromId, limit -> repo.io { this.from(fromId, limit.toUInt()) } },
+        )
+    }
     LaunchedEffect(window) {
         repo.version.collect {
             window.reload()
