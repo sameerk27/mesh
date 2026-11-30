@@ -59,3 +59,6 @@ jobs:
         with:
           name: mesh-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+          # Keep debug APKs a week, not the 90-day default: at ~37 MB each
+          # they filled the account's artifact storage and uploads failed.
+          retention-days: 7
