@@ -710,3 +710,43 @@ async fn contacts_nodes_are_offered_and_chosen() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// P12-a: default nodes let a fresh install make a code, come last in our
+/// cards, are added once (a removed one stays removed), and never change a
+/// node the user already has.
+#[tokio::test]
+async fn default_nodes_fill_in_last_and_stay_removed() {
+    const D1: &str = "/dns4/d1.example/udp/4001/quic-v1/p2p/12D3KooWDefaultOne";
+    const OWN: &str = "/dns4/own.example/udp/4001/quic-v1/p2p/12D3KooWOwnNode";
+    let card_nodes = |c: &MeshCore| -> Vec<String> {
+        let (_, card) = mesh_crypto::decode_qr(&c.my_contact_card_qr().unwrap()).unwrap();
+        card.mailboxes.into_iter().flat_map(|m| m.node_addrs).collect()
+    };
+    let core = MeshCore::open(Store::open_in_memory(&[0x31; 32]).unwrap(), Arc::new(Offline), fast()).unwrap();
+    core.create_identity("New").unwrap();
+    assert!(matches!(core.my_contact_card_qr(), Err(CoreError::NoMailboxNode)), "no node: no code");
+
+    // A fresh install gets a working code from the defaults.
+    assert_eq!(core.seed_default_nodes(&[D1, "/dns4/no-peer.example/tcp/1"]).unwrap(), 1, "no /p2p/: skipped");
+    assert_eq!(card_nodes(&core), [D1]);
+    assert_eq!(core.nodes().unwrap()[0].kind, NodeKind::Default);
+
+    // Our own always-on node comes first; the default only fills in.
+    core.add_paired_node(OWN).unwrap();
+    assert_eq!(card_nodes(&core), [OWN, D1]);
+    for n in 0..2 {
+        core.add_paired_node(&format!("/dns4/p{n}.example/udp/4001/quic-v1/p2p/12D3KooWPaired{n}")).unwrap();
+    }
+    assert!(!card_nodes(&core).contains(&D1.to_string()), "three of our own: no default");
+
+    // Added once: a default the user removed isn't added back.
+    let d1 = core.nodes().unwrap().into_iter().find(|n| n.addr == D1).unwrap().id;
+    core.remove_node(d1).unwrap();
+    assert_eq!(core.seed_default_nodes(&[D1]).unwrap(), 0);
+    assert!(!core.nodes().unwrap().iter().any(|n| n.addr == D1));
+
+    // A node the user already has keeps its kind when it is also a default.
+    assert_eq!(core.seed_default_nodes(&[OWN]).unwrap(), 1);
+    assert_eq!(core.nodes().unwrap().into_iter().find(|n| n.addr == OWN).unwrap().kind, NodeKind::Paired);
+    core.shutdown().await;
+}

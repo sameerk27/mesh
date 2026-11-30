@@ -279,6 +279,10 @@ pub enum NodeKind {
     /// The helper node on this phone (§7.6.1): listed in our cards so our
     /// contacts can take it as a mailbox.
     Own,
+    /// Shipped with the app (P12-a): always on, open to anyone. Used last,
+    /// so a fresh install works and nobody depends on it once they have
+    /// nodes of their own or their contacts'.
+    Default,
 }
 
 impl NodeKind {
@@ -288,6 +292,7 @@ impl NodeKind {
             Self::Paired => 1,
             Self::Contact => 2,
             Self::Own => 3,
+            Self::Default => 4,
         }
     }
 
@@ -296,6 +301,7 @@ impl NodeKind {
             1 => Self::Paired,
             2 => Self::Contact,
             3 => Self::Own,
+            4 => Self::Default,
             _ => Self::Added,
         }
     }

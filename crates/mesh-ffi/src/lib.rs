@@ -254,6 +254,14 @@ fn init_logging() {
 /// How long a wake-up waits for the outbox (receipts) after fetching.
 const WAKE_DRAIN: Duration = Duration::from_secs(10);
 
+/// Nodes the app ships with (P12-a, decision D22): always-on servers that
+/// let a fresh install make a contact code and reach contacts on any
+/// network. Each entry is a full multiaddr ending in `/p2p/<PeerId>`: one
+/// address from the node's `MESHNODE1:` line (docs/SERVER_SETUP.md, step
+/// 14). New entries are added on the next start; one the user removed is
+/// never added back. Empty until the project's nodes exist.
+const DEFAULT_NODES: &[&str] = &[];
+
 fn agent_config() -> AgentConfig {
     AgentConfig {
         // The app is in the foreground while the agent runs (P4); poll
@@ -491,6 +499,11 @@ impl MeshClient {
         {
             let _ctx = rt.enter();
             let s = MeshCore::open(shared.open_store()?, Arc::new(Offline), Config::default())?;
+            // New default nodes from this build (P12-a). A failure here must
+            // not stop the app opening: they are a convenience, not the data.
+            if let Err(e) = s.seed_default_nodes(DEFAULT_NODES) {
+                tracing::warn!(error = %e, "could not add the default nodes");
+            }
             shared.install(Session::Offline(s));
         }
         Ok(Arc::new(Self { rt: Some(rt), shared }))

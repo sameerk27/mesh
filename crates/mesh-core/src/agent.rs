@@ -114,15 +114,21 @@ impl Agent {
         rows.sort_by(|a, b| {
             (b.last_ok > 0).cmp(&(a.last_ok > 0)).then(b.always_on().cmp(&a.always_on())).then(b.last_ok.cmp(&a.last_ok))
         });
-        let nodes: Vec<Multiaddr> =
-            rows.into_iter().filter_map(|n| n.addr.parse().ok()).filter(|a| peer_of(a).is_some()).collect();
+        // Default nodes (P12-a) go last, after contacts' nodes: they are the
+        // fallback, not the network.
+        let (defaults, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|n| n.kind == NodeKind::Default);
+        let dialable = |rows: Vec<mesh_store::NodeRow>| -> Vec<Multiaddr> {
+            rows.into_iter().filter_map(|n| n.addr.parse().ok()).filter(|a| peer_of(a).is_some()).collect()
+        };
+        let nodes = dialable(rows);
+        let defaults = dialable(defaults);
         let from_contacts: Vec<Multiaddr> = crate::core::contact_node_addrs(&store.db())?
             .into_iter()
             .filter_map(|a| a.parse().ok())
             .filter(|a: &Multiaddr| peer_of(a).is_some() && !mesh_net::is_relayed(a))
             .collect();
         let shipped = std::mem::take(&mut cfg.net.bootstrap);
-        for n in nodes.iter().chain(&from_contacts).chain(&shipped) {
+        for n in nodes.iter().chain(&from_contacts).chain(&defaults).chain(&shipped) {
             if !cfg.net.bootstrap.contains(n) && cfg.net.bootstrap.len() < 16 {
                 cfg.net.bootstrap.push(n.clone());
             }

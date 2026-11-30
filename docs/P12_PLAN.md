@@ -72,6 +72,16 @@ Nodes in `friends` scope already admit only the owner's accepted contacts (§7.6
 ## 5. Phases
 
 ### P12-a · Default nodes (G1, G2) · M
+
+**Status: built; waiting for the nodes themselves (D22).**
+- **The list:** `DEFAULT_NODES` in `crates/mesh-ffi/src/lib.rs`, empty for now. Going live is one line per node: its `MESHNODE1:` address (docs/SERVER_SETUP.md §18).
+- **Node kind:** `NodeKind::Default` (code 4). No migration: the `kind` column takes any integer.
+- **Adding them:** on every app start, `MeshCore::seed_default_nodes` adds defaults this install hasn't added before. It remembers every address it has added (setting `default_nodes_seen`), so one the user removed is never added back. A node the user already has keeps its kind. Addresses without `/p2p/` are skipped. Contacts get our card if it changes (P12-d).
+- **In our card (D24):** `pick_mailboxes` puts default nodes last, so they fill a card only while we have fewer than three others. A fresh install gets a working code from them.
+- **Finding the network:** `Agent::start` dials our nodes, then contacts' nodes, then defaults.
+- **Android:** the Network screen lists defaults last as "Mesh default node". Removing one warns that it won't come back.
+- **Test:** `default_nodes_fill_in_last_and_stay_removed`: no node, no code; a code from a default; own nodes first; three of our own, no default; a removed default stays removed; an existing node keeps its kind. It fails with the default-last ordering removed.
+- **Still to do once nodes exist:** drop the node step from onboarding (P12-e) and run the done criteria in §6.
 | Task | Area | Size |
 |---|---|---|
 | Stand up the default nodes per D22, with `mesh-node` on IPv4 and IPv6 and push on. `deploy/` has the Dockerfile and systemd unit. | ops | S |
