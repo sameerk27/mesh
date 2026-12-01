@@ -312,7 +312,11 @@ private const val HELPER_TEXT =
 
 /** What to ask before the helper starts, from the network the phone is on now. */
 private enum class NetworkPrompt {
-    /** On Wi-Fi with no public IPv6: contacts can't connect in, and mobile data may fix that. */
+    /**
+     * On Wi-Fi. Even with a public IPv6 address, home routers usually block
+     * incoming connections, so contacts on mobile data can't reach the
+     * helper; mobile data may fix that.
+     */
     SWITCH_TO_MOBILE,
     /** On mobile data with public IPv6: contacts can connect in, at the cost of data. */
     USE_MOBILE,
@@ -321,7 +325,7 @@ private enum class NetworkPrompt {
 private fun networkPrompt(context: Context): NetworkPrompt? {
     val now = PublicIpv6.current(context)
     return when {
-        now.link == PublicIpv6.Link.WIFI && !now.publicV6 -> NetworkPrompt.SWITCH_TO_MOBILE
+        now.link == PublicIpv6.Link.WIFI -> NetworkPrompt.SWITCH_TO_MOBILE
         now.link == PublicIpv6.Link.MOBILE && now.publicV6 -> NetworkPrompt.USE_MOBILE
         else -> null
     }
@@ -365,9 +369,9 @@ private fun rememberHelperStarter(repo: MeshRepository): Pair<() -> Unit, @Compo
         prompt?.let { p ->
             val why = when (p) {
                 NetworkPrompt.SWITCH_TO_MOBILE ->
-                    "Your Wi-Fi doesn't give this phone a public IPv6 address, so your contacts' phones can't connect to it " +
-                        "directly. Many mobile networks do.\n\nTo help over mobile data, turn Wi-Fi off while the phone is " +
-                        "plugged in. This uses your data plan."
+                    "Home Wi-Fi routers usually stop other phones from connecting in, so your contacts may not reach " +
+                        "this phone while it's on Wi-Fi. Many mobile networks let them, over IPv6.\n\nTo help over mobile " +
+                        "data, turn Wi-Fi off while the phone is plugged in. This uses your data plan."
                 NetworkPrompt.USE_MOBILE ->
                     "Your mobile network gives this phone a public IPv6 address, so your contacts' phones can connect to it " +
                         "directly.\n\nHelping over mobile data uses your data plan while the phone is plugged in. " +
@@ -481,9 +485,9 @@ fun HelperSettings(repo: MeshRepository) {
                 },
                 fontSize = 13.sp, color = Mesh.TealDark,
             )
-            if (mobileData && network.link == PublicIpv6.Link.WIFI && !network.publicV6) {
+            if (mobileData && network.link == PublicIpv6.Link.WIFI) {
                 Text(
-                    "On Wi-Fi without a public IPv6 address, so contacts can't connect in. Turn Wi-Fi off to help over mobile data.",
+                    "On Wi-Fi, where your router may stop contacts from connecting in. Turn Wi-Fi off to help over mobile data.",
                     fontSize = 12.sp, color = Mesh.AmberInk, lineHeight = 17.sp,
                 )
                 TextButton(onClick = { openWifiSettings(context) }) {

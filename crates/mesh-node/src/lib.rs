@@ -138,6 +138,28 @@ fn is_unspecified(m: &Multiaddr) -> bool {
     })
 }
 
+/// The address a helper lists in our cards, best first:
+/// 1. a confirmed public address;
+/// 2. a relay circuit (how an unreachable node serves mail, §7.6.3), which
+///    works even when a home router blocks incoming connections;
+/// 3. a public address it listens on directly, such as the global IPv6
+///    address a phone gets on mobile data, before AutoNAT confirms it: with
+///    no server there may be no peer to confirm it, and contacts on other
+///    networks can still try it;
+/// 4. a LAN address, for contacts on the same network.
+///
+/// Never loopback, unspecified, or Android's 464XLAT shim, which no other
+/// device can dial.
+fn pick_card_addr(external: &[Multiaddr], relayed: &[Multiaddr], listen: &[Multiaddr]) -> Option<Multiaddr> {
+    external
+        .iter()
+        .find(|m| mesh_net::is_public_addr(m))
+        .or_else(|| relayed.first())
+        .or_else(|| listen.iter().find(|m| mesh_net::is_public_addr(m)))
+        .or_else(|| listen.iter().find(|m| mesh_net::is_lan_dialable(m) && !is_unspecified(m)))
+        .cloned()
+}
+
 /// The same addresses with every TCP/UDP port set to 0 (any free port).
 fn any_port(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
     addrs
@@ -214,21 +236,12 @@ impl RunningNode {
     }
 
     /// The one address to put in our contact cards for a helper node
-    /// (§7.6.1, §7.6.9): a confirmed public address if there is one, else a
-    /// relay circuit (how an unreachable node serves mail, §7.6.3), else a
-    /// LAN address for contacts on the same network. Never loopback or
-    /// Android's 464XLAT shim, which no other device can dial. `None` until
-    /// the node listens on something usable.
+    /// (§7.6.1, §7.6.9); see [`pick_card_addr`]. `None` until the node
+    /// listens on something usable.
     pub async fn card_addr(&self) -> Option<Multiaddr> {
         let a = self.net.addresses().await.ok()?;
         let with_peer = |m: Multiaddr| if peer_of(&m).is_some() { m } else { m.with(Protocol::P2p(self.peer_id)) };
-        a.external
-            .iter()
-            .find(|m| mesh_net::is_public_addr(m))
-            .or_else(|| a.relayed.first())
-            .or_else(|| a.listen.iter().find(|m| mesh_net::is_lan_dialable(m) && !is_unspecified(m)))
-            .cloned()
-            .map(with_peer)
+        pick_card_addr(&a.external, &a.relayed, &a.listen).map(with_peer)
     }
 
     /// Whether others can dial this node (§7.6.3).
@@ -525,6 +538,31 @@ mod tests {
         assert_eq!(r.status(), MbxStatus::MbxBadRequest, "no op");
         holder.join().unwrap();
         node.stop().await;
+    }
+
+    #[test]
+    fn card_addr_prefers_public_ipv6_over_lan() {
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let lan = m("/ip4/192.168.31.45/udp/4001/quic-v1");
+        let shim = m("/ip4/192.0.0.8/tcp/4001");
+        let v6 = m("/ip6/2409:40c1:5463:6d49:b0f5:5bff:fe26:c9a7/udp/4001/quic-v1");
+        let relay = m("/ip4/203.0.113.9/tcp/4001/p2p/12D3KooWHKQdssMksNUVLEYeuEJhppu1sAs3RWikM2tebWLtJAef/p2p-circuit");
+        let confirmed = m("/ip4/8.8.4.4/tcp/4001");
+
+        // On mobile data with no server: the public IPv6 listen address, never the shim.
+        let listen = [shim.clone(), v6.clone()];
+        assert_eq!(pick_card_addr(&[], &[], &listen), Some(v6.clone()));
+        // A relay beats an address nobody has confirmed is reachable.
+        assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), &listen), Some(relay.clone()));
+        // On Wi-Fi with public IPv6 too: never the home LAN address first.
+        let listen = [lan.clone(), v6.clone()];
+        assert_eq!(pick_card_addr(&[], &[], &listen), Some(v6.clone()));
+        // A confirmed address still wins.
+        assert_eq!(pick_card_addr(std::slice::from_ref(&confirmed), &[], &listen), Some(confirmed));
+        // No public address: relay, then LAN; never the 464XLAT shim.
+        assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), &[lan.clone()]), Some(relay));
+        assert_eq!(pick_card_addr(&[], &[], &[shim.clone(), lan.clone()]), Some(lan));
+        assert_eq!(pick_card_addr(&[], &[], &[shim]), None);
     }
 
     #[test]

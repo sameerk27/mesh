@@ -24,7 +24,7 @@ The whole flow also runs on one machine: `cargo test -p mesh-core --test phone_n
 
 - **`MailboxUpdate` is not sent.** A card already handed out keeps the mailboxes it had. When you pair a node or take a contact's, show your code again to people who should use the new one.
 - **Choosing which contacts a node serves.** A paired node and a helper serve all your accepted contacts.
-- **Node addresses that change.** Cards carry a node's addresses, not just its PeerId. When a home IP or a helper's Wi-Fi changes, cards handed out earlier point at the old address until `MailboxUpdate` exists, or until you show your code again.
+- **Node addresses that change.** Cards carry a node's addresses, not just its PeerId. When a **helper's** address changes (new Wi-Fi, mobile data, a new IPv6 address), the app re-sends its card to affected contacts (§7.6.9), so they follow it as long as one message still gets through. A **paired** node or a home IP that changes still needs you to show your code again.
 
 ## 2. Phones
 

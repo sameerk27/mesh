@@ -344,8 +344,8 @@ impl Shared {
     /// List the helper in our cards (§7.6.1) at the address contacts can use
     /// now ([`RunningNode::card_addr`]). Called when the helper starts, when
     /// the network changes (new Wi-Fi, new IP) and every minute after, so a
-    /// changed address replaces the old one. Cards handed out earlier keep
-    /// the address they were made with (`MailboxUpdate` isn't sent yet, §7.6.9).
+    /// changed address replaces the old one, and the core re-sends our card
+    /// to contacts who hold the old address (`set_own_node`, §7.6.9).
     async fn refresh_own_node(&self, node: &RunningNode) {
         let Some(addr) = node.card_addr().await else { return };
         let Ok(session) = self.session() else { return };
