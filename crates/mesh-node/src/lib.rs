@@ -560,7 +560,7 @@ mod tests {
         // A confirmed address still wins.
         assert_eq!(pick_card_addr(std::slice::from_ref(&confirmed), &[], &listen), Some(confirmed));
         // No public address: relay, then LAN; never the 464XLAT shim.
-        assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), &[lan.clone()]), Some(relay));
+        assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), std::slice::from_ref(&lan)), Some(relay));
         assert_eq!(pick_card_addr(&[], &[], &[shim.clone(), lan.clone()]), Some(lan));
         assert_eq!(pick_card_addr(&[], &[], &[shim]), None);
     }
