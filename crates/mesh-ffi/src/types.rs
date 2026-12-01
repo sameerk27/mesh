@@ -447,6 +447,8 @@ pub enum NodeKind {
     Contact,
     /// The helper node on this phone.
     Own,
+    /// Shipped with the app (P12-a): always on, used last.
+    Default,
 }
 
 impl From<mesh_core::NodeKind> for NodeKind {
@@ -456,6 +458,7 @@ impl From<mesh_core::NodeKind> for NodeKind {
             mesh_core::NodeKind::Paired => Self::Paired,
             mesh_core::NodeKind::Contact => Self::Contact,
             mesh_core::NodeKind::Own => Self::Own,
+            mesh_core::NodeKind::Default => Self::Default,
         }
     }
 }

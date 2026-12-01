@@ -224,6 +224,16 @@ sudo cp /var/lib/mesh-node/node.key ~/node.key.backup && sudo chown "$USER" ~/no
 
 Then copy `~/node.key.backup` off the server, for example with `scp` from your computer, and delete it from the server's home folder.
 
+## 18. Make it a default node in the app (optional)
+
+So that every install uses it with no setup (P12-a), add one address from the `MESHNODE1:` line to `DEFAULT_NODES` in `crates/mesh-ffi/src/lib.rs`. Use the UDP (`/quic-v1`) one, and keep the `/p2p/<PeerId>` part:
+
+```rust
+const DEFAULT_NODES: &[&str] = &["/ip4/<SERVER_IP>/udp/4001/quic-v1/p2p/<PEER_ID>"];
+```
+
+Then build and ship the app. Installs add it on their next start. Its address and PeerId must then stay fixed: keep `node.key` (step 17) and a static IP, or every install keeps dialling an address that no longer works.
+
 ## Updating
 
 From the `mesh` folder, run each in turn:

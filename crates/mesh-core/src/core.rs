@@ -270,8 +270,14 @@ pub(crate) fn cursor(db: &Db<'_>, id: &MessageId, belongs: impl Fn(&MessageRow) 
 
 pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
     let mut nodes: Vec<NodeRow> = nodes.into_iter().filter(|n| n.enabled).collect();
+    // Default nodes last (P12-a, D24): they fill a card only while we have
+    // fewer than three of our own or our contacts'.
     nodes.sort_by(|a, b| {
-        b.always_on().cmp(&a.always_on()).then(b.uptime().total_cmp(&a.uptime())).then(a.id.cmp(&b.id))
+        (a.kind == NodeKind::Default)
+            .cmp(&(b.kind == NodeKind::Default))
+            .then(b.always_on().cmp(&a.always_on()))
+            .then(b.uptime().total_cmp(&a.uptime()))
+            .then(a.id.cmp(&b.id))
     });
     nodes.truncate(3);
     nodes
@@ -653,6 +659,10 @@ fn send_card_to_contacts(db: &Db<'_>, me: &mut Me) -> Result<()> {
     Ok(())
 }
 
+/// Every default node address this install has ever added (P12-a), one
+/// per line, so a default the user removed isn't added back.
+const SEEN_DEFAULTS: &str = "default_nodes_seen";
+
 /// The nodes our cards name right now (§7.6.6), as a sorted set of ids.
 fn card_nodes(db: &Db<'_>) -> Result<Vec<i64>> {
     let mut ids: Vec<i64> = pick_mailboxes(db.nodes()?).into_iter().map(|n| n.id).collect();
@@ -985,6 +995,36 @@ impl MeshCore {
     /// our card again if it now names this node (P12-d).
     pub fn add_node(&self, addr: &str) -> Result<i64> {
         self.change_nodes(|db| Ok(db.add_node(addr, now_ms() / 1000)?))
+    }
+
+    /// Add the app's default nodes (P12-a) that this install hasn't added
+    /// before. A default the user removed stays removed: we remember every
+    /// address ever added. One that the user already has keeps its kind.
+    /// Addresses without `/p2p/<PeerId>` are skipped. Returns how many were
+    /// added. Contacts get our card if it now names a default (P12-d).
+    pub fn seed_default_nodes(&self, addrs: &[&str]) -> Result<usize> {
+        if addrs.is_empty() {
+            return Ok(0);
+        }
+        self.change_nodes(|db| {
+            let mut seen: Vec<String> =
+                db.setting(SEEN_DEFAULTS)?.map(|v| v.lines().map(str::to_owned).collect()).unwrap_or_default();
+            let mut added = 0;
+            for &addr in addrs {
+                if seen.iter().any(|s| s == addr) {
+                    continue;
+                }
+                seen.push(addr.to_owned());
+                if !addr.contains("/p2p/") {
+                    tracing::warn!(addr, "default node without /p2p/<PeerId>: skipped");
+                    continue;
+                }
+                db.add_node_with(addr, NodeKind::Default, availability::ALWAYS_ON, now_ms() / 1000)?;
+                added += 1;
+            }
+            db.set_setting(SEEN_DEFAULTS, Some(&seen.join("\n")))?;
+            Ok(added)
+        })
     }
 
     /// Add our own dedicated phone node after pairing (§7.6.5): always-on,

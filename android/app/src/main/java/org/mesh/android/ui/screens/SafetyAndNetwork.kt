@@ -232,7 +232,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             "COMMUNITY NODES", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
             modifier = Modifier.padding(start = 20.dp, top = 24.dp, bottom = 8.dp),
         )
-        val list = nodes.orEmpty()
+        // Default nodes (P12-a) last: they are the fallback, used only when needed.
+        val list = nodes.orEmpty().sortedBy { it.kind == NodeKind.DEFAULT }
         if (list.isEmpty()) {
             Text(
                 "Mesh needs at least one community node. It holds your mailbox while your phone is off, and helps phones find each other. It only ever sees scrambled data.",
@@ -251,8 +252,11 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 title = { Text("Remove this node?") },
                 text = {
                     Text(
-                        if (n.inboxes > 0u) "${n.inboxes} of your contacts reach your mailbox through it. They will fall back to your other nodes, or to reaching you directly."
-                        else "Mesh will stop using it.",
+                        (if (n.inboxes > 0u) "${n.inboxes} of your contacts reach your mailbox through it. They will fall back to your other nodes, or to reaching you directly."
+                        else "Mesh will stop using it.") +
+                            if (n.kind == NodeKind.DEFAULT) {
+                                " It's one of Mesh's default nodes and won't be added back. Without it, you need a node of your own or a contact's."
+                            } else "",
                     )
                 },
                 confirmButton = {
@@ -338,6 +342,7 @@ private fun NodeRow(n: NodeStatus, online: Boolean, onOpen: () -> Unit, onRemove
             NodeKind.PAIRED -> add("your node")
             NodeKind.CONTACT -> add(if (n.alwaysOn) "a contact's node" else "a contact's phone")
             NodeKind.OWN -> add("this phone's helper")
+            NodeKind.DEFAULT -> add("Mesh default node")
             NodeKind.ADDED -> {}
         }
         if (n.mailbox) add("mailbox") else if (online) add("mailbox pending")
