@@ -151,7 +151,7 @@ mod imp {
     }
 
     struct OnionTransport {
-        client: TorClient<TokioRustlsRuntime>,
+        client: Arc<TorClient<TokioRustlsRuntime>>,
         hosted: Option<Hosted>,
         listening: Option<(ListenerId, Hosted)>,
     }
