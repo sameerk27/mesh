@@ -25,7 +25,7 @@ use mesh_core::{
     Agent, AgentConfig, Config, ContactId, ContactState, DeliveryStatus, Event, MediaMeta, MeshCore, MessageBody,
     MessageId, Offline, Store, TransferState,
 };
-use mesh_net::{Multiaddr, NetConfig, peer_of};
+use mesh_net::{Multiaddr, NetConfig, TorConfig, peer_of};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser, Debug)]
@@ -46,6 +46,10 @@ struct Cli {
     /// Local port for QUIC and TCP (0 = any).
     #[arg(long, global = true, default_value_t = 0)]
     port: u16,
+    /// Dial /onion3 node addresses through Tor, its state kept in <data>/tor
+    /// (docs/TOR_PLAN.md). Needs a build with `--features tor`.
+    #[arg(long, global = true)]
+    tor: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -136,6 +140,9 @@ async fn online(cli: &Cli) -> Res<Agent> {
             format!("/ip6/::/udp/{}/quic-v1", cli.port).parse()?,
             format!("/ip6/::/tcp/{}", cli.port).parse()?,
         ];
+    }
+    if cli.tor {
+        net.tor = Some(TorConfig { dir: cli.data.join("tor"), onion_port: None });
     }
     let cfg = AgentConfig {
         net,

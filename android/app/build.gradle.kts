@@ -5,6 +5,8 @@ plugins {
 }
 
 val meshAbis = (findProperty("meshAbis") as String).split(",").map { it.trim() }.filter { it.isNotEmpty() }
+// Cargo features for mesh-ffi, e.g. -PmeshFeatures=tor (docs/TOR_PLAN.md).
+val meshFeatures = (findProperty("meshFeatures") as String?).orEmpty().trim()
 
 android {
     namespace = "org.mesh.android"
@@ -73,6 +75,7 @@ val cargoNdk by tasks.registering(Exec::class) {
     inputs.dir(repoRoot.resolve("crates"))
     inputs.files(repoRoot.resolve("Cargo.toml"), repoRoot.resolve("Cargo.lock"))
     inputs.property("abis", meshAbis)
+    inputs.property("features", meshFeatures)
     outputs.dir(rustJniLibs)
     // An ANDROID_NDK_HOME already set wins (see docs/P4_DEMO.md for Windows paths).
     doFirst {
@@ -83,6 +86,7 @@ val cargoNdk by tasks.registering(Exec::class) {
     val args = mutableListOf("cargo", "ndk", "-P", "26", "-o", rustJniLibs.get().asFile.absolutePath)
     meshAbis.forEach { args += listOf("-t", it) }
     args += listOf("build", "--release", "-p", "mesh-ffi")
+    if (meshFeatures.isNotEmpty()) args += listOf("--features", meshFeatures)
     commandLine(args)
 }
 

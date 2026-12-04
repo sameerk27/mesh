@@ -382,6 +382,14 @@ async fn local_node_info(mode: NodeMode, node: &RunningNode) -> Result<LocalNode
 }
 
 /// Parse `MESHNODE1:<addr>,<addr>` (as printed by mesh-node) or one multiaddr.
+/// The TCP port of a listen address, if it names one (not 0).
+fn tcp_port(addr: &Multiaddr) -> Option<u16> {
+    addr.iter().find_map(|p| match p {
+        mesh_net::Protocol::Tcp(port) if port != 0 => Some(port),
+        _ => None,
+    })
+}
+
 fn parse_node_code(code: &str) -> Result<Vec<String>> {
     let code = code.trim();
     let list = code.strip_prefix("MESHNODE1:").unwrap_or(code);
@@ -682,6 +690,13 @@ impl MeshClient {
             };
             #[allow(unused_mut)]
             let mut cfg = NodeConfig::phone(s.dir.join("node"), phone_mode, s.node_bootstrap());
+            if mesh_net::TOR_SUPPORTED && mode == NodeMode::Helper && !cfg!(test) {
+                // T0 spike (docs/TOR_PLAN.md): the helper also hosts an onion
+                // service on its port. Its address is in the log (tag "mesh"),
+                // not in cards yet.
+                let port = cfg.net.listen.iter().find_map(tcp_port).unwrap_or(4001);
+                cfg.net.tor = Some(mesh_net::TorConfig { dir: s.dir.join("node").join("tor"), onion_port: Some(port) });
+            }
             #[cfg(test)]
             {
                 // Unit tests stay off the LAN and the router.

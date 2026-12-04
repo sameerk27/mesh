@@ -1,0 +1,224 @@
+# Plan: reach the helper through a Tor onion service
+
+**Problem.** A helper can only be reached when its IP address is dialable
+from outside. In testing:
+
+- **Jio 5G** worked over IPv6.
+- **Home JioFiber Wi-Fi** blocked inbound connections.
+- **Address changes:** the phone's IPv6 address changes whenever it moves
+  between networks or reconnects. A contact that misses the new card loses
+  the mailbox.
+
+**Idea.** The helper also runs a Tor onion service. Its `.onion` address:
+
+- **Stays the same.** It comes from a key the helper keeps, so it doesn't
+  depend on the IP address or the network.
+- **Needs no inbound connections.** The helper only connects out to the
+  public Tor network, so NAT, carrier NAT, IPv4-only networks and routers
+  that block inbound connections don't matter.
+- **Needs no server of ours.** It uses the public Tor network.
+
+The contact card lists the direct address first and the onion address
+second. Contacts dial the direct address first and fall back to Tor only
+when that fails.
+
+**Not a goal.** Anonymity. The card still carries the direct IP address,
+and PROTOCOL.md §1 already says Mesh doesn't hide who talks to whom. Tor
+is used here only so the helper can be reached.
+
+## What already fits
+
+- **Card format.** `MailboxRef.node_addrs` is already a list on the wire
+  (mesh-core `core.rs`), so the card format doesn't change. Only the code
+  that fills and reads it changes.
+- **Address format.** Multiaddr already has `/onion3/<56 chars>:<port>`, so
+  storage, QR codes and `peer_of` work as they are.
+- **Peer authentication.** Noise still authenticates the peer over the Tor
+  stream, so we don't rely on Tor for that.
+- **Battery.** The helper only runs on the charger (§7.6), so keeping an
+  onion service up there costs nothing that matters. Everyday phones never
+  host one.
+
+## Libraries (state as of Dec 2026, to be confirmed in T0)
+
+- **Arti** (Tor in Rust) is at 2.x and is used as a client in production.
+  Hosting onion services works behind the `onion-service-service` feature.
+  Arti 2.7's security notes address onion-service operators. I found no
+  source saying hosting is marked stable.
+- **`libp2p-community-tor`** (umgefahren/libp2p-tor) can dial onion
+  addresses and listen on one. A pull request moves it to libp2p 0.57,
+  which is our version, and reports that listening on an onion address
+  works end to end. I don't know whether it has been merged.
+- **Dial timeouts.** Onion dials can take minutes while Tor solves its
+  proof-of-work DoS defence. One project hit libp2p's dial timer cancelling
+  them (eigenwallet/core#1190), so `/onion3` dials need their own, longer
+  timeout.
+
+If the community crate isn't usable on libp2p 0.57, we write our own small
+transport in `mesh-net` directly on `arti-client`, roughly 300 lines:
+
+- **Dial:** `TorClient::connect`.
+- **Listen:** `launch_onion_service` and `handle_rend_requests`.
+
+## Phases
+
+Each phase builds and is tested in CI. No local builds, per the repo's
+working rule.
+
+### T0: Spike (go/no-go)
+
+- Add the Tor transport behind a new `tor` cargo feature in `mesh-net`,
+  off by default. Use the community crate, or `arti-client` directly.
+- Check that it builds on our MSRV (1.89) and for Android targets, and
+  that `unsafe_code = "forbid"` still holds in our own crates.
+- **Measure, using the CI APK:**
+  - **APK size:** expected +10–15 MB.
+  - **Bootstrap:** time from cold start to a published onion service on the
+    phone.
+  - **Data:** first bootstrap and per hour.
+  - **Connection time:** from the other phone to the helper.
+
+**Done when:** a phone on home Wi-Fi with inbound connections blocked
+hosts an onion address, and `mesh-cli` on this PC dials it and opens a
+mailbox stream. Record the numbers in this file and decide whether to
+continue.
+
+### T1: mesh-net transport
+
+- **Config.** Add `NetConfig.tor: Option<TorConfig { state_dir, cache_dir,
+  host_onion: bool }>`. When set, the swarm builder adds the Tor transport
+  next to TCP and QUIC.
+- **Onion key.** Arti keeps it in `state_dir`, so the address survives
+  restarts.
+  - It is not derived from the device key, so the onion address and PeerId
+    stay separate keys.
+  - A reinstall gives a new address. The existing card re-send (§7.6.9)
+    covers that.
+- **Dial timeout.** `/onion3` dials get their own timeout of about 3
+  minutes. Every other dial keeps the current one.
+- **Inbound limits.** Onion connections have no remote IP, so they can't
+  use the `max_per_ip` limit. Give them one shared bucket with its own cap.
+  The relay gate and allowlist apply unchanged.
+- **Advertising.** Keep the onion address out of Kademlia and AutoNAT. It
+  appears only in contact cards.
+- **Errors.** Tor failing to start is logged and never fatal. The node
+  keeps running on its direct addresses.
+
+### T2: Node and cards
+
+- **Card addresses.** `card_addr()` becomes `card_addrs()`, which returns
+  the direct choice from `pick_card_addr` plus the onion address when it's
+  published.
+- **Storing them.** The own-node record in mesh-core stores a list.
+  `MailboxRef` is filled with `node_addrs: addrs` instead of
+  `vec![node.addr]`.
+- **Using them.** Every place that reads `node_addrs` tries them in order,
+  as `agent.rs` already does:
+  - `transfer.rs` currently uses `.first()`. Change it to try each.
+  - `media.rs` builds `MailboxChunkRef` from a single address. Change it to
+    take the list.
+- **Re-sending.** A change in the address set, including the onion address
+  appearing, triggers the existing card re-send.
+
+### T3: Phones dialling out through Tor
+
+- **When.** Phones start Tor lazily: only when a dial to a contact's node
+  fails on every direct address and the card has an onion address.
+- **How long.** Tor stays up while the app is in the foreground or a sync
+  worker is running, and stops 5 minutes after that.
+- **Delay.** The first fallback waits about 10–30 seconds for Tor to start.
+  Later dials reuse it.
+- **State.** Tor's state and cache live in the app's no-backup files
+  directory.
+
+### T4: Android UI
+
+- **Toggle.** Helper settings gets "Reachable through Tor", default on when
+  the helper is on. Its explanation: "lets contacts reach this phone on any
+  network; a little extra data while charging".
+- **Status line.**
+  - Tor still starting: "Running: reachable directly / through Tor /
+    starting Tor…".
+  - Tor failed (for example, the network blocks it): "Tor unavailable on
+    this network".
+- **Data use.** Show Tor's data use next to the mailbox size.
+
+### T5: Docs and tests
+
+- **PROTOCOL.md.**
+  - Add a §7.6 subsection on the onion address: when it's published, the
+    order of addresses in the card, and the dial timeout.
+  - Note in §11 that the card now also leaks the onion address to
+    contacts, which is harmless.
+- **CI tests.** These don't need the Tor network:
+  - card address ordering;
+  - the onion dial timeout;
+  - the shared inbound bucket.
+- **Network test.** One `#[ignore]` integration test that runs against the
+  real Tor network, run by hand.
+- **Phone test (P9_DEMO.md):**
+  1. The helper is on home Wi-Fi, which blocks inbound connections.
+  2. The second phone is on 5G.
+  3. A message sent while the first phone's app is closed reaches the
+     helper through Tor.
+  4. Then the helper's network changes, and the message still arrives
+     without anyone re-sharing the QR code.
+
+## Risks
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| Arti onion hosting is not marked stable | Bugs, API churn | Feature-gated. The node keeps running if Tor fails. Pin the Arti version and update deliberately |
+| Community crate behind libp2p 0.57 | Blocks T1 | Write our own transport on `arti-client` (≈300 lines) |
+| Tor blocked on some networks | No fallback there | Status line says so. Bridges (obfs4/Snowflake) could be added later |
+| APK +10–15 MB | Bigger download | Measure in T0. Per-ABI splits already help |
+| Slow onion connections (seconds, up to minutes under PoW) | Slow first sync | Direct addresses are always tried first. Tor is only the fallback |
+| Inbound abuse through the onion address | Load on the helper | Same allowlist as direct connections, plus a shared inbound cap |
+
+## T0 log
+
+**Build findings (2026-12-05):**
+
+- **The community crate can't be used.** Its libp2p 0.57 version is merged
+  but not on crates.io, which still has 0.4.1. It also pins Arti 0.47,
+  whose `rusqlite` (<0.41) needs a `libsqlite3-sys` that can't share a
+  build with ours.
+- **Arti 0.49 fits.** Its `rusqlite` 0.42 links the same `libsqlite3-sys`
+  0.40 as our 0.43, verified with `cargo tree`.
+- **So the transport is our own,** in `crates/mesh-net/src/tor.rs`, adapted
+  from the crate and cut down to `/onion3` only.
+- **Rust version.** Arti 0.49 needs Rust 1.92. CI uses stable.
+- **Dependencies.** No native-tls. OpenSSL comes in only through our
+  existing vendored SQLCipher. Arti adds 256 crates to `Cargo.lock`.
+
+**How to try it:**
+
+| Where | What it does |
+|---|---|
+| `mesh-node --tor` (built with `--features tor`) | Hosts an onion service on `--port`. Its key is kept in `<data-dir>/tor`. |
+| `mesh-cli --tor` | Dials `/onion3` node addresses. |
+| APK from CI job `android-tor` (branch `tor-spike`) | The helper hosts an onion service. Its address is logged under tag `mesh` ("listening on our onion service"). |
+
+**Known gaps:**
+
+- **First request:** mesh-core's 15 s request timeout covers the first
+  dial, so the first request through Tor may time out while Tor connects.
+  Later ones reuse the connection.
+- **Per-IP limits:** an onion caller has no IP, so per-IP limits skip it.
+  T1 fixes this.
+
+**Measurements:** pending. Fill in after the CI build and the phone test:
+
+- APK size:
+- Time until Tor connects:
+- Time until the onion service is published:
+- First connection from mesh-cli:
+- Data used per hour:
+
+## Order and size
+
+T0 is the decision point and should take a few days of CI iterations.
+T1–T2 are the core change. T3–T4 are mostly Android work. T5 runs
+alongside. If T0 shows the size or bootstrap cost is too high, stop there.
+In that case, the fallback is a small stable relay node, as PROTOCOL.md
+§7.1 already allows.

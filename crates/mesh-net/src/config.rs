@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -136,6 +137,17 @@ impl ConnLimits {
     }
 }
 
+/// The Tor transport (docs/TOR_PLAN.md). Needs mesh-net's `tor` feature
+/// ([`crate::TOR_SUPPORTED`]); without it, [`crate::spawn`] refuses a
+/// config that sets one.
+#[derive(Debug, Clone)]
+pub struct TorConfig {
+    /// Arti's state (its keys, the onion service's among them) and cache.
+    pub dir: PathBuf,
+    /// Host an onion service on this port. `None`: only dial onion addresses.
+    pub onion_port: Option<u16>,
+}
+
 /// Swarm settings.
 #[derive(Debug, Clone)]
 pub struct NetConfig {
@@ -173,6 +185,9 @@ pub struct NetConfig {
     pub kad_replication: usize,
     pub kad_max_records: usize,
     pub limits: ConnLimits,
+    /// Dial `/onion3` addresses through Tor, and host an onion service if
+    /// it says so. Tor failing to start later is logged, never fatal.
+    pub tor: Option<TorConfig>,
 }
 
 impl NetConfig {
@@ -205,6 +220,7 @@ impl NetConfig {
             kad_replication: 3,
             kad_max_records: 1024,
             limits: ConnLimits::client(),
+            tor: None,
         }
     }
 

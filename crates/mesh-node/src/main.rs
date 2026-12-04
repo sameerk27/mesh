@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
-use mesh_net::{Multiaddr, NetConfig, RelayLimits};
+use mesh_net::{Multiaddr, NetConfig, RelayLimits, TorConfig};
 use mesh_node::{NodeConfig, PushPolicy, Quotas};
 
 #[derive(Parser, Debug)]
@@ -63,6 +63,10 @@ struct Args {
     /// clients could then make the node send requests inside your network.
     #[arg(long, requires = "push")]
     push_allow_local: bool,
+    /// Also host a Tor onion service on --port, its key kept in
+    /// <data-dir>/tor (docs/TOR_PLAN.md). Needs a build with `--features tor`.
+    #[arg(long)]
+    tor: bool,
 }
 
 #[tokio::main]
@@ -78,6 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     net.external = args.external;
     net.bootstrap = args.peers;
     net.relay_server = !args.no_relay;
+    if args.tor {
+        net.tor = Some(TorConfig { dir: args.data_dir.join("tor"), onion_port: Some(args.port) });
+    }
     net.relay_limits = RelayLimits {
         max_circuit_duration: Duration::from_secs(args.relay_max_secs),
         max_circuit_bytes: args.relay_max_bytes,

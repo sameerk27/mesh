@@ -295,11 +295,15 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     let keypair = identity::Keypair::ed25519_from_bytes(&mut seed).map_err(|_| NetError::InvalidKey)?;
     let peer_id = keypair.public().to_peer_id();
     let build_err = |e: &dyn std::fmt::Display| NetError::Transport(e.to_string());
+    // Our onion service's address, when Tor hosts one (docs/TOR_PLAN.md).
+    let mut onion = None;
     let swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
         .map_err(|e| build_err(&e))?
         .with_quic()
+        .with_other_transport(|key| crate::tor::transport(key, config.tor.as_ref(), &mut onion))
+        .map_err(|e| build_err(&e))?
         .with_dns()
         .map_err(|e| build_err(&e))?
         .with_relay_client(noise::Config::new, yamux::Config::default)
@@ -347,6 +351,10 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
             continue;
         }
         driver.swarm.listen_on(addr.clone()).map_err(|e| build_err(&e))?;
+    }
+    if let Some(addr) = onion {
+        tracing::info!(addr = %addr.clone().with(Protocol::P2p(peer_id)), "listening on our onion service");
+        driver.swarm.listen_on(addr).map_err(|e| build_err(&e))?;
     }
     for addr in &config.external {
         driver.swarm.add_external_address(addr.clone());

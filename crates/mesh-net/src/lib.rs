@@ -9,8 +9,12 @@ pub mod codec;
 mod config;
 pub mod mailbox;
 mod net;
+mod tor;
 
-pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role};
+pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role, TorConfig};
+
+/// Whether this build can use [`TorConfig`] (mesh-net's `tor` feature).
+pub const TOR_SUPPORTED: bool = cfg!(feature = "tor");
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use net::{
