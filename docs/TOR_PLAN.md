@@ -207,13 +207,22 @@ continue.
 - **Per-IP limits:** an onion caller has no IP, so per-IP limits skip it.
   T1 fixes this.
 
-**Measurements:** pending. Fill in after the CI build and the phone test:
+**Measurements:**
 
-- APK size:
-- Time until Tor connects:
-- Time until the onion service is published:
-- First connection from mesh-cli:
-- Data used per hour:
+- **APK size: +4.6 MB, well under the +10–15 MB estimate.** From the
+  `tor-spike` CI run at 8b01a99 (`android` vs `android-tor`, both
+  `assembleDebug -PmeshAbis=arm64-v8a`, so a clean single-ABI comparison;
+  the later `unused_mut` fix is an attribute only and changes no size):
+  - Baseline debug APK: 36.75 MB (compressed artifact zip).
+  - With `tor`: 41.33 MB. Delta **+4.58 MB (+4.4 MiB)**.
+  - For reference, the on-disk Tor APK is 62.7 MB and the unstripped
+    `libmesh_ffi.so` is 54.4 MB; both are debug (unstripped). A release
+    build strips, so the shipped delta should be at or below the +4.6 MB
+    measured here. Re-measure on a release build before a final go/no-go.
+- Time until Tor connects: pending (phone test).
+- Time until the onion service is published: pending (phone test).
+- First connection from mesh-cli: pending (phone test).
+- Data used per hour: pending (phone test).
 
 ## Order and size
 
