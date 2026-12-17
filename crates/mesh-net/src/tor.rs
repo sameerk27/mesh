@@ -101,6 +101,8 @@ mod imp {
     ) -> Result<Optional, BoxError> {
         let Some(cfg) = cfg else { return Ok(OptionalTransport::none()) };
         let runtime = TokioRustlsRuntime::current()?;
+        // Mutated only on Android, below.
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut builder = TorClientConfigBuilder::from_directories(cfg.dir.join("state"), cfg.dir.join("cache"));
         // App data on Android is private to the app by the OS sandbox, but its
         // directories are group-accessible, which Arti's permission check
