@@ -21,11 +21,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.MeshNav
 import org.mesh.android.ui.screens.SplashScreen
 import org.mesh.android.ui.screens.StartupFailedScreen
@@ -45,6 +48,17 @@ class MainActivity : ComponentActivity() {
     private val confirmCredential = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val lock = repo?.lock ?: return@registerForActivityResult
         if (it.resultCode == RESULT_OK) lock.unlocked() else lock.promptClosed()
+    }
+
+    /** Android 8–9: the action waiting for [confirmAction]'s answer. */
+    private var pendingConfirm: (() -> Unit)? = null
+
+    /** Android 8–9: the device credential screen before a sensitive action (A10). */
+    private val confirmAction = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val action = pendingConfirm
+        pendingConfirm = null
+        repo?.lock?.promptClosed()
+        if (it.resultCode == RESULT_OK) action?.invoke()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,8 +107,9 @@ class MainActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize()) {
             val hidden = Modifier.fillMaxSize().clearAndSetSemantics {}
                 .focusProperties { onEnter = { cancelFocusChange() } }.focusGroup()
+            val confirm: (String, () -> Unit) -> Unit = remember { { reason, onConfirmed -> confirmUser(reason, onConfirmed) } }
             Box(if (locked) hidden else Modifier.fillMaxSize()) {
-                MeshNav(repo)
+                CompositionLocalProvider(LocalConfirmUser provides confirm) { MeshNav(repo) }
             }
             if (locked) LockScreen(onUnlock = ::authenticate)
         }
@@ -110,10 +125,16 @@ class MainActivity : ComponentActivity() {
         openFrom(intent)
     }
 
-    /** A notification tap carries the chat to open. */
+    /**
+     * A notification tap carries the chat to open. Only through the
+     * non-exported [OPEN_CHAT] alias (A7): MainActivity itself is exported
+     * for the launcher, and another app must not open a chat (which would
+     * send read receipts) by starting it with this extra.
+     */
     private fun openFrom(intent: Intent?) {
+        if (intent?.component?.className != OPEN_CHAT) return
         // Contacts are positive ids, groups negative (groupKey); 0 means none.
-        val contact = intent?.getLongExtra(EXTRA_CONTACT, 0L) ?: 0L
+        val contact = intent.getLongExtra(EXTRA_CONTACT, 0L)
         if (contact == 0L) return
         val r = repo
         if (r != null) r.openChatLater(contact) else pendingChat = contact
@@ -129,22 +150,7 @@ class MainActivity : ComponentActivity() {
         }
         lock.leavingOnPurpose()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val b = BiometricPrompt.Builder(this).setTitle(getString(R.string.unlock_title))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                b.setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL,
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                b.setDeviceCredentialAllowed(true)
-            }
-            b.build().authenticate(
-                CancellationSignal(), mainExecutor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = lock.unlocked()
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = lock.promptClosed()
-                },
-            )
+            biometricPrompt(getString(R.string.unlock_title), null, onSuccess = lock::unlocked, onClosed = lock::promptClosed)
         } else {
             val km = getSystemService(KeyguardManager::class.java)
             @Suppress("DEPRECATION")
@@ -153,7 +159,64 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Confirm it's the owner before a sensitive action (A10): a backup
+     * export, turning the app lock off, a new network ID. Without a screen
+     * lock there is nothing to check against, so the action just runs.
+     */
+    private fun confirmUser(reason: String, onConfirmed: () -> Unit) {
+        val lock = repo?.lock ?: return
+        if (!lock.deviceSecure()) {
+            onConfirmed()
+            return
+        }
+        lock.leavingOnPurpose()
+        val title = getString(R.string.confirm_title)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            biometricPrompt(title, reason, onSuccess = {
+                lock.promptClosed()
+                onConfirmed()
+            }, onClosed = lock::promptClosed)
+        } else {
+            val km = getSystemService(KeyguardManager::class.java)
+            @Suppress("DEPRECATION")
+            val intent = km.createConfirmDeviceCredentialIntent(title, reason)
+            if (intent == null) {
+                lock.promptClosed()
+                onConfirmed()
+            } else {
+                pendingConfirm = onConfirmed
+                confirmAction.launch(intent)
+            }
+        }
+    }
+
+    /** Android 10+: the system prompt, biometrics or the device credential. */
+    private fun biometricPrompt(title: String, description: String?, onSuccess: () -> Unit, onClosed: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val b = BiometricPrompt.Builder(this).setTitle(title)
+        if (description != null) b.setDescription(description)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            b.setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            b.setDeviceCredentialAllowed(true)
+        }
+        b.build().authenticate(
+            CancellationSignal(), mainExecutor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = onSuccess()
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = onClosed()
+            },
+        )
+    }
+
     companion object {
         const val EXTRA_CONTACT = "org.mesh.android.CONTACT"
+
+        /** The notification alias in the manifest (a class name, not tied to the debug package suffix). */
+        const val OPEN_CHAT = "org.mesh.android.OpenChat"
     }
 }

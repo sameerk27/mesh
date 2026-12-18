@@ -55,22 +55,48 @@ private class Locks(context: Context, tag: String) {
     private val wake = context.getSystemService(PowerManager::class.java)
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mesh:$tag").apply { setReferenceCounted(false) }
 
+    private val mode = WifiLockMode.pick(context)
+
     @Suppress("DEPRECATION") // HIGH_PERF is what keeps inbound sockets alive before API 29's LOW_LATENCY
-    private val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
-        .createWifiLock(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-            "mesh:$tag",
-        ).apply { setReferenceCounted(false) }
+    private val wifi = mode.wifiMode?.let {
+        context.applicationContext.getSystemService(WifiManager::class.java)
+            .createWifiLock(it, "mesh:$tag").apply { setReferenceCounted(false) }
+    }
 
     @SuppressLint("WakelockTimeout") // released in stop(); the node runs for as long as the mode says
     fun acquire() {
         runCatching { wake.acquire() }
-        runCatching { wifi.acquire() }
+        runCatching { wifi?.acquire() }
+        Log.i("MeshLocks", "node locks held: wake lock, Wi-Fi lock $mode")
     }
 
     fun release() {
         runCatching { if (wake.isHeld) wake.release() }
-        runCatching { if (wifi.isHeld) wifi.release() }
+        runCatching { wifi?.let { if (it.isHeld) it.release() } }
+    }
+}
+
+/**
+ * Which Wi-Fi lock a node holds (finding A3, P11-c). The default is the
+ * one each API level documents; whether it keeps inbound connections alive
+ * with the screen off is what P11-c measures. Debug builds take an override
+ * from `files/wifi_lock` (LOW_LATENCY, HIGH_PERF or NONE), written with
+ * `adb shell run-as`, so the test needs no rebuild. Release builds ignore it.
+ */
+private enum class WifiLockMode(val wifiMode: Int?) {
+    LOW_LATENCY(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else null),
+    @Suppress("DEPRECATION")
+    HIGH_PERF(WifiManager.WIFI_MODE_FULL_HIGH_PERF),
+    NONE(null);
+
+    companion object {
+        fun pick(context: Context): WifiLockMode {
+            val default = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) LOW_LATENCY else HIGH_PERF
+            val debuggable = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            if (!debuggable) return default
+            val asked = runCatching { java.io.File(context.filesDir, "wifi_lock").readText().trim() }.getOrNull() ?: return default
+            return entries.firstOrNull { it.name == asked } ?: default
+        }
     }
 }
 

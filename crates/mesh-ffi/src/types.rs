@@ -42,7 +42,9 @@ impl From<CoreError> for MeshError {
         match e {
             CoreError::NoIdentity => Self::NoIdentity { msg },
             CoreError::NoMailboxNode => Self::NoNode { msg },
-            CoreError::NoSuchContact | CoreError::NoSuchGroup | CoreError::NoSuchMember => Self::NotFound { msg },
+            CoreError::NoSuchContact | CoreError::NoSuchGroup | CoreError::NoSuchMember | CoreError::NoSuchMessage => {
+                Self::NotFound { msg }
+            }
             CoreError::Store(_) | CoreError::Io(_) => Self::Storage { msg },
             CoreError::NotMedia => Self::NotFound { msg },
             CoreError::Net(_) => Self::Network { msg },
@@ -61,6 +63,7 @@ impl From<CoreError> for MeshError {
             | CoreError::GroupFull
             | CoreError::GroupNameTooLong
             | CoreError::GroupEmpty
+            | CoreError::CannotRetry(_)
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },
         }
@@ -199,8 +202,9 @@ pub struct MediaItem {
     pub width: u32,
     pub height: u32,
     pub duration_ms: u32,
-    /// ≤ 8 KiB WebP; may be empty.
-    pub thumbnail: Vec<u8>,
+    /// A ≤ 8 KiB WebP preview exists; fetch it with `MeshClient::thumbnail`
+    /// (P11-a: lists don't carry the bytes, so a reload stays cheap).
+    pub has_thumbnail: bool,
     /// Incoming: tap-to-download state. Outgoing: always `Done`.
     pub download: TransferStatus,
     /// Outgoing: copy to the recipient's mailbox, when one was needed.
@@ -252,7 +256,7 @@ impl From<&MessageView> for MessageItem {
                     width: x.width,
                     height: x.height,
                     duration_ms: x.duration_ms,
-                    thumbnail: x.thumbnail.clone(),
+                    has_thumbnail: !x.thumbnail.is_empty(),
                     download: st.download.into(),
                     upload: st.upload.into(),
                     have_bytes: st.have_bytes,
@@ -412,6 +416,26 @@ pub struct NodeItem {
     pub always_on: bool,
 }
 
+/// A node a contact offers in their card (P12-c).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OfferedNodeItem {
+    pub addr: String,
+    /// A server or dedicated phone; otherwise a helper phone that comes and goes.
+    pub always_on: bool,
+    /// Our node row when we use it; stop with `remove_node`.
+    pub node_id: Option<i64>,
+}
+
+impl From<&mesh_core::OfferedNode> for OfferedNodeItem {
+    fn from(o: &mesh_core::OfferedNode) -> Self {
+        Self {
+            addr: o.addr.clone(),
+            always_on: o.availability == mesh_proto::availability::ALWAYS_ON,
+            node_id: o.node_id,
+        }
+    }
+}
+
 /// Where a node in our list came from (§7.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeKind {
@@ -423,6 +447,8 @@ pub enum NodeKind {
     Contact,
     /// The helper node on this phone.
     Own,
+    /// Shipped with the app (P12-a): always on, used last.
+    Default,
 }
 
 impl From<mesh_core::NodeKind> for NodeKind {
@@ -432,6 +458,7 @@ impl From<mesh_core::NodeKind> for NodeKind {
             mesh_core::NodeKind::Paired => Self::Paired,
             mesh_core::NodeKind::Contact => Self::Contact,
             mesh_core::NodeKind::Own => Self::Own,
+            mesh_core::NodeKind::Default => Self::Default,
         }
     }
 }

@@ -43,6 +43,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Notification taps open a chat through this alias (A7). It isn't
+             exported, so other apps can't use MainActivity to open a chat. -->
+        <activity-alias
+            android:name=".OpenChat"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
+
         <!-- dataSync while the app is open; specialUse in always-connected mode (§10.2). -->
         <service
             android:name=".core.MeshService"

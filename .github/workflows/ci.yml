@@ -56,14 +56,18 @@ jobs:
           mkdir -p ~/.android
           echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
       # One ABI keeps CI fast; release builds use all three (gradle.properties).
-      - run: ./gradlew assembleDebug -PmeshAbis=arm64-v8a --no-daemon
+      # JVM unit tests (android/app/src/test): app logic without a device.
+      - run: ./gradlew assembleDebug testDebugUnitTest -PmeshAbis=arm64-v8a --no-daemon
         working-directory: android
+      # The APK is a convenience for testing on a phone; the build and the
+      # unit tests above are the check. Keep APKs a week, not GitHub's
+      # default 90 days: ~35 MB per run filled the account's artifact
+      # storage, and a full store must not turn the job red.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: mesh-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
-          # Keep debug APKs a week, not the 90-day default: at ~37 MB each
-          # they filled the account's artifact storage and uploads failed.
           retention-days: 7
   # T0 of docs/TOR_PLAN.md: an APK whose helper also hosts an onion
   # service, on the spike branch only, to measure its size and test it.
@@ -101,4 +105,3 @@ jobs:
         with:
           name: mesh-debug-apk-tor
           path: android/app/build/outputs/apk/debug/*.apk
-          retention-days: 7

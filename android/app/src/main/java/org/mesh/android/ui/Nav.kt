@@ -40,6 +40,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,6 +87,14 @@ import org.mesh.android.ui.screens.ScanScreen
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.MeshClient
+import android.util.Log
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.mesh.ffi.MeshException
+import org.mesh.ffi.MessageItem
 
 object Routes {
     const val ONBOARDING = "onboarding"
@@ -134,6 +143,49 @@ fun <T> rememberLoad(repo: MeshRepository, vararg keys: Any?, block: suspend Mes
 }
 
 private const val RELOAD_GAP_MS = 100L
+
+/**
+ * A [ChatWindow] for one conversation, reloaded after core events like
+ * [rememberLoad] (one load at a time, the latest change next, spaced
+ * [RELOAD_GAP_MS] apart).
+ */
+@Composable
+fun rememberChatWindow(
+    repo: MeshRepository,
+    key: Any?,
+    page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
+    from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
+): ChatWindow {
+    val window = remember(key) {
+        ChatWindow(
+            loadPage = { before, limit -> repo.io { this.page(before, limit.toUInt()) } },
+            loadFrom = { fromId, limit -> repo.io { this.from(fromId, limit.toUInt()) } },
+        )
+    }
+    LaunchedEffect(window) {
+        repo.version.collect {
+            window.reload()
+            delay(RELOAD_GAP_MS)
+        }
+    }
+    return window
+}
+
+/**
+ * Load older pages as the user nears the top of a reversed chat list
+ * (the oldest loaded message is the last item).
+ */
+@Composable
+fun LoadOlderNearTop(window: ChatWindow, listState: androidx.compose.foundation.lazy.LazyListState) {
+    LaunchedEffect(window, listState) {
+        // With the count, a page that leaves the user still near the top
+        // is followed by the next one (a bare Boolean wouldn't change).
+        snapshotFlow {
+            val info = listState.layoutInfo
+            ((info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 10) to info.totalItemsCount
+        }.collect { (near, _) -> if (near && window.hasOlder) window.loadOlder() }
+    }
+}
 
 /**
  * Poll [block] every [periodMs] while this screen is started (visible), and
@@ -186,6 +238,15 @@ fun rememberUserCanSee(repo: MeshRepository): Boolean {
     val state by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     return !locked && state.isAtLeast(Lifecycle.State.RESUMED)
 }
+
+/**
+ * Ask for the fingerprint, face or screen lock before a sensitive action
+ * (A10, D16): `confirm(reason) { action() }`. The action runs only once the
+ * user confirms, at once if the phone has no screen lock. Provided by
+ * MainActivity; the default does nothing, so a screen outside it can't
+ * skip the check.
+ */
+val LocalConfirmUser = staticCompositionLocalOf<(reason: String, onConfirmed: () -> Unit) -> Unit> { { _, _ -> } }
 
 @Composable
 fun MeshNav(repo: MeshRepository) {

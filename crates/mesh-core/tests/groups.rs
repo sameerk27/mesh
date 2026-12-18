@@ -28,12 +28,18 @@ struct Peer {
 
 impl Peer {
     fn new(net: &FakeNet, name: &str) -> Self {
+        Self::with(net, name, fast(), true)
+    }
+
+    /// With our own `config`; `mailbox: false` means nothing is held for us
+    /// while we're offline, so a send to us can fail.
+    fn with(net: &FakeNet, name: &str, config: Config, mailbox: bool) -> Self {
         let store = Store::open_in_memory(&[0x5A; 32]).unwrap();
-        let core = Arc::new(MeshCore::open(store, net.transport(), fast()).unwrap());
+        let core = Arc::new(MeshCore::open(store, net.transport(), config).unwrap());
         core.create_identity(name).unwrap();
         core.add_node(NODE).unwrap();
         let ik = core.identity_key().unwrap();
-        let mut rx = net.register(ik, true);
+        let mut rx = net.register(ik, mailbox);
         let c = core.clone();
         let pump = tokio::spawn(async move {
             while let Some(env) = rx.recv().await {
@@ -495,6 +501,42 @@ async fn a_rename_updates_our_group_card() {
     let names: Vec<String> = c.core.group_members(refs[2]).unwrap().into_iter().map(|m| m.display_name).collect();
     assert!(names.contains(&"Robert".to_string()), "{names:?}");
     for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// P11-d: a group message that failed for one member goes again to that
+/// member only, and nobody ends up with two copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_group_message_goes_again_to_whoever_missed_it() {
+    let net = FakeNet::new(31, Faults::default());
+    let alice = Peer::with(&net, "Alice", Config { max_age: Duration::from_millis(500), ..fast() }, true);
+    let bob = Peer::new(&net, "Bob");
+    // No mailbox: while Carol is offline, her copy fails instead of waiting.
+    let carol = Peer::with(&net, "Carol", fast(), false);
+    let (gid, refs) = form_group(&alice, &[&bob, &carol], "trip").await;
+    let all = [&alice, &bob, &carol];
+    until("settled", 30, || settled(&net, &all, &gid, 3)).await;
+
+    net.set_online(&carol.ik, false);
+    let id = alice.core.send_group_text(refs[0], "meet at 8", None).unwrap();
+    until("Bob has it", 10, || bob.texts(refs[1]) == ["meet at 8"]).await;
+    let carol_at_alice = alice.core.contacts().unwrap().into_iter().find(|c| c.identity_key == carol.ik).unwrap().id;
+    until("failed for Carol", 10, || {
+        alice.core.message_receipts(&id).unwrap().contains(&(carol_at_alice, DeliveryStatus::Failed))
+    })
+    .await;
+
+    net.set_online(&carol.ik, true);
+    alice.core.resend(&id).unwrap();
+    until("Carol has it", 10, || carol.texts(refs[2]) == ["meet at 8"]).await;
+    until("delivered to all", 10, || {
+        alice.core.message_receipts(&id).unwrap().iter().all(|(_, s)| *s != DeliveryStatus::Failed && *s != DeliveryStatus::Queued)
+    })
+    .await;
+    assert_eq!(bob.texts(refs[1]), ["meet at 8"], "Bob got no second copy");
+    assert!(matches!(alice.core.resend(&id), Err(CoreError::CannotRetry(_))), "nothing left to retry");
+    for p in [alice, bob, carol] {
         p.stop().await;
     }
 }

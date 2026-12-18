@@ -60,11 +60,18 @@ class MediaTooLargeException(msg: String) : Exception(msg)
  * - Video: Media3 Transformer → H.264/AAC, 720p, about 1.5 Mbps.
  * - File: as is.
  *
- * "Send original" skips downscaling (images are still re-encoded, at WebP
- * quality 100, so metadata is still dropped) and keeps the caps.
+ * "Send original" keeps up to [ORIGINAL_MAX_SIDE] px (images are still
+ * re-encoded, at WebP quality 100, so metadata is still dropped) and keeps
+ * the caps.
  */
 object MediaPrep {
     const val IMAGE_MAX_SIDE = 2048
+    /**
+     * "Send original" still has a ceiling (A5, D17): a 50 MP photo decoded
+     * whole is a 200 MB bitmap, enough to crash a small phone, and at WebP
+     * quality 100 anything much larger fails [IMAGE_CAP] anyway.
+     */
+    const val ORIGINAL_MAX_SIDE = 4096
     const val IMAGE_QUALITY = 80
     const val IMAGE_CAP = 10L * 1024 * 1024
     const val VIDEO_HEIGHT = 720
@@ -96,7 +103,7 @@ object MediaPrep {
     // ───── images ─────
 
     private fun image(context: Context, uri: Uri, original: Boolean): PreparedMedia {
-        val bitmap = decodeImage(context, uri, if (original) Int.MAX_VALUE else IMAGE_MAX_SIDE)
+        val bitmap = decodeImage(context, uri, if (original) ORIGINAL_MAX_SIDE else IMAGE_MAX_SIDE)
         try {
             val out = File(outDir(context), "${UUID.randomUUID()}.webp")
             out.outputStream().use { bitmap.compress(webp(), if (original) 100 else IMAGE_QUALITY, it) }

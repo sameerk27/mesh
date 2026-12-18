@@ -192,6 +192,12 @@ Goal: chats with up to 50 people, no server and no new crypto library. D8–D14:
 3. Alice removes Carol. Carol's app shows that she was removed, and envelopes for the group captured on Carol's mailbox after that point don't decrypt with Carol's stored sessions (checked with `mesh-cli`).
 4. A contact on an older build, without the groups bit, isn't offered in the member picker.
 
+### P11 · Android review follow-ups · L — see [P11_PLAN.md](P11_PLAN.md)
+Paged conversations, the video viewer pause, the node Wi-Fi lock check, retry/delete/unblock, and intent and re-authentication hardening (findings A1–A10). About 3 weeks.
+
+### P12 · Nodes that just work · L — see [P12_PLAN.md](P12_PLAN.md)
+Default nodes ship with the app, IPv6 is turned on, contacts' nodes are shown and chosen rather than taken silently, and cards stay current. Install and chat over Wi-Fi or mobile data with no setup. About 3 weeks of code, plus standing up the default nodes.
+
 ## 4. Timeline (one full-time developer)
 
 | Phase | Weeks | Total |

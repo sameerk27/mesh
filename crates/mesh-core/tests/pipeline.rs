@@ -575,3 +575,178 @@ async fn contacts_learn_our_helpers_new_address() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// P11-d: a failed message can be sent again, and arrives once.
+#[tokio::test]
+async fn a_failed_message_is_sent_again_and_arrives_once() {
+    let net = FakeNet::new(21, Faults::default());
+    let alice = Peer::new(
+        &net,
+        "Alice",
+        false,
+        Store::open_in_memory(&[21; 32]).unwrap(),
+        Config { max_age: Duration::from_millis(500), ..fast() },
+    );
+    let bob = Peer::new(&net, "Bob", false, Store::open_in_memory(&[22; 32]).unwrap(), fast());
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    net.set_online(&bob.ik, false);
+
+    let id = alice.core.send_text(bob_id, "second try", None).unwrap();
+    until("failed", 10, || alice.core.message(&id).unwrap().unwrap().status == DeliveryStatus::Failed).await;
+
+    net.set_online(&bob.ik, true);
+    alice.core.resend(&id).unwrap();
+    assert!(
+        matches!(alice.core.resend(&id), Err(CoreError::CannotRetry(_))),
+        "only a failed message can be retried"
+    );
+    until("delivered", 10, || all_at_least(&alice.core, bob_id, DeliveryStatus::Delivered)).await;
+    assert_eq!(texts(&bob.core, alice_id, false), ["second try"]);
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P11-d: deleting is local; a whole chat goes, the contact stays.
+#[tokio::test]
+async fn deleting_messages_and_chats_is_local() {
+    let net = FakeNet::new(23, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    let one = alice.core.send_text(bob_id, "one", None).unwrap();
+    alice.core.send_text(bob_id, "two", None).unwrap();
+    until("both delivered", 10, || texts(&bob.core, alice_id, false).len() == 2).await;
+
+    alice.core.delete_message(&one).unwrap();
+    assert!(matches!(alice.core.delete_message(&one), Err(CoreError::NoSuchMessage)));
+    assert_eq!(texts(&alice.core, bob_id, true), ["two"]);
+    assert_eq!(alice.core.delete_chat(bob_id).unwrap(), 1);
+    assert!(alice.core.messages(bob_id).unwrap().is_empty());
+    assert_eq!(texts(&bob.core, alice_id, false), ["one", "two"], "Bob keeps his copies");
+
+    // The chat goes on as before.
+    alice.core.send_text(bob_id, "three", None).unwrap();
+    until("three", 10, || texts(&bob.core, alice_id, false).len() == 3).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P11-d: after unblocking, both sides can message again.
+#[tokio::test]
+async fn an_unblocked_contact_can_message_again() {
+    let net = FakeNet::new(24, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "hi", None).unwrap();
+    until("hi", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+
+    alice.core.block_contact(bob_id).unwrap();
+    alice.core.unblock_contact(bob_id).unwrap();
+    assert_eq!(alice.core.contact(bob_id).unwrap().state, ContactState::Accepted);
+
+    bob.core.send_text(alice_id, "still there?", None).unwrap();
+    until("Bob's message", 10, || texts(&alice.core, bob_id, false) == ["still there?"]).await;
+    alice.core.send_text(bob_id, "yes", None).unwrap();
+    until("Alice's reply", 10, || texts(&bob.core, alice_id, false) == ["hi", "yes"]).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P12-d: when Bob's nodes change, Alice's copy of his card follows,
+/// without Bob showing his code again.
+#[tokio::test]
+async fn contacts_learn_when_our_nodes_change() {
+    const SECOND: &str = "/dns4/second.example/udp/4001/quic-v1/p2p/12D3KooWSecond";
+    let net = FakeNet::new(25, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, _alice_id) = pair(&alice, &bob);
+    let bob_nodes = || alice.core.contact_node_addrs().unwrap();
+    // Alice's card for Bob, as he made it when they paired.
+    until("Alice has Bob's card", 10, || bob_nodes().contains(&NODE.to_string())).await;
+    assert!(!bob_nodes().contains(&SECOND.to_string()));
+    let card_at = |c: &MeshCore| c.contact(bob_id).unwrap().card_issued_at;
+    let first = card_at(&alice.core);
+
+    let second = bob.core.add_node(SECOND).unwrap();
+    until("Alice learns Bob's new node", 10, || bob_nodes().contains(&SECOND.to_string())).await;
+    assert!(card_at(&alice.core) >= first);
+
+    bob.core.remove_node(second).unwrap();
+    until("Alice forgets it", 10, || !bob_nodes().contains(&SECOND.to_string())).await;
+    assert!(bob_nodes().contains(&NODE.to_string()), "the node Bob kept stays");
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P12-c: with a node of our own, a contact's nodes are offered, not taken.
+/// Only an address their card offers can be used.
+#[tokio::test]
+async fn contacts_nodes_are_offered_and_chosen() {
+    const HOME: &str = "/dns4/home.example/udp/4001/quic-v1/p2p/12D3KooWHome";
+    let net = FakeNet::new(26, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    bob.core.add_paired_node(HOME).unwrap(); // always-on: his card offers it
+    let (bob_id, _) = pair(&alice, &bob);
+
+    let offered = alice.core.offered_nodes(bob_id).unwrap();
+    let home = offered.iter().find(|o| o.addr == HOME).expect("Bob's card offers his node");
+    assert_eq!(home.availability, mesh_proto::availability::ALWAYS_ON);
+    assert_eq!(home.node_id, None, "Alice has a node already: nothing taken");
+    assert!(!alice.core.nodes().unwrap().iter().any(|n| n.addr == HOME));
+
+    let id = alice.core.use_offered_node(bob_id, HOME).unwrap();
+    assert_eq!(alice.core.offered_nodes(bob_id).unwrap().iter().find(|o| o.addr == HOME).unwrap().node_id, Some(id));
+    assert!(alice.core.nodes().unwrap().iter().any(|n| n.id == id && n.kind == NodeKind::Contact));
+    assert!(
+        matches!(alice.core.use_offered_node(bob_id, "/dns4/evil.example/tcp/1/p2p/12D3KooWEvil"), Err(CoreError::Rejected(_))),
+        "only what the card offers"
+    );
+
+    alice.core.remove_node(id).unwrap();
+    assert_eq!(alice.core.offered_nodes(bob_id).unwrap().iter().find(|o| o.addr == HOME).unwrap().node_id, None);
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// P12-a: default nodes let a fresh install make a code, come last in our
+/// cards, are added once (a removed one stays removed), and never change a
+/// node the user already has.
+#[tokio::test]
+async fn default_nodes_fill_in_last_and_stay_removed() {
+    const D1: &str = "/dns4/d1.example/udp/4001/quic-v1/p2p/12D3KooWDefaultOne";
+    const OWN: &str = "/dns4/own.example/udp/4001/quic-v1/p2p/12D3KooWOwnNode";
+    let card_nodes = |c: &MeshCore| -> Vec<String> {
+        let (_, card) = mesh_crypto::decode_qr(&c.my_contact_card_qr().unwrap()).unwrap();
+        card.mailboxes.into_iter().flat_map(|m| m.node_addrs).collect()
+    };
+    let core = MeshCore::open(Store::open_in_memory(&[0x31; 32]).unwrap(), Arc::new(Offline), fast()).unwrap();
+    core.create_identity("New").unwrap();
+    assert!(matches!(core.my_contact_card_qr(), Err(CoreError::NoMailboxNode)), "no node: no code");
+
+    // A fresh install gets a working code from the defaults.
+    assert_eq!(core.seed_default_nodes(&[D1, "/dns4/no-peer.example/tcp/1"]).unwrap(), 1, "no /p2p/: skipped");
+    assert_eq!(card_nodes(&core), [D1]);
+    assert_eq!(core.nodes().unwrap()[0].kind, NodeKind::Default);
+
+    // Our own always-on node comes first; the default only fills in.
+    core.add_paired_node(OWN).unwrap();
+    assert_eq!(card_nodes(&core), [OWN, D1]);
+    for n in 0..2 {
+        core.add_paired_node(&format!("/dns4/p{n}.example/udp/4001/quic-v1/p2p/12D3KooWPaired{n}")).unwrap();
+    }
+    assert!(!card_nodes(&core).contains(&D1.to_string()), "three of our own: no default");
+
+    // Added once: a default the user removed isn't added back.
+    let d1 = core.nodes().unwrap().into_iter().find(|n| n.addr == D1).unwrap().id;
+    core.remove_node(d1).unwrap();
+    assert_eq!(core.seed_default_nodes(&[D1]).unwrap(), 0);
+    assert!(!core.nodes().unwrap().iter().any(|n| n.addr == D1));
+
+    // A node the user already has keeps its kind when it is also a default.
+    assert_eq!(core.seed_default_nodes(&[OWN]).unwrap(), 1);
+    assert_eq!(core.nodes().unwrap().into_iter().find(|n| n.addr == OWN).unwrap().kind, NodeKind::Paired);
+    core.shutdown().await;
+}

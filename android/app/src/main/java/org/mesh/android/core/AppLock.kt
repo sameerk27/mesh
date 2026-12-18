@@ -2,6 +2,7 @@ package org.mesh.android.core
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,9 +19,18 @@ import kotlinx.coroutines.flow.asStateFlow
  * device's Keystore, PROTOCOL.md §9). Notifications follow the
  * hidden-preview setting; the lock does not change them.
  */
-class AppLock(context: Context) {
-    private val app = context.applicationContext
-    private val prefs = app.getSharedPreferences("lock", Context.MODE_PRIVATE)
+class AppLock internal constructor(
+    private val prefs: SharedPreferences,
+    /** Monotonic milliseconds (`SystemClock.elapsedRealtime`); a parameter so tests can move time. */
+    private val now: () -> Long,
+    /** The device has a PIN, pattern or password, so the lock can work. */
+    val deviceSecure: () -> Boolean,
+) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences("lock", Context.MODE_PRIVATE),
+        SystemClock::elapsedRealtime,
+        { (context.applicationContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure },
+    )
 
     private val _enabled = MutableStateFlow(prefs.getBoolean(ENABLED, false))
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
@@ -41,9 +51,6 @@ class AppLock(context: Context) {
      */
     @Volatile private var away = false
 
-    /** The device has a PIN, pattern or password, so the lock can work. */
-    fun deviceSecure(): Boolean = (app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure
-
     fun setEnabled(on: Boolean) {
         if (on && !deviceSecure()) return
         prefs.edit().putBoolean(ENABLED, on).apply()
@@ -63,7 +70,7 @@ class AppLock(context: Context) {
 
     /** The whole app went to the background. Always timed, even on purpose. */
     fun onBackground() {
-        backgroundAt = SystemClock.elapsedRealtime()
+        backgroundAt = now()
     }
 
     /**
@@ -79,7 +86,7 @@ class AppLock(context: Context) {
         backgroundAt = 0L
         if (!_enabled.value || at <= 0) return
         val limit = if (excused) maxOf(_timeout.value, AWAY_GRACE_MS) else _timeout.value
-        if (SystemClock.elapsedRealtime() - at >= limit) _locked.value = true
+        if (now() - at >= limit) _locked.value = true
     }
 
     /**
