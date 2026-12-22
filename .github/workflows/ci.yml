@@ -59,6 +59,9 @@ jobs:
       # JVM unit tests (android/app/src/test): app logic without a device.
       - run: ./gradlew assembleDebug testDebugUnitTest -PmeshAbis=arm64-v8a --no-daemon
         working-directory: android
+      # The baseline for android-tor's sizes (docs/TOR_PLAN.md, T0 log).
+      - name: Library size
+        run: ls -l android/app/build/rustJniLibs/*/libmesh_ffi.so android/app/build/outputs/apk/debug/*.apk
       # The APK is a convenience for testing on a phone; the build and the
       # unit tests above are the check. Keep APKs a week, not GitHub's
       # default 90 days: ~35 MB per run filled the account's artifact
