@@ -360,22 +360,24 @@ impl Shared {
         }
     }
 
-    /// List the helper in our cards (§7.6.1) at the address contacts can use
-    /// now ([`RunningNode::card_addr`]). Called when the helper starts, when
+    /// List the helper in our cards (§7.6.1) at the addresses contacts can use
+    /// now ([`RunningNode::card_addrs`]). Called when the helper starts, when
     /// the network changes (new Wi-Fi, new IP) and every minute after, so a
     /// changed address replaces the old one, and the core re-sends our card
     /// to contacts who hold the old address (`set_own_node`, §7.6.9).
     async fn refresh_own_node(&self, node: &RunningNode) {
-        let Some(addr) = node.card_addr().await else { return };
+        let addrs: Vec<String> = node.card_addrs().await.iter().map(ToString::to_string).collect();
+        if addrs.is_empty() {
+            return;
+        }
         let Ok(session) = self.session() else { return };
-        let addr = addr.to_string();
-        let known = session.core().nodes().unwrap_or_default().into_iter().any(|n| n.kind == mesh_core::NodeKind::Own && n.addr == addr);
+        let known = session.core().nodes().unwrap_or_default().into_iter().any(|n| n.kind == mesh_core::NodeKind::Own && n.addrs() == addrs);
         if known {
             return;
         }
-        match session.core().set_own_node(&addr) {
+        match session.core().set_own_node(&addrs) {
             Ok(_) => {
-                tracing::info!(%addr, "helper node listed at a new address");
+                tracing::info!(?addrs, "helper node listed at new addresses");
                 if let Session::Online(a) = session.as_ref() {
                     a.allowlist_changed();
                 }
@@ -726,9 +728,8 @@ impl MeshClient {
             #[allow(unused_mut)]
             let mut cfg = NodeConfig::phone(s.dir.join("node"), phone_mode, s.node_bootstrap());
             if mesh_net::TOR_SUPPORTED && mode == NodeMode::Helper && !cfg!(test) {
-                // T0 spike (docs/TOR_PLAN.md): the helper also hosts an onion
-                // service on its port. Its address is in the log (tag "mesh"),
-                // not in cards yet.
+                // The helper also hosts an onion service on its port, listed
+                // in our cards after its direct address (docs/TOR_PLAN.md).
                 let port = cfg.net.listen.iter().find_map(tcp_port).unwrap_or(4001);
                 cfg.net.tor = Some(mesh_net::TorConfig { dir: s.dir.join("node").join("tor"), onion_port: Some(port) });
             }

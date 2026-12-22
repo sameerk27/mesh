@@ -5,6 +5,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::types::*;
 use crate::{Result, StoreError};
 
+/// Settings key: our own helper's addresses after its first, one per line.
+/// A setting and not a column, because a new schema version would lock a
+/// phone that tried an experimental build out of every older one.
+const OWN_NODE_MORE_ADDRS: &str = "own_node_more_addrs";
+
 /// Query surface over a connection or an open transaction.
 pub struct Db<'c> {
     pub(crate) conn: &'c Connection,
@@ -1006,16 +1011,20 @@ impl<'c> Db<'c> {
     }
 
     pub fn nodes(&self) -> Result<Vec<NodeRow>> {
+        let own_more = self.setting(OWN_NODE_MORE_ADDRS)?.unwrap_or_default();
         let mut stmt = self.conn.prepare(
             "SELECT id, addr, enabled, added_at, kind, availability, ok_count, fail_count, last_ok FROM nodes ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
+            let kind = NodeKind::from_code(r.get(4)?);
+            let more = if kind == NodeKind::Own { own_more.as_str() } else { "" };
             Ok(NodeRow {
                 id: r.get(0)?,
                 addr: r.get(1)?,
+                more_addrs: more.lines().map(str::to_owned).collect(),
                 enabled: r.get(2)?,
                 added_at: r.get(3)?,
-                kind: NodeKind::from_code(r.get(4)?),
+                kind,
                 availability: r.get(5)?,
                 ok_count: r.get(6)?,
                 fail_count: r.get(7)?,
@@ -1025,9 +1034,11 @@ impl<'c> Db<'c> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Point our own helper node's row at `addr` (§7.6.1), keeping its id,
-    /// account and inboxes when only the address changed.
-    pub fn upsert_own_node(&self, addr: &str, now: u64) -> Result<i64> {
+    /// Point our own helper node's row at `addr`, with `more` to try after it
+    /// (§7.6.1), keeping its id, account and inboxes when only addresses
+    /// changed.
+    pub fn upsert_own_node(&self, addr: &str, more: &[String], now: u64) -> Result<i64> {
+        self.set_setting(OWN_NODE_MORE_ADDRS, (!more.is_empty()).then(|| more.join("\n")).as_deref())?;
         let own: Option<i64> = self
             .conn
             .query_row("SELECT id FROM nodes WHERE kind = 3 ORDER BY id LIMIT 1", [], |r| r.get(0))
@@ -1553,11 +1564,18 @@ mod tests {
         }
         let row = db.nodes().unwrap().remove(0);
         assert!(row.ok_count + row.fail_count <= 64, "counts decay");
-        let own = db.upsert_own_node("/ip4/192.168.1.5/tcp/4001/p2p/me", 5).unwrap();
-        assert_eq!(db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", 6).unwrap(), own, "moved, same row");
-        let own_row = db.nodes().unwrap().into_iter().find(|r| r.id == own).unwrap();
+        let own = db.upsert_own_node("/ip4/192.168.1.5/tcp/4001/p2p/me", &[], 5).unwrap();
+        let onion = "/onion3/x:4001/p2p/me".to_string();
+        let moved = db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", std::slice::from_ref(&onion), 6);
+        assert_eq!(moved.unwrap(), own, "moved, same row");
+        let (own_row, others): (Vec<_>, Vec<_>) = db.nodes().unwrap().into_iter().partition(|r| r.id == own);
+        assert!(others.iter().all(|r| r.more_addrs.is_empty()), "only our own node has more addresses");
+        let own_row = own_row.into_iter().next().unwrap();
+        assert_eq!(own_row.addrs(), [own_row.addr.clone(), onion]);
         assert_eq!((own_row.kind, own_row.availability, own_row.addr.as_str()), (NodeKind::Own, 2, "/ip4/192.168.1.9/tcp/4001/p2p/me"));
         assert!(!own_row.always_on());
+        db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", &[], 7).unwrap();
+        assert!(db.nodes().unwrap().iter().all(|r| r.more_addrs.is_empty()), "the onion address is gone again");
         let plain = db.add_node("/dns4/server", 1).unwrap();
         let plain = db.nodes().unwrap().into_iter().find(|r| r.id == plain).unwrap();
         assert!(plain.always_on(), "hand-added nodes are taken for servers");

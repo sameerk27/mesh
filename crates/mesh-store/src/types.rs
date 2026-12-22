@@ -311,6 +311,8 @@ impl NodeKind {
 pub struct NodeRow {
     pub id: i64,
     pub addr: String,
+    /// Addresses to try after `addr`, in order. Only our own helper has any.
+    pub more_addrs: Vec<String>,
     pub enabled: bool,
     pub added_at: u64,
     pub kind: NodeKind,
@@ -324,6 +326,11 @@ pub struct NodeRow {
 }
 
 impl NodeRow {
+    /// Every address, in the order to try them (`MailboxRef.node_addrs`).
+    pub fn addrs(&self) -> Vec<String> {
+        std::iter::once(&self.addr).chain(&self.more_addrs).cloned().collect()
+    }
+
     /// Share of recent syncs that reached the node, with a neutral prior so
     /// a new node isn't ranked first or last on one result.
     pub fn uptime(&self) -> f64 {

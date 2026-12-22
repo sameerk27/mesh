@@ -124,6 +124,9 @@ caller-based limits, which every build now uses. See the T1 log below.
 - **Re-sending.** A change in the address set, including the onion address
   appearing, triggers the existing card re-send.
 
+**Status (2026-12-22): written.** Without the `tor` feature a card still
+lists one address, as before. See the T2 log below.
+
 ### T3: Phones dialling out through Tor
 
 - **When.** Phones start Tor lazily: only when a dial to a contact's node
@@ -262,6 +265,35 @@ What differs from the T1 plan above, and why:
   use it up for the others. Direct callers are unaffected.
 - The Kademlia filter has no test, and nothing here has run against the
   real Tor network yet.
+
+## T2 log
+
+What differs from the T2 plan above, and why:
+
+- **Listed from launch, not once published.** The onion address never
+  changes, so waiting would only mean a second card for every contact.
+  Contacts try the direct address first either way.
+- **Only next to a direct address.** A helper with no direct address at all
+  is offline, so nothing is re-sent until it has one again.
+- **Stored as a setting, not a column.** Phones refuse a database newer
+  than their build. A migration here would lock a test phone out of
+  `master` builds, and could clash with `master`'s next one if this work is
+  dropped.
+- **Media transfers** move to a node's next address only when the first
+  gives errors, not when the node answers that it lacks a chunk.
+- **Bootstrapping** skips onion addresses from contacts' cards.
+- **`mesh-node --tor`** prints its onion address separately from the
+  `MESHNODE1:` code, because clients would add it as a second node.
+
+**Still open:**
+
+- Phones can't dial onion addresses until T3. Until then they skip the
+  second address, and only `mesh-cli --tor` uses it.
+- A contact who keeps their own mailbox on our helper still stores only its
+  direct address, so their own sync and cards don't get the onion one.
+- The media fallback from one address to the next has no test.
+- A card with the onion address is about 130 bytes longer, so its QR code
+  is denser. Check that it still scans well in the phone test.
 
 ## Order and size
 

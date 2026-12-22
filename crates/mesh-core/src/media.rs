@@ -186,7 +186,7 @@ impl MeshCore {
                     nodes
                         .iter()
                         .find(|n| n.id == node)
-                        .map(|n| MailboxChunkRef { node_addrs: vec![n.addr.clone()], inbox_id: inbox.to_vec() })
+                        .map(|n| MailboxChunkRef { node_addrs: n.addrs(), inbox_id: inbox.to_vec() })
                 })
                 .collect::<Vec<_>>()
         };

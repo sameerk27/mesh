@@ -312,50 +312,48 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
             Ok(None) => None,
             Err(_) => continue,
         };
-        let addr = match &ours {
-            Some((addr, _)) => addr.clone(),
-            None => match src.node_addrs.first() {
-                Some(a) => a.clone(),
-                None => continue,
-            },
+        let (addrs, mok) = match ours {
+            Some((addr, mok)) => (vec![addr], Some(mok)),
+            None => (src.node_addrs.clone(), None),
         };
-        let Some((node, addr)) = node_of(&addr) else { continue };
-        let mok = ours.map(|(_, k)| k);
-        let inbox = src.inbox_id.clone();
-        let net = s.net.clone();
-        let fetch = move |cid: [u8; 32]| {
-            let (net, mok, addr, inbox) = (net.clone(), mok.clone(), addr.clone(), inbox.clone());
-            async move {
-                let req = match &mok {
-                    Some(mok) => {
-                        let op = mailbox_request::Op::GetChunk(MbxGetChunk {
-                            chunk_id: cid.to_vec(),
-                            ..Default::default()
-                        });
-                        signed_mailbox_request(mok, &node, op, unix_now())
+        for (node, addr) in addrs.iter().filter_map(|a| node_of(a)) {
+            let (net, mok, inbox) = (s.net.clone(), mok.clone(), src.inbox_id.clone());
+            let fetch = move |cid: [u8; 32]| {
+                let (net, mok, addr, inbox) = (net.clone(), mok.clone(), addr.clone(), inbox.clone());
+                async move {
+                    let req = match &mok {
+                        Some(mok) => {
+                            let op = mailbox_request::Op::GetChunk(MbxGetChunk {
+                                chunk_id: cid.to_vec(),
+                                ..Default::default()
+                            });
+                            signed_mailbox_request(mok, &node, op, unix_now())
+                        }
+                        None => MailboxRequest {
+                            auth: None,
+                            op: Some(mailbox_request::Op::GetChunk(MbxGetChunk {
+                                chunk_id: cid.to_vec(),
+                                token: chunk_read_token(&inbox, &cid).to_vec(),
+                                inbox_id: inbox,
+                            })),
+                        },
+                    };
+                    match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
+                        Ok(Ok(r)) if r.status() == MbxStatus::MbxOk && !r.chunk.is_empty() => Got::Data(r.chunk),
+                        Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => Got::Missing,
+                        Ok(Ok(r)) => Got::Error(format!("mailbox: {:?} {}", r.status(), r.error)),
+                        Ok(Err(e)) => Got::Error(format!("mailbox: {e}")),
+                        Err(_) => Got::Error("mailbox: timeout".into()),
                     }
-                    None => MailboxRequest {
-                        auth: None,
-                        op: Some(mailbox_request::Op::GetChunk(MbxGetChunk {
-                            chunk_id: cid.to_vec(),
-                            token: chunk_read_token(&inbox, &cid).to_vec(),
-                            inbox_id: inbox,
-                        })),
-                    },
-                };
-                match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
-                    Ok(Ok(r)) if r.status() == MbxStatus::MbxOk && !r.chunk.is_empty() => Got::Data(r.chunk),
-                    Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => Got::Missing,
-                    Ok(Ok(r)) => Got::Error(format!("mailbox: {:?} {}", r.status(), r.error)),
-                    Ok(Err(e)) => Got::Error(format!("mailbox: {e}")),
-                    Err(_) => Got::Error("mailbox: timeout".into()),
                 }
-            }
-        };
-        if let Some(e) = fetch_from(s, job, &mut progress, missing, fetch).await {
+            };
+            let failed = fetch_from(s, job, &mut progress, missing, fetch).await;
+            missing = s.core.missing_chunks(&id).unwrap_or_default();
+            // Without an error the node answered for every chunk: its other
+            // addresses lead to the same node.
+            let Some(e) = failed else { break };
             errors.push(e);
         }
-        missing = s.core.missing_chunks(&id).unwrap_or_default();
     }
 
     if missing.is_empty() {
@@ -422,59 +420,64 @@ async fn upload(s: &Shared, job: &Job) -> Outcome {
         if todo.is_empty() {
             break;
         }
-        let Some((node, addr)) = src.node_addrs.iter().find_map(|a| node_of(a)) else { continue };
-        let inbox = src.inbox_id.clone();
-        let (net, core) = (s.net.clone(), &s.core);
-        let put = |idx: u32, cid: [u8; 32]| {
-            let data = core.chunk_at(&id, idx).ok().flatten();
-            let (net, addr, inbox) = (net.clone(), addr.clone(), inbox.clone());
-            async move {
-                let Some(data) = data else { return Put::Refused("chunk missing locally".into()) };
-                let op = mailbox_request::Op::PutChunk(MbxPutChunk {
-                    token: chunk_deposit_token(&inbox, &cid).to_vec(),
-                    inbox_id: inbox,
-                    chunk_id: cid.to_vec(),
-                    data,
-                });
-                let req = MailboxRequest { auth: None, op: Some(op) };
-                match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
-                    Ok(Ok(r)) => match r.status() {
-                        MbxStatus::MbxOk => Put::Stored,
-                        MbxStatus::MbxRateLimited | MbxStatus::MbxInternal => {
-                            Put::Transient(format!("mailbox: {:?}", r.status()))
-                        }
-                        st => Put::Refused(format!("mailbox: {st:?} {}", r.error)),
-                    },
-                    Ok(Err(e)) => Put::Transient(format!("mailbox: {e}")),
-                    Err(_) => Put::Transient("mailbox: timeout".into()),
+        for (node, addr) in src.node_addrs.iter().filter_map(|a| node_of(a)) {
+            let inbox = src.inbox_id.clone();
+            let (net, core) = (s.net.clone(), &s.core);
+            let put = |idx: u32, cid: [u8; 32]| {
+                let data = core.chunk_at(&id, idx).ok().flatten();
+                let (net, addr, inbox) = (net.clone(), addr.clone(), inbox.clone());
+                async move {
+                    let Some(data) = data else { return Put::Refused("chunk missing locally".into()) };
+                    let op = mailbox_request::Op::PutChunk(MbxPutChunk {
+                        token: chunk_deposit_token(&inbox, &cid).to_vec(),
+                        inbox_id: inbox,
+                        chunk_id: cid.to_vec(),
+                        data,
+                    });
+                    let req = MailboxRequest { auth: None, op: Some(op) };
+                    match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
+                        Ok(Ok(r)) => match r.status() {
+                            MbxStatus::MbxOk => Put::Stored,
+                            MbxStatus::MbxRateLimited | MbxStatus::MbxInternal => {
+                                Put::Transient(format!("mailbox: {:?}", r.status()))
+                            }
+                            st => Put::Refused(format!("mailbox: {st:?} {}", r.error)),
+                        },
+                        Ok(Err(e)) => Put::Transient(format!("mailbox: {e}")),
+                        Err(_) => Put::Transient("mailbox: timeout".into()),
+                    }
                 }
-            }
-        };
-        let mut errors = 0;
-        let mut this_refused = None;
-        pump(todo, put, |idx, r| match r {
-            Put::Stored => {
-                if let Err(e) = s.core.mark_uploaded(&id, idx) {
-                    tracing::warn!(error = %e, "recording an uploaded chunk failed");
+            };
+            let mut errors = 0;
+            let mut this_refused = None;
+            pump(todo, put, |idx, r| match r {
+                Put::Stored => {
+                    if let Err(e) = s.core.mark_uploaded(&id, idx) {
+                        tracing::warn!(error = %e, "recording an uploaded chunk failed");
+                    }
+                    progress.tick();
+                    true
                 }
-                progress.tick();
-                true
+                Put::Transient(e) => {
+                    errors += 1;
+                    transient.push(e);
+                    errors < MAX_ERRORS
+                }
+                Put::Refused(e) => {
+                    this_refused = Some(e);
+                    false
+                }
+            })
+            .await;
+            // Taken or refused, the node answered: its other addresses lead
+            // to the same node.
+            let answered = errors == 0 || this_refused.is_some();
+            refused.extend(this_refused);
+            todo = s.core.chunks_to_upload(&id).unwrap_or_default();
+            if answered {
+                break;
             }
-            Put::Transient(e) => {
-                errors += 1;
-                transient.push(e);
-                errors < MAX_ERRORS
-            }
-            Put::Refused(e) => {
-                this_refused = Some(e);
-                false
-            }
-        })
-        .await;
-        if let Some(e) = this_refused {
-            refused.push(e);
         }
-        todo = s.core.chunks_to_upload(&id).unwrap_or_default();
     }
     if todo.is_empty() {
         return Outcome::Done;

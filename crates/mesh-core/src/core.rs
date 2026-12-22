@@ -150,7 +150,7 @@ impl Me {
                 }
             };
             let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
-            mailboxes.push(MailboxRef { node_addrs: vec![node.addr], inbox_id: inbox_id.to_vec(), availability });
+            mailboxes.push(MailboxRef { node_addrs: node.addrs(), inbox_id: inbox_id.to_vec(), availability });
         }
         if mailboxes.is_empty() {
             return Err(CoreError::NoMailboxNode);
@@ -181,7 +181,7 @@ impl Me {
             let inbox_id: [u8; 32] = random();
             db.add_group_inbox(&inbox_id, node.id, group, now)?;
             let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
-            mailboxes.push(MailboxRef { node_addrs: vec![node.addr], inbox_id: inbox_id.to_vec(), availability });
+            mailboxes.push(MailboxRef { node_addrs: node.addrs(), inbox_id: inbox_id.to_vec(), availability });
         }
         if mailboxes.is_empty() {
             return Err(CoreError::NoMailboxNode);
@@ -200,7 +200,7 @@ impl Me {
             .filter_map(|(inbox_id, node_id)| {
                 let node = nodes.iter().find(|n| n.id == node_id)?;
                 let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
-                Some(MailboxRef { node_addrs: vec![node.addr.clone()], inbox_id: inbox_id.to_vec(), availability })
+                Some(MailboxRef { node_addrs: node.addrs(), inbox_id: inbox_id.to_vec(), availability })
             })
             .collect();
         if mailboxes.is_empty() {
@@ -283,7 +283,9 @@ pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
     nodes
 }
 
-/// Every node address in a non-blocked contact's card (§7.6.7).
+/// Every node address in a non-blocked contact's card (§7.6.7), except onion
+/// addresses: these are bootstrap candidates, and joining the DHT isn't
+/// worth starting Tor for.
 pub(crate) fn contact_node_addrs(db: &Db<'_>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for c in db.contacts()? {
@@ -293,7 +295,7 @@ pub(crate) fn contact_node_addrs(db: &Db<'_>) -> Result<Vec<String>> {
         if let Ok(card) = card_of(&c) {
             for mb in card.mailboxes {
                 for a in mb.node_addrs {
-                    if !out.contains(&a) {
+                    if !a.starts_with("/onion3/") && !out.contains(&a) {
                         out.push(a);
                     }
                 }
@@ -1052,26 +1054,33 @@ impl MeshCore {
         Ok(out)
     }
 
-    /// The helper node on this phone is at `addr` (§7.6.1). It goes into our
-    /// cards as an intermittent mailbox, so contacts can take it.
+    /// The helper node on this phone is at `addrs` (§7.6.1), in the order
+    /// contacts should try them. It goes into our cards as an intermittent
+    /// mailbox, so contacts can take it.
     ///
-    /// When the helper's address changes (new Wi-Fi, new IP, a relay
-    /// instead of a LAN address), every accepted contact with an inbox there
-    /// gets our card again with the new address (§7.6.9), so their messages
-    /// keep reaching it. Old app versions take it like any newer card.
-    pub fn set_own_node(&self, addr: &str) -> Result<i64> {
+    /// When the helper's addresses change (new Wi-Fi, new IP, a relay
+    /// instead of a LAN address, Tor on or off), every accepted contact with
+    /// an inbox there gets our card again with the new ones (§7.6.9), so
+    /// their messages keep reaching it. Old app versions take it like any
+    /// newer card.
+    pub fn set_own_node<S: AsRef<str>>(&self, addrs: &[S]) -> Result<i64> {
+        let mut more: Vec<String> = addrs.iter().map(|a| a.as_ref().to_owned()).collect();
+        if more.is_empty() {
+            return Err(CoreError::Rejected("the helper node has no address"));
+        }
+        let addr = more.remove(0);
         let sent = {
             let mut st = self.inner.lock();
             let State { store, me, .. } = &mut *st;
             store.write(|db| {
                 let before = db.nodes()?.into_iter().find(|n| n.kind == NodeKind::Own);
                 let named = card_nodes(db)?;
-                let id = db.upsert_own_node(addr, now_ms() / 1000)?;
+                let id = db.upsert_own_node(&addr, &more, now_ms() / 1000)?;
                 // The helper's first start puts it in our cards: everyone gets them (P12-d).
                 if cards_follow_nodes(db, me.as_mut(), &named)? {
                     return Ok::<_, CoreError>((id, true));
                 }
-                let moved = before.is_some_and(|n| n.id == id && n.addr != addr);
+                let moved = before.is_some_and(|n| n.id == id && (n.addr != addr || n.more_addrs != more));
                 let mut sent = false;
                 if let (true, Some(me)) = (moved, me.as_mut()) {
                     for c in db.contacts()? {
@@ -2367,6 +2376,7 @@ mod tests {
         NodeRow {
             id,
             addr: format!("/ip4/10.0.0.{id}/tcp/1"),
+            more_addrs: Vec::new(),
             enabled: true,
             added_at: 0,
             kind,

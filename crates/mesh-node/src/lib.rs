@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
-use mesh_net::{Caller, Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, peer_of};
+use mesh_net::{Addresses, Caller, Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, peer_of};
 use mesh_proto::{ChunkResponse, MbxStatus, MsgAck, NodePairing, NodeScope, NodeStats};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -160,6 +160,18 @@ fn pick_card_addr(external: &[Multiaddr], relayed: &[Multiaddr], listen: &[Multi
         .cloned()
 }
 
+/// What a helper lists in our cards (§7.6.1): its best direct address, then
+/// its onion service, which contacts dial only when the direct one fails
+/// (docs/TOR_PLAN.md).
+///
+/// Nothing without a direct address, onion service or not: the phone is
+/// offline then. On any network it has one, even behind carrier NAT, and our
+/// own app reaches the helper on it.
+fn card_addrs(a: &Addresses) -> Vec<Multiaddr> {
+    let Some(direct) = pick_card_addr(&a.external, &a.relayed, &a.listen) else { return Vec::new() };
+    std::iter::once(direct).chain(a.onion.clone()).collect()
+}
+
 /// The same addresses with every TCP/UDP port set to 0 (any free port).
 fn any_port(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
     addrs
@@ -235,13 +247,13 @@ impl RunningNode {
         Vec::new()
     }
 
-    /// The one address to put in our contact cards for a helper node
-    /// (§7.6.1, §7.6.9); see [`pick_card_addr`]. `None` until the node
-    /// listens on something usable.
-    pub async fn card_addr(&self) -> Option<Multiaddr> {
-        let a = self.net.addresses().await.ok()?;
+    /// The addresses to put in our contact cards for a helper node, in the
+    /// order to try them (§7.6.1, §7.6.9); see [`card_addrs`]. Empty until
+    /// the node listens on something usable.
+    pub async fn card_addrs(&self) -> Vec<Multiaddr> {
+        let Ok(a) = self.net.addresses().await else { return Vec::new() };
         let with_peer = |m: Multiaddr| if peer_of(&m).is_some() { m } else { m.with(Protocol::P2p(self.peer_id)) };
-        pick_card_addr(&a.external, &a.relayed, &a.listen).map(with_peer)
+        card_addrs(&a).into_iter().map(with_peer).collect()
     }
 
     /// Whether others can dial this node (§7.6.3).
@@ -563,6 +575,20 @@ mod tests {
         assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), std::slice::from_ref(&lan)), Some(relay));
         assert_eq!(pick_card_addr(&[], &[], &[shim.clone(), lan.clone()]), Some(lan));
         assert_eq!(pick_card_addr(&[], &[], &[shim]), None);
+    }
+
+    /// docs/TOR_PLAN.md T2: contacts try the direct address first.
+    #[test]
+    fn card_lists_the_onion_address_after_the_direct_one() {
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let lan = m("/ip4/192.168.31.45/udp/4001/quic-v1");
+        let onion = m("/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001");
+        let mut a = Addresses { listen: vec![lan.clone()], ..Default::default() };
+        assert_eq!(card_addrs(&a), [lan.clone()]);
+        a.onion = Some(onion.clone());
+        assert_eq!(card_addrs(&a), [lan, onion]);
+        a.listen.clear();
+        assert!(card_addrs(&a).is_empty(), "offline: no news for contacts");
     }
 
     #[test]

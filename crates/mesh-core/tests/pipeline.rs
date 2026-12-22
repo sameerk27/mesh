@@ -546,7 +546,7 @@ async fn contacts_learn_our_helpers_new_address() {
     let net = FakeNet::new(76, Faults::default());
     let alice = Peer::mem(&net, "Alice");
     let bob = Peer::mem(&net, "Bob");
-    let own = alice.core.set_own_node(OLD).unwrap();
+    let own = alice.core.set_own_node(&[OLD]).unwrap();
     let (bob_at_alice, alice_at_bob) = pair(&alice, &bob);
     let card_at_bob = || {
         let row = bob.core.contact(alice_at_bob).unwrap();
@@ -556,15 +556,15 @@ async fn contacts_learn_our_helpers_new_address() {
     let lists = |addr: &'static str| move || card_at_bob().mailboxes.iter().any(|m| m.node_addrs == [addr]);
 
     // Same address again: nothing to announce.
-    assert_eq!(alice.core.set_own_node(OLD).unwrap(), own);
+    assert_eq!(alice.core.set_own_node(&[OLD]).unwrap(), own);
     // Bob only has her QR card: he gets a card of his own at the new address.
-    assert_eq!(alice.core.set_own_node(NEW).unwrap(), own, "the helper keeps its node row");
+    assert_eq!(alice.core.set_own_node(&[NEW]).unwrap(), own, "the helper keeps its node row");
     until("Bob has Alice's new address", 10, lists(NEW)).await;
     let first = card_at_bob();
     assert!(!first.mailboxes.iter().any(|m| m.node_addrs == [OLD]));
 
     // Moving back keeps those inboxes: only the address changes.
-    alice.core.set_own_node(OLD).unwrap();
+    alice.core.set_own_node(&[OLD]).unwrap();
     until("Bob has the address again", 10, lists(OLD)).await;
     let second = card_at_bob();
     let inboxes = |c: &ContactCard| c.mailboxes.iter().map(|m| m.inbox_id.clone()).collect::<HashSet<_>>();
@@ -572,6 +572,43 @@ async fn contacts_learn_our_helpers_new_address() {
     // And messages still flow.
     alice.core.send_text(bob_at_alice, "still here", None).unwrap();
     until("Bob got it", 10, || bob.core.messages(alice_at_bob).unwrap().iter().any(|m| m.body == MessageBody::Text("still here".into()))).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// docs/TOR_PLAN.md T2: when our helper gets an onion address, contacts get
+/// our card with it after the direct one; and without it once it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contacts_learn_our_helpers_onion_address() {
+    use mesh_proto::{ContactCard, Message, SignedContactCard};
+    const DIRECT: &str = "/ip4/192.168.1.50/tcp/4001/p2p/12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa";
+    const ONION: &str = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001/p2p/12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa";
+    let net = FakeNet::new(77, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let own = alice.core.set_own_node(&[DIRECT]).unwrap();
+    let (_, alice_at_bob) = pair(&alice, &bob);
+    let lists = |addrs: &'static [&'static str]| {
+        let bob = &bob;
+        move || {
+            let row = bob.core.contact(alice_at_bob).unwrap();
+            let signed = SignedContactCard::decode(row.card.as_slice()).unwrap();
+            let card = ContactCard::decode(signed.card.as_slice()).unwrap();
+            card.mailboxes.iter().any(|m| m.node_addrs == addrs)
+        }
+    };
+    assert!(lists(&[DIRECT])());
+
+    assert_eq!(alice.core.set_own_node(&[DIRECT, ONION]).unwrap(), own, "the helper keeps its node row");
+    until("Bob has both addresses", 10, lists(&[DIRECT, ONION])).await;
+    // To bootstrap from and to take as his own node, Bob sees the direct one only.
+    let bootstrap = bob.core.contact_node_addrs().unwrap();
+    assert!(bootstrap.contains(&DIRECT.to_string()) && !bootstrap.contains(&ONION.to_string()), "{bootstrap:?}");
+    let offered = bob.core.offered_nodes(alice_at_bob).unwrap();
+    assert!(offered.iter().any(|o| o.addr == DIRECT) && !offered.iter().any(|o| o.addr == ONION), "{offered:?}");
+
+    alice.core.set_own_node(&[DIRECT]).unwrap();
+    until("Bob has the direct address only", 10, lists(&[DIRECT])).await;
     alice.stop().await;
     bob.stop().await;
 }

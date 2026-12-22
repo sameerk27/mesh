@@ -112,6 +112,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for a in &addrs {
         println!("  {a}");
     }
+    // Not in the code below: clients would add it as a second node.
+    if let Some(onion) = node.net.addresses().await.ok().and_then(|a| a.onion) {
+        println!("Through Tor (mesh-cli --tor):");
+        println!("  {onion}/p2p/{}", node.peer_id);
+    }
     // Node QR payload (§7.1).
     let joined: Vec<String> = addrs.iter().map(ToString::to_string).collect();
     println!("MESHNODE1:{}", joined.join(","));
