@@ -216,19 +216,16 @@ caller-based limits, which every build now uses. See the T1 log below.
 
 **Measurements:**
 
-- **APK size: not settled yet.** What CI run 47418465168 (69a5084) shows,
-  arm64-v8a only, debug APK with the Rust library built `--release`:
+- **APK size: +11.06 MB (+21%),** within the expected +10–15 MB. CI run
+  51121864996 (7545f45), the same code built both ways, arm64-v8a only,
+  debug APK with the Rust library built `--release`:
 
   | | Without `tor` | With `tor` | Delta |
   |---|---|---|---|
-  | CI artifact (the APK, zipped again) | 36.75 MB | 41.33 MB | +4.58 MB |
-  | APK file | not logged | 62.73 MB | unknown |
-  | `libmesh_ffi.so` before packaging | not logged | 54.42 MB | unknown |
+  | APK file | 51.87 MB | 62.93 MB | +11.06 MB |
+  | `libmesh_ffi.so` before packaging | 36.77 MB | 54.62 MB | +17.85 MB |
+  | CI artifact (the APK, zipped again) | 36.89 MB | 41.47 MB | +4.58 MB |
 
-  The +10–15 MB estimate is about the APK file, so the artifact delta can't
-  be held against it: the APK shrinks by a third when zipped, so its own
-  delta is probably larger. The `android` CI job now logs the baseline
-  sizes too; compare those with an `android-tor` run of the same code.
 - Time until Tor connects: pending (phone test).
 - Time until the onion service is published: pending (phone test).
 - First connection from mesh-cli: pending (phone test).
