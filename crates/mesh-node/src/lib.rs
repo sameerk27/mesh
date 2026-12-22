@@ -584,7 +584,7 @@ mod tests {
         let lan = m("/ip4/192.168.31.45/udp/4001/quic-v1");
         let onion = m("/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001");
         let mut a = Addresses { listen: vec![lan.clone()], ..Default::default() };
-        assert_eq!(card_addrs(&a), [lan.clone()]);
+        assert_eq!(card_addrs(&a), std::slice::from_ref(&lan));
         a.onion = Some(onion.clone());
         assert_eq!(card_addrs(&a), [lan, onion]);
         a.listen.clear();
