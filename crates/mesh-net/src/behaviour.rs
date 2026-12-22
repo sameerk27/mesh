@@ -20,6 +20,7 @@ use mesh_proto::{
 
 use crate::codec::ProtoCodec;
 use crate::config::{NetConfig, Role};
+use crate::unadvertised::Unadvertised;
 
 pub type MsgBehaviour = request_response::Behaviour<ProtoCodec<Envelope, MsgAck>>;
 pub type ChunkBehaviour = request_response::Behaviour<ProtoCodec<ChunkRequest, ChunkResponse>>;
@@ -38,7 +39,7 @@ pub struct Behaviour {
     pub dcutr: Toggle<dcutr::Behaviour>,
     pub mdns: Toggle<mdns::tokio::Behaviour>,
     pub upnp: Toggle<upnp::tokio::Behaviour>,
-    pub identify: identify::Behaviour,
+    pub identify: Unadvertised<identify::Behaviour>,
     pub ping: ping::Behaviour,
     pub kad: kad::Behaviour<kad::store::MemoryStore>,
     pub msg: MsgBehaviour,
@@ -129,7 +130,7 @@ impl Behaviour {
             dcutr: (cfg.dcutr && !node).then(|| dcutr::Behaviour::new(peer_id)).into(),
             mdns: mdns.into(),
             upnp: cfg.upnp.then(upnp::tokio::Behaviour::default).into(),
-            identify,
+            identify: Unadvertised(identify),
             ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(30))),
             kad,
             msg: rr(protocols::MSG, client_side.clone(), cfg),

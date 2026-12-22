@@ -10,11 +10,12 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use libp2p::core::ConnectedPoint;
+use libp2p::core::transport::ListenerId;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-use libp2p::swarm::{ConnectionId, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, Swarm, autonat, identify, identity, kad, mdns, noise, relay, tcp, upnp, yamux};
+use libp2p::swarm::{self, ConnectionId, SwarmEvent};
+use libp2p::{Multiaddr, PeerId, Swarm, autonat, identify, identity, kad, mdns, relay, upnp};
 use mesh_crypto::LOCATOR_TTL_SECS;
 use mesh_proto::{
     AdminRequest, AdminResponse, ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
@@ -23,6 +24,7 @@ use mesh_proto::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::behaviour::{Behaviour, BehaviourEvent};
+use crate::caller::{InboundCaps, is_onion};
 use crate::config::{NetConfig, Reachability, RelayGate};
 use crate::{NetError, Result};
 
@@ -74,6 +76,9 @@ pub struct Addresses {
     pub external: Vec<Multiaddr>,
     /// `<relay>/p2p-circuit` listeners with an accepted reservation.
     pub relayed: Vec<Multiaddr>,
+    /// Our onion service, while Tor hosts one (docs/TOR_PLAN.md). Not in
+    /// `listen`: it is for contact cards only, never for discovery.
+    pub onion: Option<Multiaddr>,
     pub reachability: Reachability,
 }
 
@@ -295,23 +300,11 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     let keypair = identity::Keypair::ed25519_from_bytes(&mut seed).map_err(|_| NetError::InvalidKey)?;
     let peer_id = keypair.public().to_peer_id();
     let build_err = |e: &dyn std::fmt::Display| NetError::Transport(e.to_string());
-    // Our onion service's address, when Tor hosts one (docs/TOR_PLAN.md).
-    let mut onion = None;
-    let swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
-        .with_tokio()
-        .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
-        .map_err(|e| build_err(&e))?
-        .with_quic()
-        .with_other_transport(|key| crate::tor::transport(key, config.tor.as_ref(), &mut onion))
-        .map_err(|e| build_err(&e))?
-        .with_dns()
-        .map_err(|e| build_err(&e))?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
-        .map_err(|e| build_err(&e))?
-        .with_behaviour(|key, relay_client| Behaviour::new(key, relay_client, &config))
-        .map_err(|e| build_err(&e))?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_timeout))
-        .build();
+    let (tor, onion) = crate::tor::transport(&keypair, config.tor.as_ref()).map_err(|e| build_err(&e))?;
+    let (transport, relay_client) = crate::transport::build(&keypair, tor).map_err(|e| build_err(&e))?;
+    let behaviour = Behaviour::new(&keypair, relay_client, &config).map_err(|e| build_err(&e))?;
+    let swarm_config = swarm::Config::with_tokio_executor().with_idle_connection_timeout(config.idle_timeout);
+    let swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
 
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let static_public = config.role == crate::Role::Node && !config.dynamic_kad;
@@ -326,9 +319,8 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         gets: HashMap::new(),
         replies: FuturesUnordered::new(),
         conns: HashMap::new(),
-        max_per_ip: config.limits.max_per_ip,
-        inbound_ips: HashMap::new(),
-        per_ip: HashMap::new(),
+        inbound: InboundCaps::new(&config.limits),
+        onion: None,
         relay_listeners: HashSet::new(),
         reservations: HashMap::new(),
         reachability: Reachability::Unknown,
@@ -354,8 +346,13 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         return Err(NetError::Transport("could not listen on any address".into()));
     }
     if let Some(addr) = onion {
-        tracing::info!(addr = %addr.clone().with(Protocol::P2p(peer_id)), "listening on our onion service");
-        driver.swarm.listen_on(addr).map_err(|e| build_err(&e))?;
+        match driver.swarm.listen_on(addr.clone()) {
+            Ok(id) => {
+                tracing::info!(addr = %addr.clone().with(Protocol::P2p(peer_id)), "listening on our onion service");
+                driver.onion = Some((id, addr));
+            }
+            Err(e) => tracing::warn!(error = %e, "can't listen on our onion service; running without it"),
+        }
     }
     for addr in &config.external {
         driver.swarm.add_external_address(addr.clone());
@@ -392,11 +389,11 @@ struct Driver {
     gets: HashMap<kad::QueryId, PendingGet>,
     replies: FuturesUnordered<BoxFuture<'static, Option<ReplyReady>>>,
     conns: HashMap<PeerId, HashMap<ConnectionId, ConnInfo>>,
-    /// Per-IP cap on direct inbound connections, and the counts behind it.
-    max_per_ip: Option<u32>,
-    inbound_ips: HashMap<ConnectionId, IpAddr>,
-    per_ip: HashMap<IpAddr, u32>,
-    relay_listeners: HashSet<libp2p::core::transport::ListenerId>,
+    /// Caps on direct inbound connections per IP address, and through Tor.
+    inbound: InboundCaps,
+    /// Our onion service's listener and address.
+    onion: Option<(ListenerId, Multiaddr)>,
+    relay_listeners: HashSet<ListenerId>,
     reservations: HashMap<PeerId, Multiaddr>,
     reachability: Reachability,
     /// A server node with configured addresses: public by fiat.
@@ -438,7 +435,7 @@ impl Driver {
 
     fn add_peer_address(&mut self, peer: PeerId, addr: Multiaddr) {
         self.swarm.add_peer_address(peer, addr.clone());
-        if !is_relayed(&addr) {
+        if !is_relayed(&addr) && !is_onion(&addr) {
             self.swarm.behaviour_mut().kad.add_address(&peer, addr);
         }
     }
@@ -505,6 +502,7 @@ impl Driver {
                     listen: self.swarm.listeners().filter(|&a| !is_relayed(a)).cloned().collect(),
                     external: self.swarm.external_addresses().cloned().collect(),
                     relayed: self.reservations.values().cloned().collect(),
+                    onion: self.onion.as_ref().map(|(_, a)| a.clone()),
                     reachability: self.reachability,
                 });
             }
@@ -545,16 +543,9 @@ impl Driver {
                     ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.clone(),
                 };
                 let relayed = endpoint.is_relayed();
-                if let (Some(max), false, ConnectedPoint::Listener { .. }) = (self.max_per_ip, relayed, &endpoint)
-                    && let Some(ip) = ip_of(&remote)
-                {
-                    self.inbound_ips.insert(connection_id, ip);
-                    let n = self.per_ip.entry(ip).or_default();
-                    *n += 1;
-                    if *n > max {
-                        tracing::debug!(%ip, "too many connections from one address; closing");
-                        self.swarm.close_connection(connection_id);
-                    }
+                if endpoint.is_listener() && !relayed && !self.inbound.opened(connection_id, &remote) {
+                    tracing::debug!(%remote, "too many connections from one caller; closing");
+                    self.swarm.close_connection(connection_id);
                 }
                 self.conns.entry(peer_id).or_default().insert(connection_id, ConnInfo { remote, relayed });
                 if let Some(tx) = self.dials.remove(&connection_id) {
@@ -563,14 +554,7 @@ impl Driver {
                 self.emit(NetEvent::ConnectionEstablished { peer: peer_id, relayed });
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
-                if let Some(ip) = self.inbound_ips.remove(&connection_id)
-                    && let Some(n) = self.per_ip.get_mut(&ip)
-                {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.per_ip.remove(&ip);
-                    }
-                }
+                self.inbound.closed(connection_id);
                 if let Some(m) = self.conns.get_mut(&peer_id) {
                     m.remove(&connection_id);
                     if m.is_empty() {
@@ -603,6 +587,11 @@ impl Driver {
             }
             SwarmEvent::ListenerClosed { listener_id, .. } => {
                 self.relay_listeners.remove(&listener_id);
+                if self.onion.as_ref().is_some_and(|(id, _)| *id == listener_id) {
+                    tracing::warn!("our onion service stopped");
+                    self.onion = None;
+                    self.emit(NetEvent::AddressesChanged);
+                }
             }
             SwarmEvent::ExternalAddrConfirmed { address } => {
                 tracing::info!(%address, "external address confirmed");
@@ -672,7 +661,7 @@ impl Driver {
                 // Nodes serve the DHT; learn their addresses for routing.
                 let kad_proto = libp2p::StreamProtocol::new(protocols::KAD);
                 if info.protocols.contains(&kad_proto) {
-                    for addr in info.listen_addrs.into_iter().filter(|a| !is_relayed(a)) {
+                    for addr in info.listen_addrs.into_iter().filter(|a| !is_relayed(a) && !is_onion(a)) {
                         self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
                     }
                 }
@@ -726,7 +715,18 @@ impl Driver {
     }
 
     fn kad_event(&mut self, ev: kad::Event) {
-        let kad::Event::OutboundQueryProgressed { id, result, step, .. } = ev else { return };
+        let (id, result, step) = match ev {
+            kad::Event::OutboundQueryProgressed { id, result, step, .. } => (id, result, step),
+            // Kademlia adds the address of every node we dial, and would hand
+            // an onion address on to others.
+            kad::Event::RoutingUpdated { peer, addresses, .. } => {
+                for a in addresses.iter().filter(|a| is_onion(a)) {
+                    self.swarm.behaviour_mut().kad.remove_address(&peer, a);
+                }
+                return;
+            }
+            _ => return,
+        };
         match result {
             kad::QueryResult::PutRecord(r) => {
                 if let Some(tx) = self.puts.remove(&id) {

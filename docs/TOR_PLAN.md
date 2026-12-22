@@ -104,6 +104,10 @@ continue.
 - **Errors.** Tor failing to start is logged and never fatal. The node
   keeps running on its direct addresses.
 
+**Status (2026-12-22): written, ahead of the T0 decision.** All of it is
+behind the `tor` feature except the hand-built transport stack and the
+caller-based limits, which every build now uses. See the T1 log below.
+
 ### T2: Node and cards
 
 - **Card addresses.** `card_addr()` becomes `card_addrs()`, which returns
@@ -204,8 +208,11 @@ continue.
 - **First request:** mesh-core's 15 s request timeout covers the first
   dial, so the first request through Tor may time out while Tor connects.
   Later ones reuse the connection.
-- **Per-IP limits:** an onion caller has no IP, so per-IP limits skip it.
-  T1 fixes this.
+- **Onion dials were cut off at 10 s** in every APK built up to 7545f45.
+  libp2p's `SwarmBuilder` wraps all transports in one 10 s timeout, so the
+  spike's own 180 s never applied. Fixed in T1. Phone measurements of the
+  connection time need an APK that has the fix; the bootstrap, publishing
+  and data measurements don't depend on it.
 
 **Measurements:**
 
@@ -226,6 +233,38 @@ continue.
 - Time until the onion service is published: pending (phone test).
 - First connection from mesh-cli: pending (phone test).
 - Data used per hour: pending (phone test).
+
+## T1 log
+
+What differs from the T1 plan above, and why:
+
+- **Config** is `TorConfig { dir, onion_port }`. The state and cache
+  directories are both under `dir`.
+- **Transport stack.** `transport.rs` builds what `SwarmBuilder` built,
+  except that Tor sits outside the 10 s timeout: 180 s to dial, 60 s for an
+  inbound handshake. Raising the shared timeout instead would have let
+  stalled direct handshakes hold a node's inbound slots for as long.
+- **Inbound limits.** `ConnLimits::max_tor` caps open connections through
+  Tor, all callers together: 256 on nodes, a guess to revisit with real
+  numbers. The mailbox's per-IP request limits treat all Tor callers as one
+  address too; before this they skipped them.
+- **Advertising.** The swarm never reports the onion address as a listen
+  address, so identify and AutoNAT don't see it. It is in
+  `Addresses::onion`, for T2. Two leaks needed their own filter: identify
+  offers the address a peer reports seeing us at (`unadvertised.rs`), and
+  Kademlia stores the address of each node it connects to.
+- **Errors.** Tor retries every minute until it connects, and stops with
+  the node. A build without the feature still refuses a Tor config.
+
+**Still open:**
+
+- Unfinished inbound handshakes through Tor share `max_pending_incoming`
+  (512) with direct ones. Someone stalling enough of them could keep direct
+  callers out. Needs its own cap before the feature is on by default.
+- All Tor callers share one request allowance, so one abusive caller can
+  use it up for the others. Direct callers are unaffected.
+- The Kademlia filter has no test, and nothing here has run against the
+  real Tor network yet.
 
 ## Order and size
 

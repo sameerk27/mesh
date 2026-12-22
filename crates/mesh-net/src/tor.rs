@@ -12,22 +12,21 @@ use libp2p::{Multiaddr, PeerId};
 #[cfg(not(feature = "tor"))]
 use {crate::TorConfig, libp2p::identity};
 
-/// What the swarm builder adds next to QUIC and TCP: nothing without a
+/// The Tor side of the transport stack (transport.rs): nothing without a
 /// [`crate::TorConfig`].
 pub(crate) type Optional = OptionalTransport<Boxed<(PeerId, StreamMuxerBox)>>;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The Tor transport, or none when `cfg` is `None`. If it hosts an onion
-/// service, puts the service's address in `onion` for the swarm to listen on.
+/// The Tor transport, or none when `cfg` is `None`, and the address of the
+/// onion service it hosts, if any, for the swarm to listen on.
 #[cfg(not(feature = "tor"))]
 pub(crate) fn transport(
     _key: &identity::Keypair,
     cfg: Option<&TorConfig>,
-    _onion: &mut Option<Multiaddr>,
-) -> Result<Optional, BoxError> {
+) -> Result<(Optional, Option<Multiaddr>), BoxError> {
     match cfg {
         Some(_) => Err("this build has no Tor support (mesh-net feature `tor`)".into()),
-        None => Ok(OptionalTransport::none()),
+        None => Ok((OptionalTransport::none(), None)),
     }
 }
 
@@ -78,6 +77,7 @@ mod imp {
     use libp2p::{Multiaddr, Transport, identity, noise, yamux};
     use safelog::DisplayRedacted;
     use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite, ReadBuf};
+    use tokio::task::JoinSet;
     use tor_cell::relaycell::msg::Connected;
     use tor_hsservice::config::OnionServiceConfigBuilder;
     use tor_hsservice::status::OnionServiceStatus;
@@ -87,9 +87,15 @@ mod imp {
     use super::{BoxError, Optional, onion_multiaddr, onion_target};
     use crate::TorConfig;
 
-    /// Dial and handshake through Tor, both ways. An onion dial can take
-    /// minutes while the service asks for proof of work (eigenwallet/core#1190).
-    const ONION_TIMEOUT: Duration = Duration::from_secs(180);
+    /// Dial and handshake through Tor. This can take minutes while the
+    /// service asks for proof of work (eigenwallet/core#1190).
+    const DIAL_TIMEOUT: Duration = Duration::from_secs(180);
+    /// Handshake with a caller. Its circuit is already up by then, so this is
+    /// a few slow round trips. Kept short because a caller that stalls holds
+    /// one of `ConnLimits::max_pending_incoming`, shared with direct callers.
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
+    /// Between attempts to connect to the Tor network.
+    const BOOTSTRAP_RETRY: Duration = Duration::from_secs(60);
     /// The onion service's name in Arti's keystore: its key, and so its
     /// address, persists under this name in `TorConfig::dir`.
     const NICKNAME: &str = "mesh";
@@ -97,9 +103,16 @@ mod imp {
     pub(crate) fn transport(
         key: &identity::Keypair,
         cfg: Option<&TorConfig>,
-        onion: &mut Option<Multiaddr>,
-    ) -> Result<Optional, BoxError> {
-        let Some(cfg) = cfg else { return Ok(OptionalTransport::none()) };
+    ) -> Result<(Optional, Option<Multiaddr>), BoxError> {
+        let Some(cfg) = cfg else { return Ok((OptionalTransport::none(), None)) };
+        // Tor only adds a way in. Without it the direct addresses still work.
+        Ok(start(key, cfg).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Tor failed to start; running without it");
+            (OptionalTransport::none(), None)
+        }))
+    }
+
+    fn start(key: &identity::Keypair, cfg: &TorConfig) -> Result<(Optional, Option<Multiaddr>), BoxError> {
         let runtime = TokioRustlsRuntime::current()?;
         // Mutated only on Android, below.
         #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
@@ -113,23 +126,29 @@ mod imp {
         // Connect to the Tor network now, not at the first dial: an onion
         // service needs it to publish, and a dial shouldn't wait for it.
         let boot = client.clone();
-        tokio::spawn(async move {
+        let mut bootstrap = JoinSet::new();
+        bootstrap.spawn(async move {
             let started = Instant::now();
-            match boot.bootstrap().await {
-                Ok(()) => tracing::info!(secs = started.elapsed().as_secs(), "Tor connected"),
-                Err(e) => tracing::warn!(error = %e, "Tor failed to connect"),
+            while let Err(e) = boot.bootstrap().await {
+                tracing::warn!(error = %e, "Tor failed to connect; trying again");
+                tokio::time::sleep(BOOTSTRAP_RETRY).await;
             }
+            tracing::info!(secs = started.elapsed().as_secs(), "Tor connected");
         });
-        let mut tor = OnionTransport { client, hosted: None, listening: None };
-        if let Some(port) = cfg.onion_port {
-            *onion = Some(tor.host(port)?);
-        }
+        let mut tor = OnionTransport { client, hosted: None, listening: None, _bootstrap: bootstrap };
+        let onion = cfg.onion_port.and_then(|port| {
+            tor.host(port)
+                .inspect_err(|e| tracing::warn!(error = %e, "can't host an onion service; only dialling through Tor"))
+                .ok()
+        });
         let upgraded = tor
             .upgrade(Version::V1)
             .authenticate(noise::Config::new(key)?)
             .multiplex(yamux::Config::default())
             .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-        Ok(OptionalTransport::some(TransportTimeout::new(upgraded, ONION_TIMEOUT).boxed()))
+        let timed = TransportTimeout::with_ingoing_timeout(upgraded, ACCEPT_TIMEOUT);
+        let timed = TransportTimeout::with_outgoing_timeout(timed, DIAL_TIMEOUT);
+        Ok((OptionalTransport::some(timed.boxed()), onion))
     }
 
     /// A failed Tor dial or accept.
@@ -148,7 +167,6 @@ mod imp {
         addr: Multiaddr,
         requests: BoxStream<'static, StreamRequest>,
         status: Option<BoxStream<'static, OnionServiceStatus>>,
-        announced: bool,
         started: Instant,
     }
 
@@ -156,6 +174,9 @@ mod imp {
         client: Arc<TorClient<TokioRustlsRuntime>>,
         hosted: Option<Hosted>,
         listening: Option<(ListenerId, Hosted)>,
+        /// Connects to the Tor network. Stops with the transport, so a node
+        /// that stopped doesn't keep a client running.
+        _bootstrap: JoinSet<()>,
     }
 
     impl OnionTransport {
@@ -175,7 +196,6 @@ mod imp {
                 _service: service,
                 addr: addr.clone(),
                 requests: Box::pin(handle_rend_requests(rend)),
-                announced: false,
                 started: Instant::now(),
             });
             Ok(addr)
@@ -253,12 +273,9 @@ mod imp {
             if status_ended {
                 h.status = None;
             }
-            // Announced at once, though it may take a while to be reachable:
-            // the swarm only polls a listener that has reported an address.
-            if !h.announced {
-                h.announced = true;
-                return Poll::Ready(TransportEvent::NewAddress { listener_id: id, listen_addr: h.addr.clone() });
-            }
+            // No `NewAddress` event for the onion address: every behaviour
+            // would see it, and identify and Kademlia would pass it on. The
+            // driver has it from `transport`.
             match h.requests.poll_next_unpin(cx) {
                 Poll::Ready(Some(req)) => {
                     // Any port of ours is accepted: there is one service, and
@@ -272,7 +289,8 @@ mod imp {
                         listener_id: id,
                         upgrade,
                         local_addr: addr.clone(),
-                        // Tor hides the caller: there is no address to send back to.
+                        // Tor hides the caller: there is no address to send
+                        // back to. Ours marks it as `Caller::Tor`.
                         send_back_addr: addr,
                     })
                 }
@@ -341,7 +359,23 @@ mod tests {
     fn refuses_tor_without_the_feature() {
         let key = identity::Keypair::generate_ed25519();
         let cfg = TorConfig { dir: std::env::temp_dir(), onion_port: None };
-        assert!(transport(&key, Some(&cfg), &mut None).is_err());
-        assert!(transport(&key, None, &mut None).is_ok());
+        assert!(transport(&key, Some(&cfg)).is_err());
+        assert!(transport(&key, None).is_ok());
+    }
+
+    /// Tor that can't start (here: a file where its directory should be)
+    /// leaves the swarm running on its direct addresses.
+    #[cfg(feature = "tor")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tor_failing_to_start_is_not_fatal() {
+        let file = std::env::temp_dir().join(format!("mesh-tor-test-{}", std::process::id()));
+        std::fs::write(&file, b"not a directory").unwrap();
+        let mut cfg = crate::NetConfig::client();
+        cfg.mdns = false;
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        cfg.tor = Some(crate::TorConfig { dir: file.join("tor"), onion_port: Some(4001) });
+        let (net, _events) = crate::spawn(&[41; 32], cfg).expect("starts without Tor");
+        assert_eq!(net.addresses().await.unwrap().onion, None);
+        std::fs::remove_file(&file).unwrap();
     }
 }

@@ -8,12 +8,12 @@
 mod admin;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
 use libp2p::PeerId;
 use mesh_crypto::{verify_chunk_read_token, verify_friend_proof};
+use mesh_net::Caller;
 use mesh_net::mailbox::{verify_keys, verify_mailbox};
 use mesh_proto::{
     Envelope, KeyUpdate, KeysRequest, KeysResponse, MailboxItem, MailboxRequest, MailboxResponse, MbxGetChunk, MbxPutChunk,
@@ -23,7 +23,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::push::{PushPolicy, Wake, check_endpoint};
 
-/// Operator-tunable limits; defaults are §7.3's.
+/// Operator-tunable limits; defaults are §7.3's. Tor hides its callers, so
+/// everyone coming through our onion service counts as one source IP.
 #[derive(Debug, Clone)]
 pub struct Quotas {
     pub max_inboxes: u64,
@@ -193,7 +194,7 @@ struct Windows<K> {
     map: HashMap<K, (u64, u32)>,
 }
 
-// Not derived: the derive would demand `K: Default`, which `IpAddr` isn't.
+// Not derived: the derive would demand `K: Default`, which `Caller` isn't.
 impl<K> Default for Windows<K> {
     fn default() -> Self {
         Self { map: HashMap::new() }
@@ -231,14 +232,14 @@ pub struct Service {
     quotas: Quotas,
     mailbox_enabled: bool,
     per_inbox: Windows<Vec<u8>>,
-    per_ip: Windows<IpAddr>,
+    per_ip: Windows<Caller>,
     claims: Windows<Vec<u8>>,
-    chunk_puts: Windows<IpAddr>,
-    registrations: Windows<IpAddr>,
+    chunk_puts: Windows<Caller>,
+    registrations: Windows<Caller>,
     per_account: Windows<[u8; 32]>,
-    claims_per_ip: Windows<IpAddr>,
+    claims_per_ip: Windows<Caller>,
     token_reads: Windows<Vec<u8>>,
-    token_reads_per_ip: Windows<IpAddr>,
+    token_reads_per_ip: Windows<Caller>,
     /// Bytes of envelopes and chunks stored, all accounts. Exact after
     /// [`Service::expire`]; between sweeps it may run high, never low.
     stored: u64,
@@ -429,11 +430,11 @@ impl Service {
     }
 
     /// Answer one `/mesh/mailbox` request.
-    pub fn mailbox(&mut self, req: MailboxRequest, ip: Option<IpAddr>, now: u64) -> MailboxResponse {
+    pub fn mailbox(&mut self, req: MailboxRequest, caller: Option<Caller>, now: u64) -> MailboxResponse {
         if !self.mailbox_enabled {
             return resp(MbxStatus::MbxDisabled, "mailbox role is off on this node");
         }
-        match self.mailbox_inner(req, ip, now) {
+        match self.mailbox_inner(req, caller, now) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "mailbox request failed");
@@ -442,20 +443,20 @@ impl Service {
         }
     }
 
-    fn mailbox_inner(&mut self, req: MailboxRequest, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<MailboxResponse> {
+    fn mailbox_inner(&mut self, req: MailboxRequest, caller: Option<Caller>, now: u64) -> rusqlite::Result<MailboxResponse> {
         use mailbox_request::Op;
         let Some(op) = req.op.as_ref() else { return Ok(resp(MbxStatus::MbxBadRequest, "no op")) };
         if let Op::Deposit(d) = op {
-            return self.deposit(&d.inbox_id, &d.envelope, ip, now);
+            return self.deposit(&d.inbox_id, &d.envelope, caller, now);
         }
         if let Op::PutChunk(c) = op {
-            return self.put_chunk(c, ip, now);
+            return self.put_chunk(c, caller, now);
         }
         if let Op::GetChunk(g) = op
             && req.auth.is_none()
             && !g.inbox_id.is_empty()
         {
-            return self.get_chunk_by_token(g, ip, now);
+            return self.get_chunk_by_token(g, caller, now);
         }
         let Some(mok) = verify_mailbox(&req, &self.node, now) else {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad signature or clock"));
@@ -479,9 +480,9 @@ impl Service {
             if is_new && self.account_count()? >= self.quotas.max_accounts {
                 return Ok(resp(MbxStatus::MbxQuota, "this node is full"));
             }
-            if let Some(ip) = ip
+            if let Some(caller) = caller
                 && is_new
-                && !self.registrations.hit(ip, now, 3600, self.quotas.registrations_per_ip_per_hour, self.quotas.max_tracked)
+                && !self.registrations.hit(caller, now, 3600, self.quotas.registrations_per_ip_per_hour, self.quotas.max_tracked)
             {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many new accounts from this address"));
             }
@@ -641,7 +642,7 @@ impl Service {
         })
     }
 
-    fn deposit(&mut self, inbox_id: &[u8], envelope: &[u8], ip: Option<IpAddr>, now: u64) -> rusqlite::Result<MailboxResponse> {
+    fn deposit(&mut self, inbox_id: &[u8], envelope: &[u8], caller: Option<Caller>, now: u64) -> rusqlite::Result<MailboxResponse> {
         if envelope.len() > self.quotas.max_envelope {
             return Ok(resp(MbxStatus::MbxQuota, "envelope too large"));
         }
@@ -654,8 +655,8 @@ impl Service {
             Ok(_) => return Ok(resp(MbxStatus::MbxBadRequest, "unsupported envelope version")),
             Err(_) => return Ok(resp(MbxStatus::MbxBadRequest, "not an envelope")),
         }
-        if let Some(ip) = ip
-            && !self.per_ip.hit(ip, now, 60, self.quotas.deposits_per_ip_per_min, self.quotas.max_tracked) {
+        if let Some(caller) = caller
+            && !self.per_ip.hit(caller, now, 60, self.quotas.deposits_per_ip_per_min, self.quotas.max_tracked) {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many deposits from this address"));
             }
         // Rate-limit unknown IDs too, so probing for inboxes is slow.
@@ -689,7 +690,7 @@ impl Service {
     }
 
     /// §8.3: store one ciphertext chunk for an inbox, authorised by its deposit token.
-    fn put_chunk(&mut self, c: &MbxPutChunk, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<MailboxResponse> {
+    fn put_chunk(&mut self, c: &MbxPutChunk, caller: Option<Caller>, now: u64) -> rusqlite::Result<MailboxResponse> {
         if c.data.len() > mesh_crypto::CHUNK_SIZE + 16 {
             return Ok(resp(MbxStatus::MbxQuota, "chunk too large"));
         }
@@ -702,8 +703,8 @@ impl Service {
         if !mesh_crypto::verify_chunk_deposit_token(&c.inbox_id, &c.chunk_id, &c.token) {
             return Ok(resp(MbxStatus::MbxUnauthorized, "bad deposit token"));
         }
-        if let Some(ip) = ip
-            && !self.chunk_puts.hit(ip, now, 60, self.quotas.chunk_puts_per_ip_per_min, self.quotas.max_tracked) {
+        if let Some(caller) = caller
+            && !self.chunk_puts.hit(caller, now, 60, self.quotas.chunk_puts_per_ip_per_min, self.quotas.max_tracked) {
                 return Ok(resp(MbxStatus::MbxRateLimited, "too many chunk uploads from this address"));
             }
         let Some(mok) = self.inbox_owner(&c.inbox_id)? else {
@@ -737,14 +738,14 @@ impl Service {
     /// was put under (the uploader's group members), proven by its read token.
     /// Every refusal is the same answer, so it never tells whether the inbox
     /// or the chunk exists.
-    fn get_chunk_by_token(&mut self, g: &MbxGetChunk, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<MailboxResponse> {
+    fn get_chunk_by_token(&mut self, g: &MbxGetChunk, caller: Option<Caller>, now: u64) -> rusqlite::Result<MailboxResponse> {
         // Checked before any rate-limit table sees it, so keys stay 32 bytes.
         if g.inbox_id.len() != 32 || g.chunk_id.len() != 32 {
             return Ok(resp(MbxStatus::MbxBadRequest, "inbox and chunk ids must be 32 bytes"));
         }
         let max = self.quotas.max_tracked;
-        if let Some(ip) = ip
-            && !self.token_reads_per_ip.hit(ip, now, 60, self.quotas.token_reads_per_ip_per_min, max)
+        if let Some(caller) = caller
+            && !self.token_reads_per_ip.hit(caller, now, 60, self.quotas.token_reads_per_ip_per_min, max)
         {
             return Ok(resp(MbxStatus::MbxRateLimited, "too many chunk reads from this address"));
         }
@@ -773,11 +774,11 @@ impl Service {
     }
 
     /// Answer one `/mesh/keys` request.
-    pub fn keys(&mut self, req: KeysRequest, ip: Option<IpAddr>, now: u64) -> KeysResponse {
+    pub fn keys(&mut self, req: KeysRequest, caller: Option<Caller>, now: u64) -> KeysResponse {
         if !self.mailbox_enabled {
             return keys_resp(MbxStatus::MbxDisabled, "mailbox role is off on this node");
         }
-        match self.keys_inner(req, ip, now) {
+        match self.keys_inner(req, caller, now) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "keys request failed");
@@ -786,7 +787,7 @@ impl Service {
         }
     }
 
-    fn keys_inner(&mut self, req: KeysRequest, ip: Option<IpAddr>, now: u64) -> rusqlite::Result<KeysResponse> {
+    fn keys_inner(&mut self, req: KeysRequest, caller: Option<Caller>, now: u64) -> rusqlite::Result<KeysResponse> {
         match &req.op {
             None => Ok(keys_resp(MbxStatus::MbxBadRequest, "no op")),
             Some(keys_request::Op::Claim(c)) => {
@@ -794,8 +795,8 @@ impl Service {
                     return Ok(keys_resp(MbxStatus::MbxBadRequest, "inbox id must be 32 bytes"));
                 }
                 let max = self.quotas.max_tracked;
-                if let Some(ip) = ip
-                    && !self.claims_per_ip.hit(ip, now, 3600, self.quotas.claims_per_ip_per_hour, max)
+                if let Some(caller) = caller
+                    && !self.claims_per_ip.hit(caller, now, 3600, self.quotas.claims_per_ip_per_hour, max)
                 {
                     return Ok(keys_resp(MbxStatus::MbxRateLimited, "too many claims from this address"));
                 }
@@ -917,7 +918,7 @@ mod tests {
 
     fn deposit(s: &mut Service, inbox: &[u8], e: Vec<u8>) -> MbxStatus {
         let req = MailboxRequest { auth: None, op: Some(Op::Deposit(MbxDeposit { inbox_id: inbox.to_vec(), envelope: e })) };
-        s.mailbox(req, Some("10.0.0.1".parse().unwrap()), NOW).status()
+        s.mailbox(req, Some(Caller::Ip("10.0.0.1".parse().unwrap())), NOW).status()
     }
 
     fn register_with_inbox(s: &mut Service, node: &PeerId, mok: &MailboxKey, inbox: [u8; 32]) {
@@ -1033,7 +1034,7 @@ mod tests {
             data: data.to_vec(),
             token: mesh_crypto::chunk_deposit_token(inbox, &id).to_vec(),
         };
-        s.mailbox(MailboxRequest { auth: None, op: Some(Op::PutChunk(op)) }, Some(ip.parse().unwrap()), NOW).status()
+        s.mailbox(MailboxRequest { auth: None, op: Some(Op::PutChunk(op)) }, Some(Caller::Ip(ip.parse().unwrap())), NOW).status()
     }
 
     fn get(s: &mut Service, node: &PeerId, mok: &MailboxKey, data: &[u8]) -> MailboxResponse {
@@ -1230,8 +1231,8 @@ mod tests {
 
     // ---- P7 abuse tests: each limit holds against a hostile client. ----
 
-    fn ip(s: &str) -> Option<IpAddr> {
-        Some(s.parse().unwrap())
+    fn ip(s: &str) -> Option<Caller> {
+        Some(Caller::Ip(s.parse().unwrap()))
     }
 
     fn register_at(s: &mut Service, node: &PeerId, mok: &MailboxKey, from: &str, now: u64) -> MbxStatus {
@@ -1253,6 +1254,23 @@ mod tests {
         // Other addresses are unaffected, and the window resets after an hour.
         assert_eq!(register_at(&mut s, &node, &keys[3], "198.51.100.2", NOW), MbxStatus::MbxOk);
         assert_eq!(register_at(&mut s, &node, &keys[4], "198.51.100.1", NOW + 3600), MbxStatus::MbxOk);
+    }
+
+    /// docs/TOR_PLAN.md: callers through Tor have no address, so they share
+    /// one allowance instead of having none.
+    #[test]
+    fn tor_callers_share_one_rate_limit() {
+        let node = Keypair::generate_ed25519().public().to_peer_id();
+        let q = Quotas { registrations_per_ip_per_hour: 2, ..Quotas::default() };
+        let mut s = Service::open_in_memory(node, q).unwrap();
+        let mut register = |from: Option<Caller>| {
+            let req = signed_mailbox_request(&MailboxKey::generate(), &node, Op::Register(MbxRegister::default()), NOW);
+            s.mailbox(req, from, NOW).status()
+        };
+        assert_eq!(register(Some(Caller::Tor)), MbxStatus::MbxOk);
+        assert_eq!(register(Some(Caller::Tor)), MbxStatus::MbxOk);
+        assert_eq!(register(Some(Caller::Tor)), MbxStatus::MbxRateLimited);
+        assert_eq!(register(ip("198.51.100.1")), MbxStatus::MbxOk, "direct callers are unaffected");
     }
 
     #[test]

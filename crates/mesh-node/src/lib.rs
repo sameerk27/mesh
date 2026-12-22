@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
-use mesh_net::{Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, ip_of, peer_of};
+use mesh_net::{Caller, Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, peer_of};
 use mesh_proto::{ChunkResponse, MbxStatus, MsgAck, NodePairing, NodeScope, NodeStats};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -383,7 +383,7 @@ async fn event_loop(
                             let _permit = permit;
                             let (r, wakes) = {
                                 let mut s = shared.service();
-                                let r = s.mailbox(request, remote.as_ref().and_then(ip_of), now());
+                                let r = s.mailbox(request, remote.as_ref().and_then(Caller::of), now());
                                 (r, s.take_wakes())
                             };
                             reply.send(r);
@@ -399,7 +399,7 @@ async fn event_loop(
                         let shared = shared.clone();
                         tokio::task::spawn_blocking(move || {
                             let _permit = permit;
-                            let r = shared.service().keys(request, remote.as_ref().and_then(ip_of), now());
+                            let r = shared.service().keys(request, remote.as_ref().and_then(Caller::of), now());
                             reply.send(r);
                         });
                     }

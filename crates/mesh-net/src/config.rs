@@ -110,6 +110,9 @@ pub struct ConnLimits {
     /// only: a PeerId costs nothing to mint, an address does. Kept loose,
     /// since carrier-grade NAT shares addresses.
     pub max_per_ip: Option<u32>,
+    /// Inbound connections through our onion service, all callers together:
+    /// Tor hides who they are, so there is no per-caller count.
+    pub max_tor: Option<u32>,
     /// Concurrent request streams per `/mesh/*` protocol per connection.
     pub max_streams: usize,
 }
@@ -119,7 +122,14 @@ impl ConnLimits {
     /// refused connection costs a redial, which on some systems fails while
     /// the reused local port is still in TIME_WAIT.
     pub fn client() -> Self {
-        Self { max_incoming: None, max_pending_incoming: None, max_per_peer: None, max_per_ip: None, max_streams: 64 }
+        Self {
+            max_incoming: None,
+            max_pending_incoming: None,
+            max_per_peer: None,
+            max_per_ip: None,
+            max_tor: None,
+            max_streams: 64,
+        }
     }
 
     /// Community nodes.
@@ -132,6 +142,9 @@ impl ConnLimits {
             max_per_peer: Some(32),
             // Carrier-grade NAT puts many phones behind one address.
             max_per_ip: Some(512),
+            // Far below max_incoming, so connections held open through Tor
+            // can't crowd out direct ones.
+            max_tor: Some(256),
             max_streams: 64,
         }
     }
@@ -145,6 +158,7 @@ pub struct TorConfig {
     /// Arti's state (its keys, the onion service's among them) and cache.
     pub dir: PathBuf,
     /// Host an onion service on this port. `None`: only dial onion addresses.
+    /// Its address is in [`crate::Addresses::onion`], and nowhere else.
     pub onion_port: Option<u16>,
 }
 
@@ -186,7 +200,8 @@ pub struct NetConfig {
     pub kad_max_records: usize,
     pub limits: ConnLimits,
     /// Dial `/onion3` addresses through Tor, and host an onion service if
-    /// it says so. Tor failing to start later is logged, never fatal.
+    /// it says so. Tor failing to start is logged, never fatal: the swarm
+    /// runs on its direct addresses.
     pub tor: Option<TorConfig>,
 }
 

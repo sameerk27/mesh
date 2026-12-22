@@ -5,12 +5,16 @@
 //! policy live in mesh-core (clients) and mesh-node (servers).
 
 mod behaviour;
+mod caller;
 pub mod codec;
 mod config;
 pub mod mailbox;
 mod net;
 mod tor;
+mod transport;
+mod unadvertised;
 
+pub use caller::{Caller, is_onion};
 pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role, TorConfig};
 
 /// Whether this build can use [`TorConfig`] (mesh-net's `tor` feature).
