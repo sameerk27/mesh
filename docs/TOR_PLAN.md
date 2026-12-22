@@ -169,13 +169,16 @@ below. It has not run on a phone yet.
   - the shared inbound bucket.
 - **Network test.** One `#[ignore]` integration test that runs against the
   real Tor network, run by hand.
-- **Phone test (P9_DEMO.md):**
+- **Phone test (P8_DEMO.md, section 5):**
   1. The helper is on home Wi-Fi, which blocks inbound connections.
   2. The second phone is on 5G.
   3. A message sent while the first phone's app is closed reaches the
      helper through Tor.
   4. Then the helper's network changes, and the message still arrives
      without anyone re-sharing the QR code.
+
+**Status (2026-12-22): written.** The network test and the phone test have
+not been run yet. See the T5 log below.
 
 ## Risks
 
@@ -362,6 +365,35 @@ How it works, and what differs from the T4 plan above:
 - Data use covers the helper only, not the app's own Tor client.
 - Arti remembers that it once connected. If the network starts to block Tor
   later, the line can go back to "starting Tor…" instead of "unavailable".
+
+## T5 log
+
+- **PROTOCOL.md** describes the onion address in §7.6.10, and what it
+  reveals in §11.
+- **Not quite harmless.** The plan said that contacts knowing the onion
+  address does no harm. It does leak one thing: the address never changes,
+  so anyone who ever had the card, a blocked contact included, can keep
+  checking whether the helper is online. Before, they lost track of it when
+  its IP changed. §11 now lists this. The network can also see that the
+  phone uses Tor.
+- **CI tests.** The three planned ones came with T1–T3:
+
+  | Planned | Test |
+  |---|---|
+  | Card address ordering | `card_lists_the_onion_address_after_the_direct_one`, `onion_addresses_come_after_every_direct_one` |
+  | Onion dial timeout | `onion_dials_have_their_own_timeout` |
+  | Shared inbound bucket | `tor_callers_share_one_bucket` |
+
+- **Network test:** `crates/mesh-net/tests/tor_network.rs`. It publishes a
+  service, reaches it from a second Tor client, and restarts it to check
+  that the address stays. CI only compiles it. To run it on a PC:
+
+  ```bash
+  cargo test -p mesh-net --features tor --test tor_network -- --ignored --nocapture
+  ```
+
+- **Phone test:** docs/P8_DEMO.md, section 5, with a table for the numbers
+  T0 needs. There is no P9_DEMO.md, and P8 is where phone nodes are tested.
 
 ## Order and size
 

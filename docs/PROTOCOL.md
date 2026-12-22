@@ -502,7 +502,7 @@ New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, rol
 
 | Component | Setting |
 |---|---|
-| Transports | QUIC v1 (preferred), plus TCP with Noise XX and Yamux as fallback |
+| Transports | QUIC v1 (preferred), plus TCP with Noise XX and Yamux as fallback. Builds with the `tor` feature also dial Tor onion addresses (§7.6.10) |
 | Kademlia | Protocol `/mesh/kad/1.0.0`, which keeps us **separate from the IPFS DHT**. Phones run in *client mode*; nodes run in *server mode*. |
 | Identify | `/mesh/id/1.0.0` |
 | AutoNAT v2 | Works out whether the phone is publicly reachable (almost never, on mobile data) |
@@ -557,7 +557,8 @@ send(envelope, contact):
      a. Dial the direct addrs (3 s timeout).
      b. Dial the relay circuit addrs. DCUtR tries to upgrade in the background.
      c. On connect → /mesh/msg. Done on ACK.
-  3. Otherwise → deposit at the first mailbox in contact.mailboxes that accepts.
+  3. Otherwise → deposit at the first mailbox in contact.mailboxes that accepts
+     (onion addresses after every direct one, §7.6.10).
      Done on a deposit ACK (shown as "sent", not "delivered").
   4. Otherwise → queue locally and retry with exponential backoff
      (30 s → 1 h cap), and immediately when the network changes.
@@ -736,6 +737,20 @@ These fill in what §7.6.4–7.6.6 leave open. Field numbers are in `mesh.proto`
 - **Telling contacts it moved.** When the helper's address changes, each accepted contact who may hold it (an inbox on the helper, or only our QR card) gets our card again in a `ContactIntro`. A card for a known contact reuses the inbox already bound to them on each node, so only the address changes. The receiver keeps a card with a newer `issued_at`, or the same `issued_at` and different bytes (cards arrive in order over the Olm session). The card is signed by IK, so this is used instead of an unsigned `MailboxUpdate`, which stays unused. Old app versions accept it like any newer card.
 - **Not yet.** A group card (§5.5.2) isn't re-sent when the helper moves; an `update_card` commit would do it. A paired node serves all accepted contacts; choosing a subset is not built.
 
+#### 7.6.10 Reaching a helper through Tor (optional)
+
+Many networks let no connection in, so contacts can't reach a helper there directly. In builds with the `tor` feature, a helper also hosts a Tor onion service, which needs only outgoing connections. It is there for reachability, not anonymity: the card still names the direct address. Dedicated nodes don't host one. The design and its open points are in docs/TOR_PLAN.md.
+
+- **The address** is `/onion3/<56 characters>:<port>/p2p/<PeerId>`. Its key is separate from the node key and stays in the node's directory, so the address survives restarts and network changes. A reinstall gives a new one.
+- **In the card.** `MailboxRef.node_addrs` lists the direct address first and the onion address second, from the moment the service is launched. A helper without any direct address is offline, and its card stays as it was. Turning Tor on or off re-sends the card like any other address change (§7.6.9).
+- **Nowhere else.** The onion address stays out of identify, Kademlia, AutoNAT and DCUtR, and out of the bootstrap candidates of §7.6.7.
+- **Order.** A sender tries every direct address of all the contact's mailboxes first, then the onion addresses. It skips onion addresses if it can't dial them. Media chunks follow the same order.
+- **Timeouts.** A request to an onion address gets 90 s instead of 15 s. The dial itself may take 180 s and carries on after the request gave up, so the next attempt can use its connection. Claiming a one-time key (§7.4) never waits for Tor; the fallback key is used instead.
+- **Security.** Noise authenticates the peer inside the Tor stream, as on every transport. The allowlist and scope (§7.6.4) apply unchanged.
+- **Limits.** Tor hides the caller's IP, so all callers through Tor count as one: at most 256 connections, and one share of every per-IP limit in §11.1.
+- **Reachability** (§7.6.3) doesn't change. A helper reachable only through Tor stays `Unreachable`: it holds mail but offers no relay or DHT server.
+- **When Tor runs.** The helper's runs as long as the helper. The app's own starts at the first onion dial, pauses 5 minutes after its last connection closed, and stops with the app's networking. The owner can turn off each of them.
+
 ---
 
 ## 8. Media
@@ -848,10 +863,10 @@ From Android 14, every foreground service must declare a type. None of them fits
 
 | Adversary | Can learn | Cannot |
 |---|---|---|
-| **Passive network observer** (ISP, Wi-Fi) | That you use Mesh (libp2p traffic to known nodes), timing and volume | Content, who you talk to (unless they also watch the peer) |
+| **Passive network observer** (ISP, Wi-Fi) | That you use Mesh (libp2p traffic to known nodes), timing and volume; that you use Tor, while your helper hosts an onion service or your app dials one (§7.6.10) | Content, who you talk to (unless they also watch the peer) |
 | **Community node operator** (relay or mailbox) | Your IP, inbox count, when mail arrives, envelope size buckets, and that two peers are connected through its relay (their PeerIds) | Content, sender identity of mailbox deposits, your IK |
 | **Friend's phone node** (`friends` scope, §7.6.4) | Everything a community node operator learns, **plus your IK** (from `FriendProof`) | Content, who deposits to you |
-| **Everyone using your phone node** | Your home IP and when your node is online (§7.6.8) | Your DK or IK (the node has its own key, §7.6.2) |
+| **Everyone using your phone node** | Your home IP and when your node is online (§7.6.8); with Tor, an address for it that stays the same (§7.6.10) | Your DK or IK (the node has its own key, §7.6.2) |
 | **DHT participants** | Your PeerId and IP (when you query), random record keys | Who you are, who your contacts are, locator contents |
 | **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates | Your other contacts |
 | **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates | Read your past messages |
@@ -874,10 +889,11 @@ From Android 14, every foreground service must declare a type. None of them fits
 7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
 8. Running a phone node publishes your home IP to its users, and a `friends`-scope node learns its users' IKs (§7.6.4, §7.6.8).
 9. Groups (§5.5): Megolm has no post-compromise security within a sender session; members apply a removal at different times; concurrent membership changes fork briefly before the deterministic rule settles them (§5.5.12).
+10. A helper's onion address never changes (§7.6.10). Anyone who ever had your card, a contact you blocked included, can keep checking whether your helper is online after its IP has changed. They learn nothing else from it. Turning Tor off for the helper ends it.
 
 ### 11.1 Node abuse limits (P7)
 
-All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has a test in `mesh-node` or `mesh-net`.
+All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has a test in `mesh-node` or `mesh-net`. Callers through Tor share one "source IP" (§7.6.10).
 
 | Abuse | Limit |
 |---|---|
@@ -887,7 +903,7 @@ All operator-tunable in `Quotas` / `ConnLimits`; defaults in brackets. Each has 
 | Using token reads as free file hosting (P9 draft, §5.5.8) | Token reads per inbox per minute [600] and per IP per minute [1,200]; chunks still count against the uploader's quota and 7-day TTL |
 | Hammering signed operations | Signed requests per account per minute [1,200] |
 | Memory growth from random keys | Inbox IDs must be 32 bytes before any table sees them; each rate-limit table holds at most 100,000 keys between sweeps |
-| Connection floods | libp2p connection limits on nodes: 8,192 established inbound, 512 pending, 32 per peer; 512 direct inbound per IP (loose, for carrier NAT); 64 concurrent streams per protocol per connection |
+| Connection floods | libp2p connection limits on nodes: 8,192 established inbound, 512 pending, 32 per peer; 512 direct inbound per IP (loose, for carrier NAT); 256 inbound through Tor in all (§7.6.10); 64 concurrent streams per protocol per connection |
 | Oversized frames | 1 MiB per frame, checked before allocation (§6.2) |
 | Replayed / stale signatures | ±5 min timestamp window; signature covers node, op and body hash (§7.3) |
 | Registering on someone's phone node (P8) | `friends` scope: a fresh `FriendProof` for an allowlisted IK, bound to the node and the MOK |

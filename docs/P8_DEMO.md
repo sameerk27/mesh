@@ -117,3 +117,60 @@ Run each phone through the three modes, 30 minutes each, screen off.
 | [TBC] | NONE | [TBC] | |
 
 **Then:** `Locks` (`android/app/src/main/java/org/mesh/android/core/PhoneNode.kt`) defaults to whichever mode had the fewest failures on each API level. If no mode helps on Android 14+, the node setup screen should say so: keep the screen on, or rely on a relay.
+
+## 5. Helper through Tor (docs/TOR_PLAN.md)
+
+**Question.** Can a contact reach a helper on a network that lets nothing in, and what does it cost? The numbers decide whether Tor stays (T0 in docs/TOR_PLAN.md).
+
+**You need:**
+- Two phones, Alice and Bob, both with the APK from the CI job `android-tor` (artifact `mesh-debug-apk-tor`, branch `tor-spike`).
+- Home Wi-Fi that blocks incoming connections, and mobile data for Bob.
+- A charger for Alice, and USB debugging on both phones for the times.
+
+**Before you start.** Remove every other node from both phones (Network → delete), so that nothing else can carry the messages.
+
+**Measure (Alice's phone, on home Wi-Fi):**
+
+1. Clear the log.
+
+   ```bash
+   adb logcat -c
+   ```
+
+2. Follow the Tor lines.
+
+   ```bash
+   adb logcat -s mesh | grep -E "Tor connected|onion service|through Tor"
+   ```
+
+3. Plug the phone in and turn on Settings → **Help the network**. **Reachable through Tor** is already on.
+4. Wait for `Tor connected secs=…`. That is the time to connect.
+5. Wait for `onion service state=Running secs=…`. That is the time to publish. The status line changes from "starting Tor…" to "reachable through Tor".
+6. Leave the phone on the charger for at least an hour. The line "Tor data: … in …" gives the data and the time. The first start also downloads Tor's network directory, so note the figure after 10 minutes and at the end. The difference is the running cost.
+
+**Test (both phones):**
+
+1. While Alice's helper is running, scan each other's codes. Both phones may be on the same Wi-Fi for this.
+2. Turn off Bob's Wi-Fi, so he is on mobile data.
+3. Swipe Alice's app away. The notification "Helping the network while plugged in" stays.
+4. Bob sends a message. Within about 3 minutes it shows "In Alice's mailbox". Bob's log says `connected through Tor secs=…`: the time of the first connection. If it says nothing, the message went over a direct address and Alice's Wi-Fi doesn't block incoming connections.
+5. Open Alice's app. The message is there.
+6. Move Alice to another Wi-Fi, plugged in, and wait for "reachable through Tor". Don't scan anything again. Repeat steps 3–5.
+7. On Bob's phone, turn off Settings → **Use Tor when needed** and send again: the message waits. Turn it back on: the message leaves at its next attempt, within a few minutes.
+
+**Not covered yet:** Bob keeps his own mailbox on Alice's helper only at its direct address. While he is on mobile data, her replies reach him only when both apps are open and a direct connection works, or when he can reach the helper directly.
+
+**Results** (fill in):
+
+| What | Result |
+|---|---|
+| Phones (model, Android version) | [TBC] |
+| Time to connect to Tor | [TBC] |
+| Time until published | [TBC] |
+| First connection, Bob to Alice | [TBC] |
+| Data in the first 10 minutes | [TBC] |
+| Data per hour after that | [TBC] |
+| Step 5: message arrived | [TBC] |
+| Step 6: arrived after the network change | [TBC] |
+| Step 7: switch works both ways | [TBC] |
+| QR code with the onion address scans well | [TBC] |
