@@ -160,6 +160,11 @@ pub struct TorConfig {
     /// Host an onion service on this port. `None`: only dial onion addresses.
     /// Its address is in [`crate::Addresses::onion`], and nowhere else.
     pub onion_port: Option<u16>,
+    /// Connect to the Tor network at the first onion dial instead of at
+    /// once, and pause after five minutes without a connection through it.
+    /// For phones, which seldom need Tor. No effect with an onion service,
+    /// which needs Tor all the time.
+    pub on_demand: bool,
 }
 
 /// Swarm settings.

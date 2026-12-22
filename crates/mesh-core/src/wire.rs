@@ -6,15 +6,17 @@
 //!    relay circuits (DCUtR upgrades in the background) → `/mesh/msg`.
 //!    Skipped for group peers, whose cards carry no locator secret (D10).
 //! 3. Deposit at the first of the contact's mailboxes that accepts, always-on
-//!    ones before intermittent ones (§7.6.6).
+//!    ones before intermittent ones (§7.6.6). Onion addresses come after
+//!    every direct one (docs/TOR_PLAN.md).
 //! 4. Otherwise `Unreachable`; the outbox retries with backoff.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{locator_epoch, locator_record_key, open_locator};
-use mesh_net::{Multiaddr, NetHandle, PeerId, is_relayed, peer_id_from_device_key, peer_of};
+use mesh_net::{Multiaddr, NetHandle, PeerId, is_onion, is_relayed, peer_id_from_device_key, peer_of};
 use mesh_proto::{Envelope, Locator, MailboxRef, MailboxRequest, MbxDeposit, MbxStatus, Message, availability, mailbox_request};
 use tokio::time::timeout;
 
@@ -29,9 +31,12 @@ pub enum Path {
     Mailbox,
 }
 
-/// Knobs for testing each path on its own.
+/// Which paths to use. All but `tor` are for testing each on its own.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Policy {
+    /// Try mailboxes' onion addresses once every direct address failed. Off
+    /// without a Tor transport to dial them with.
+    pub tor: bool,
     /// Never dial direct addresses (relay circuits and mailboxes only).
     pub force_relay: bool,
     /// Skip steps 1–2: always deposit at a mailbox.
@@ -42,10 +47,58 @@ const LOCATOR_CACHE: Duration = Duration::from_secs(600);
 const DIRECT_DIAL: Duration = Duration::from_secs(3);
 const RELAY_DIAL: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(15);
+/// A request to an onion address. It may have to start Tor (10–30 s) and
+/// then find the onion service. A dial that takes longer goes on without the
+/// request that asked for it, and the next request uses its connection.
+const ONION_REQUEST: Duration = Duration::from_secs(90);
 /// After a failed dial, send straight to the mailbox for this long, so a
 /// queue of envelopes to an offline contact doesn't pay the dial timeouts
 /// once per envelope.
 const DIRECT_BACKOFF: Duration = Duration::from_secs(30);
+
+/// How long to wait for an answer from a node at `addr`: `direct`, unless
+/// the way there is through Tor.
+pub(crate) fn request_timeout(addr: &Multiaddr, direct: Duration) -> Duration {
+    if is_onion(addr) { ONION_REQUEST } else { direct }
+}
+
+/// The addresses of several mailboxes, each with its mailbox's index, in the
+/// order to try them: as listed, but onion addresses only after every direct
+/// one, because the first of them may have to start Tor. Leaves them out
+/// without `tor`.
+pub(crate) fn dial_order<'a>(
+    mailboxes: impl IntoIterator<Item = &'a Vec<String>>,
+    tor: bool,
+) -> Vec<(usize, PeerId, Multiaddr)> {
+    let mut order = Vec::new();
+    for (i, addrs) in mailboxes.into_iter().enumerate() {
+        for addr in addrs {
+            let Ok(addr) = addr.parse::<Multiaddr>() else { continue };
+            let Some(node) = peer_of(&addr) else { continue };
+            if tor || !is_onion(&addr) {
+                order.push((i, node, addr));
+            }
+        }
+    }
+    order.sort_by_key(|(_, _, addr)| is_onion(addr)); // stable
+    order
+}
+
+/// A send under way that may still go through Tor.
+struct TorSend<'a>(&'a AtomicUsize);
+
+impl<'a> TorSend<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for TorSend<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 struct Shared {
     net: NetHandle,
@@ -53,6 +106,8 @@ struct Shared {
     locators: Mutex<HashMap<[u8; 32], (Instant, Locator)>>,
     paths: Mutex<HashMap<[u8; 32], Path>>,
     unreachable: Mutex<HashMap<[u8; 32], Instant>>,
+    /// How many [`TorSend`]s there are.
+    tor_sends: AtomicUsize,
 }
 
 /// The libp2p [`Transport`]. Cloning shares caches.
@@ -74,8 +129,26 @@ impl NetTransport {
                 locators: Mutex::new(HashMap::new()),
                 paths: Mutex::new(HashMap::new()),
                 unreachable: Mutex::new(HashMap::new()),
+                tor_sends: AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Whether onion addresses can be dialled ([`Policy::tor`]).
+    pub(crate) fn tor(&self) -> bool {
+        self.shared.policy.tor
+    }
+
+    /// Wait up to `max` for the sends that may still go through Tor. False
+    /// if there were none, or they took longer.
+    pub(crate) async fn finish_tor_sends(&self, max: Duration) -> bool {
+        let busy = || self.shared.tor_sends.load(Ordering::Relaxed) > 0;
+        let done = async {
+            while busy() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        busy() && timeout(max, done).await.is_ok()
     }
 
     /// How the last envelope to the contact with this IK went out.
@@ -120,6 +193,7 @@ impl Transport for NetTransport {
 impl Shared {
     async fn deliver(&self, route: Route, bytes: Vec<u8>) -> Result<(Delivery, Path), TransportError> {
         let envelope = Envelope::decode(bytes.as_slice()).map_err(|_| TransportError::Rejected("bad envelope".into()))?;
+        let _tor = self.may_need_tor(&route).then(|| TorSend::new(&self.tor_sends));
         let mut why = Vec::new();
         if !self.policy.force_mailbox {
             match self.direct(&route, &envelope).await {
@@ -139,6 +213,11 @@ impl Shared {
                 Err(TransportError::Unreachable(why.join("; ")))
             }
         }
+    }
+
+    fn may_need_tor(&self, route: &Route) -> bool {
+        let addrs = dial_order(route.mailboxes.iter().map(|m| &m.node_addrs), self.policy.tor);
+        !route.direct_only && addrs.iter().any(|(_, _, addr)| is_onion(addr))
     }
 
     /// Steps 1 and 2.
@@ -276,30 +355,62 @@ impl Shared {
             availability::INTERMITTENT => 2,
             _ => 1,
         });
-        for mb in order {
-            for addr in &mb.node_addrs {
-                let Ok(addr) = addr.parse::<Multiaddr>() else { continue };
-                let Some(node) = peer_of(&addr) else { continue };
-                let req = MailboxRequest {
-                    auth: None,
-                    op: Some(mailbox_request::Op::Deposit(MbxDeposit {
-                        inbox_id: mb.inbox_id.clone(),
-                        envelope: bytes.clone(),
-                    })),
-                };
-                match timeout(REQUEST, self.net.mailbox(node, vec![addr], req)).await {
-                    Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => {
-                        return Ok(mb.availability == availability::INTERMITTENT);
-                    }
-                    Ok(Ok(r)) => why.push(format!("mailbox: {:?} {}", r.status(), r.error)),
-                    Ok(Err(e)) => why.push(format!("mailbox: {e}")),
-                    Err(_) => why.push("mailbox: timeout".into()),
+        let mut refused = HashSet::new();
+        for (i, node, addr) in dial_order(order.iter().map(|m| &m.node_addrs), self.policy.tor) {
+            // It would say the same at its other addresses.
+            if refused.contains(&i) {
+                continue;
+            }
+            let mb = order[i];
+            let req = MailboxRequest {
+                auth: None,
+                op: Some(mailbox_request::Op::Deposit(MbxDeposit {
+                    inbox_id: mb.inbox_id.clone(),
+                    envelope: bytes.clone(),
+                })),
+            };
+            let patience = request_timeout(&addr, REQUEST);
+            match timeout(patience, self.net.mailbox(node, vec![addr], req)).await {
+                Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => {
+                    return Ok(mb.availability == availability::INTERMITTENT);
                 }
+                Ok(Ok(r)) => {
+                    refused.insert(i);
+                    why.push(format!("mailbox: {:?} {}", r.status(), r.error));
+                }
+                Ok(Err(e)) => why.push(format!("mailbox: {e}")),
+                Err(_) => why.push("mailbox: timeout".into()),
             }
         }
         if why.is_empty() {
             why.push("no mailbox".into());
         }
         Err(why.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/TOR_PLAN.md T3: Tor is for when no direct address works.
+    #[test]
+    fn onion_addresses_come_after_every_direct_one() {
+        const PEER: &str = "12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa";
+        const ONION: &str = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001";
+        let at = |a: &str| format!("{a}/p2p/{PEER}");
+        let first = vec![at("/ip4/192.0.2.1/tcp/1"), at(ONION)];
+        let second = vec!["not an address".into(), ONION.into(), at("/ip4/192.0.2.2/tcp/1"), at("/ip6/2001:db8::2/tcp/1")];
+        let order = |tor| -> Vec<(usize, String)> {
+            dial_order([&first, &second], tor).into_iter().map(|(i, _, a)| (i, a.to_string())).collect()
+        };
+        let direct = [(0, first[0].clone()), (1, second[2].clone()), (1, second[3].clone())];
+        assert_eq!(order(false), direct);
+        assert_eq!(order(true), [&direct[..], &[(0, first[1].clone())]].concat());
+
+        let onion: Multiaddr = first[1].parse().unwrap();
+        let ip: Multiaddr = first[0].parse().unwrap();
+        assert_eq!(request_timeout(&ip, REQUEST), REQUEST);
+        assert!(request_timeout(&onion, REQUEST) > Duration::from_secs(30), "time to start Tor");
     }
 }

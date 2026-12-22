@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     net.bootstrap = args.peers;
     net.relay_server = !args.no_relay;
     if args.tor {
-        net.tor = Some(TorConfig { dir: args.data_dir.join("tor"), onion_port: Some(args.port) });
+        net.tor = Some(TorConfig { dir: args.data_dir.join("tor"), onion_port: Some(args.port), on_demand: false });
     }
     net.relay_limits = RelayLimits {
         max_circuit_duration: Duration::from_secs(args.relay_max_secs),

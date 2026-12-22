@@ -138,6 +138,9 @@ lists one address, as before. See the T2 log below.
 - **State.** Tor's state and cache live in the app's no-backup files
   directory.
 
+**Status (2026-12-22): written, ahead of the T0 decision.** See the T3 log
+below. It has not run against the real Tor network yet.
+
 ### T4: Android UI
 
 - **Toggle.** Helper settings gets "Reachable through Tor", default on when
@@ -287,13 +290,45 @@ What differs from the T2 plan above, and why:
 
 **Still open:**
 
-- Phones can't dial onion addresses until T3. Until then they skip the
-  second address, and only `mesh-cli --tor` uses it.
 - A contact who keeps their own mailbox on our helper still stores only its
   direct address, so their own sync and cards don't get the onion one.
 - The media fallback from one address to the next has no test.
 - A card with the onion address is about 130 bytes longer, so its QR code
   is denser. Check that it still scans well in the phone test.
+
+## T3 log
+
+How it works, and what differs from the T3 plan above:
+
+- **Order.** A message or media transfer tries every direct address of all
+  the contact's mailboxes first, then their onion addresses. A mailbox that
+  refused is not asked again at its other address.
+- **Starting.** The app's Tor client connects at its first onion dial. The
+  helper keeps its own client, which connects at once because it hosts.
+- **Stopping.** Tor stops with the app's networking, about 1 minute after
+  the app leaves the screen, not 5. A wake-up in the background ends sooner.
+  While networking stays up ("always connected"), Tor pauses 5 minutes after
+  its last connection closed, and the next dial wakes it.
+- **Waiting.** A request through Tor gets 90 seconds. The dial itself may
+  take 3 minutes and carries on, so the next attempt can use its connection.
+- **Background wake-ups** normally give queued messages 10 seconds to leave.
+  They wait up to 2 minutes more while one may still go through Tor. A
+  contact who stays unreachable is retried less and less often, down to once
+  an hour, so wake-ups don't start Tor every 15 minutes for them.
+- **Adding a contact** doesn't wait for Tor. If no direct address answers,
+  the first session uses the card's fallback key instead of a one-time key,
+  as it already does for any node that can't be reached.
+- **Log.** Under tag `mesh`, "connected through Tor" gives the seconds a
+  dial took, including starting Tor.
+
+**Still open:**
+
+- A phone that is also a helper runs two Tor clients, each with its own
+  copy of the network directory. Sharing one would save data and memory.
+- Only the order, the timeouts and the pause have tests. The way from a
+  failed direct dial to a delivery through Tor needs the phone test.
+- There is no switch for it yet: a build with the `tor` feature always has
+  the fallback on. T4 only plans a switch for hosting.
 
 ## Order and size
 

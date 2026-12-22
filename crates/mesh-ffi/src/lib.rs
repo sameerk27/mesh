@@ -230,7 +230,15 @@ impl Shared {
         let store = self.open_store()?;
         let has_identity = store.db().identity().map_err(CoreError::from)?.is_some();
         if online && has_identity {
-            Ok(Session::Online(Agent::start(store, agent_config()).await?))
+            let mut cfg = agent_config();
+            if mesh_net::TOR_SUPPORTED {
+                // For contacts' helpers that no direct address reaches
+                // (docs/TOR_PLAN.md). Not the helper's directory: that is a
+                // Tor client of its own, and Arti locks its state.
+                let dir = self.dir.join("tor");
+                cfg.net.tor = Some(mesh_net::TorConfig { dir, onion_port: None, on_demand: true });
+            }
+            Ok(Session::Online(Agent::start(store, cfg).await?))
         } else {
             Ok(Session::Offline(MeshCore::open(store, Arc::new(Offline), Config::default())?))
         }
@@ -555,7 +563,8 @@ impl MeshClient {
     }
 
     /// Woken by a push or the periodic job (§7.5, §10.1): fetch from every
-    /// mailbox, then give receipts and queued messages up to 10 s to leave.
+    /// mailbox, then give receipts and queued messages up to 10 s to leave,
+    /// or about two minutes while one may still go through Tor.
     /// Call [`Self::start`] first; offline this does nothing. When it
     /// returns, everything that was on the nodes is stored and announced.
     /// Returns how many envelopes this call fetched.
@@ -731,7 +740,8 @@ impl MeshClient {
                 // The helper also hosts an onion service on its port, listed
                 // in our cards after its direct address (docs/TOR_PLAN.md).
                 let port = cfg.net.listen.iter().find_map(tcp_port).unwrap_or(4001);
-                cfg.net.tor = Some(mesh_net::TorConfig { dir: s.dir.join("node").join("tor"), onion_port: Some(port) });
+                let dir = s.dir.join("node").join("tor");
+                cfg.net.tor = Some(mesh_net::TorConfig { dir, onion_port: Some(port), on_demand: false });
             }
             #[cfg(test)]
             {

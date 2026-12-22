@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 pub use crate::wire::Path;
-use crate::wire::{NetTransport, Policy};
+use crate::wire::{NetTransport, Policy, dial_order};
 use crate::{Config, CoreError, Inbound, MailboxAccount, MeshCore, Result};
 
 /// Agent settings.
@@ -75,6 +75,9 @@ impl Default for AgentConfig {
 }
 
 const REQUEST: Duration = Duration::from_secs(15);
+/// How much longer a wake-up waits for sends that may go through Tor: every
+/// direct address has to fail first, and then Tor to start.
+const WAKE_TOR: Duration = Duration::from_secs(120);
 /// Re-send the allowlist to our phone nodes this often, in case a push was lost.
 const ALLOWLIST_REFRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -138,7 +141,8 @@ impl Agent {
             cfg.net.mdns = false;
         }
         let (net, events) = mesh_net::spawn(&identity.dk_secret, cfg.net.clone())?;
-        let policy = Policy { force_relay: cfg.force_relay, force_mailbox: cfg.force_mailbox };
+        let policy =
+            Policy { tor: cfg.net.tor.is_some(), force_relay: cfg.force_relay, force_mailbox: cfg.force_mailbox };
         let transport = NetTransport::new(net.clone(), policy);
         let core = MeshCore::open(store, Arc::new(transport.clone()), cfg.core.clone())?;
 
@@ -269,12 +273,16 @@ impl Agent {
 
     /// Woken by a push or the periodic job (§7.5, §10.1 `on_wake`): fetch
     /// from every mailbox, then give the outbox (receipts, replies) up to
-    /// `drain` to get out. Waits for a sync already running, so everything
+    /// `drain` to get out, or longer while one may still go through Tor.
+    /// Waits for a sync already running, so everything
     /// on the nodes is stored when this returns. Returns how many envelopes
     /// this call fetched (a concurrent sync may have taken the rest).
     pub async fn wake(&self, drain: Duration) -> Result<usize> {
         let n = self.shared.sync_mailboxes().await?;
-        self.wait_outbox_empty(drain).await;
+        if !self.wait_outbox_empty(drain).await && self.shared.transport.finish_tor_sends(WAKE_TOR).await {
+            // The rest of that contact's queue has a connection now.
+            self.wait_outbox_empty(drain).await;
+        }
         Ok(n)
     }
 
@@ -496,20 +504,16 @@ impl Shared {
 
     async fn claim_one_time_key(&self, contact: ContactId) -> Option<[u8; 32]> {
         let route = self.core.contact_route(contact).ok()?;
-        for mb in &route.mailboxes {
-            for addr in &mb.node_addrs {
-                let Ok(addr) = addr.parse::<Multiaddr>() else { continue };
-                let Some(node) = peer_of(&addr) else { continue };
-                let req = KeysRequest {
-                    auth: None,
-                    op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: mb.inbox_id.clone() })),
-                };
-                let Ok(Ok(r)) = timeout(REQUEST, self.net.keys(node, vec![addr], req)).await else { continue };
-                if let Some(otk) = r.one_time_key {
-                    // The node could hand out anything; only take IK-signed keys.
-                    if let Ok(k) = verify_one_time_key(&route.identity_key, &otk) {
-                        return Some(k);
-                    }
+        // Not through Tor: someone is waiting for the contact to be added, and
+        // the card has a fallback key for nodes that can't be reached.
+        for (i, node, addr) in dial_order(route.mailboxes.iter().map(|m| &m.node_addrs), false) {
+            let inbox_id = route.mailboxes[i].inbox_id.clone();
+            let req = KeysRequest { auth: None, op: Some(keys_request::Op::Claim(KeysClaim { inbox_id })) };
+            let Ok(Ok(r)) = timeout(REQUEST, self.net.keys(node, vec![addr], req)).await else { continue };
+            if let Some(otk) = r.one_time_key {
+                // The node could hand out anything; only take IK-signed keys.
+                if let Ok(k) = verify_one_time_key(&route.identity_key, &otk) {
+                    return Some(k);
                 }
             }
         }

@@ -58,6 +58,64 @@ fn onion_target(addr: &Multiaddr) -> Option<(String, u16)> {
     Some((format!("{name}.onion"), onion.port()))
 }
 
+/// Dials and connections through Tor.
+#[cfg(any(feature = "tor", test))]
+#[derive(Debug, Default, Clone, Copy)]
+struct Uses {
+    /// So far, over and open ones alike.
+    started: u64,
+    open: usize,
+}
+
+/// One dial, and the connection it becomes; over when dropped.
+#[cfg(any(feature = "tor", test))]
+#[derive(Debug)]
+struct InUse(tokio::sync::watch::Sender<Uses>);
+
+#[cfg(any(feature = "tor", test))]
+impl InUse {
+    fn new(uses: &tokio::sync::watch::Sender<Uses>) -> Self {
+        uses.send_modify(|u| {
+            u.started += 1;
+            u.open += 1;
+        });
+        Self(uses.clone())
+    }
+}
+
+#[cfg(any(feature = "tor", test))]
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.send_modify(|u| u.open -= 1);
+    }
+}
+
+/// Call `doze` each time Tor was used and then not again for `after`.
+#[cfg(any(feature = "tor", test))]
+async fn doze_when_idle(
+    mut uses: tokio::sync::watch::Receiver<Uses>,
+    after: std::time::Duration,
+    doze: impl Fn(),
+) {
+    let mut seen = 0;
+    loop {
+        if uses.wait_for(|u| u.started > seen).await.is_err() {
+            return; // the transport is gone
+        }
+        loop {
+            let Ok(u) = uses.wait_for(|u| u.open == 0).await.map(|u| *u) else { return };
+            seen = u.started;
+            // By count, not by what is open: a dial can fail before we look.
+            match tokio::time::timeout(after, uses.wait_for(|u| u.started > seen)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => return,
+                Err(_) => break,
+            }
+        }
+        doze();
+    }
+}
+
 #[cfg(feature = "tor")]
 mod imp {
     use std::pin::Pin;
@@ -66,7 +124,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use arti_client::config::TorClientConfigBuilder;
-    use arti_client::{DataStream, TorAddr, TorClient};
+    use arti_client::{DataStream, DormantMode, TorAddr, TorClient};
     use futures::future::BoxFuture;
     use futures::stream::BoxStream;
     use futures::{AsyncRead, AsyncWrite, StreamExt};
@@ -77,6 +135,7 @@ mod imp {
     use libp2p::{Multiaddr, Transport, identity, noise, yamux};
     use safelog::DisplayRedacted;
     use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite, ReadBuf};
+    use tokio::sync::watch;
     use tokio::task::JoinSet;
     use tor_cell::relaycell::msg::Connected;
     use tor_hsservice::config::OnionServiceConfigBuilder;
@@ -84,7 +143,7 @@ mod imp {
     use tor_hsservice::{RunningOnionService, StreamRequest, handle_rend_requests};
     use tor_rtcompat::tokio::TokioRustlsRuntime;
 
-    use super::{BoxError, Optional, onion_multiaddr, onion_target};
+    use super::{BoxError, InUse, Optional, Uses, doze_when_idle, onion_multiaddr, onion_target};
     use crate::TorConfig;
 
     /// Dial and handshake through Tor. This can take minutes while the
@@ -96,6 +155,8 @@ mod imp {
     const ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
     /// Between attempts to connect to the Tor network.
     const BOOTSTRAP_RETRY: Duration = Duration::from_secs(60);
+    /// `TorConfig::on_demand`: pause Tor when it was last used this long ago.
+    const PAUSE_AFTER: Duration = Duration::from_secs(5 * 60);
     /// The onion service's name in Arti's keystore: its key, and so its
     /// address, persists under this name in `TorConfig::dir`.
     const NICKNAME: &str = "mesh";
@@ -123,19 +184,29 @@ mod imp {
         #[cfg(target_os = "android")]
         builder.storage().permissions().dangerously_trust_everyone();
         let client = TorClient::with_runtime(runtime).config(builder.build()?).create_unbootstrapped()?;
-        // Connect to the Tor network now, not at the first dial: an onion
-        // service needs it to publish, and a dial shouldn't wait for it.
-        let boot = client.clone();
-        let mut bootstrap = JoinSet::new();
-        bootstrap.spawn(async move {
-            let started = Instant::now();
-            while let Err(e) = boot.bootstrap().await {
-                tracing::warn!(error = %e, "Tor failed to connect; trying again");
-                tokio::time::sleep(BOOTSTRAP_RETRY).await;
-            }
-            tracing::info!(secs = started.elapsed().as_secs(), "Tor connected");
-        });
-        let mut tor = OnionTransport { client, hosted: None, listening: None, _bootstrap: bootstrap };
+        let (uses, in_use) = watch::channel(Uses::default());
+        let mut background = JoinSet::new();
+        let tor = client.clone();
+        if cfg.on_demand && cfg.onion_port.is_none() {
+            // Arti connects by itself at the first dial, and wakes at the
+            // first one after a pause.
+            background.spawn(doze_when_idle(in_use, PAUSE_AFTER, move || {
+                tracing::info!("Tor not in use; pausing it");
+                tor.set_dormant(DormantMode::Soft);
+            }));
+        } else {
+            // Connect to the Tor network now, not at the first dial: an onion
+            // service needs it to publish, and a dial shouldn't wait for it.
+            background.spawn(async move {
+                let started = Instant::now();
+                while let Err(e) = tor.bootstrap().await {
+                    tracing::warn!(error = %e, "Tor failed to connect; trying again");
+                    tokio::time::sleep(BOOTSTRAP_RETRY).await;
+                }
+                tracing::info!(secs = started.elapsed().as_secs(), "Tor connected");
+            });
+        }
+        let mut tor = OnionTransport { client, uses, hosted: None, listening: None, _background: background };
         let onion = cfg.onion_port.and_then(|port| {
             tor.host(port)
                 .inspect_err(|e| tracing::warn!(error = %e, "can't host an onion service; only dialling through Tor"))
@@ -172,11 +243,13 @@ mod imp {
 
     struct OnionTransport {
         client: Arc<TorClient<TokioRustlsRuntime>>,
+        uses: watch::Sender<Uses>,
         hosted: Option<Hosted>,
         listening: Option<(ListenerId, Hosted)>,
-        /// Connects to the Tor network. Stops with the transport, so a node
-        /// that stopped doesn't keep a client running.
-        _bootstrap: JoinSet<()>,
+        /// Connects to the Tor network, or pauses Tor when it isn't used.
+        /// Stops with the transport, so a node that stopped doesn't keep a
+        /// client running.
+        _background: JoinSet<()>,
     }
 
     impl OnionTransport {
@@ -242,11 +315,22 @@ mod imp {
             };
             let target = TorAddr::from((domain.as_str(), port)).map_err(|e| TransportError::Other(err(e)))?;
             let client = self.client.clone();
+            let used = InUse::new(&self.uses);
             Ok(Box::pin(async move {
                 let started = Instant::now();
-                let stream = client.connect(target).await.map_err(err)?;
-                tracing::debug!(%addr, ms = started.elapsed().as_millis(), "connected through Tor");
-                Ok(TorStream(stream))
+                let result = client.connect(target).await;
+                // Includes starting Tor, if this dial had to.
+                let secs = started.elapsed().as_secs();
+                match result {
+                    Ok(stream) => {
+                        tracing::info!(secs, "connected through Tor");
+                        Ok(TorStream { stream, _used: Some(used) })
+                    }
+                    Err(e) => {
+                        tracing::info!(secs, error = %e, "could not connect through Tor");
+                        Err(err(e))
+                    }
+                }
             }))
         }
 
@@ -282,7 +366,7 @@ mod imp {
                     // Noise decides who gets in.
                     let upgrade: Self::ListenerUpgrade = Box::pin(async move {
                         let stream = req.accept(Connected::new_empty()).await.map_err(err)?;
-                        Ok(TorStream(stream))
+                        Ok(TorStream { stream, _used: None })
                     });
                     let addr = h.addr.clone();
                     Poll::Ready(TransportEvent::Incoming {
@@ -305,27 +389,31 @@ mod imp {
 
     /// An Arti stream with the futures I/O traits libp2p's upgrades use.
     #[derive(Debug)]
-    pub(crate) struct TorStream(DataStream);
+    pub(crate) struct TorStream {
+        stream: DataStream,
+        /// `None` for a caller's connection: a client that hosts never pauses.
+        _used: Option<InUse>,
+    }
 
     impl AsyncRead for TorStream {
         fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
             let mut read = ReadBuf::new(buf);
-            futures::ready!(TokioRead::poll_read(Pin::new(&mut self.0), cx, &mut read))?;
+            futures::ready!(TokioRead::poll_read(Pin::new(&mut self.stream), cx, &mut read))?;
             Poll::Ready(Ok(read.filled().len()))
         }
     }
 
     impl AsyncWrite for TorStream {
         fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-            TokioWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+            TokioWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            TokioWrite::poll_flush(Pin::new(&mut self.0), cx)
+            TokioWrite::poll_flush(Pin::new(&mut self.stream), cx)
         }
 
         fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            TokioWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+            TokioWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
         }
     }
 }
@@ -354,11 +442,45 @@ mod tests {
         assert_eq!(onion_target(&m(&format!("/onion3/{NAME}:4001/p2p/{peer}/p2p-circuit"))), None);
     }
 
+    /// A phone's Tor pauses five minutes after its last use, every time.
+    #[tokio::test(start_paused = true)]
+    async fn tor_pauses_when_unused() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::time::sleep;
+
+        let after = Duration::from_secs(300);
+        let (uses, in_use) = tokio::sync::watch::channel(Uses::default());
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        tokio::spawn(doze_when_idle(in_use, after, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let pauses = || count.load(Ordering::Relaxed);
+
+        sleep(after * 3).await;
+        assert_eq!(pauses(), 0, "never used: nothing to pause");
+        let conn = InUse::new(&uses);
+        sleep(after * 3).await;
+        assert_eq!(pauses(), 0, "a connection is open");
+        drop(conn);
+        sleep(after / 2).await;
+        drop(InUse::new(&uses)); // a dial that failed at once
+        sleep(after * 3 / 4).await;
+        assert_eq!(pauses(), 0, "the dial started the wait again");
+        sleep(after).await;
+        assert_eq!(pauses(), 1);
+        drop(InUse::new(&uses));
+        sleep(after * 3).await;
+        assert_eq!(pauses(), 2, "once more after the next use, and only once");
+    }
+
     #[cfg(not(feature = "tor"))]
     #[test]
     fn refuses_tor_without_the_feature() {
         let key = identity::Keypair::generate_ed25519();
-        let cfg = TorConfig { dir: std::env::temp_dir(), onion_port: None };
+        let cfg = TorConfig { dir: std::env::temp_dir(), onion_port: None, on_demand: false };
         assert!(transport(&key, Some(&cfg)).is_err());
         assert!(transport(&key, None).is_ok());
     }
@@ -373,7 +495,7 @@ mod tests {
         let mut cfg = crate::NetConfig::client();
         cfg.mdns = false;
         cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
-        cfg.tor = Some(crate::TorConfig { dir: file.join("tor"), onion_port: Some(4001) });
+        cfg.tor = Some(crate::TorConfig { dir: file.join("tor"), onion_port: Some(4001), on_demand: false });
         let (net, _events) = crate::spawn(&[41; 32], cfg).expect("starts without Tor");
         assert_eq!(net.addresses().await.unwrap().onion, None);
         std::fs::remove_file(&file).unwrap();
