@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use mesh_net::{NetConfig, NetEvent, TorConfig, TorState, is_onion, spawn};
+use mesh_net::{NetConfig, NetEvent, ONION_NAME, TorConfig, TorState, is_onion, spawn};
 use mesh_proto::{Envelope, MsgAck};
 use tokio::time::{sleep, timeout};
 
@@ -22,7 +22,12 @@ fn helper(dir: &Path) -> NetConfig {
     let mut cfg = NetConfig::phone_node(0);
     cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     cfg.upnp = false;
-    cfg.tor = Some(TorConfig { dir: dir.join("helper"), onion_port: Some(4001), on_demand: false });
+    cfg.tor = Some(TorConfig {
+        dir: dir.join("helper"),
+        onion_port: Some(4001),
+        onion_name: ONION_NAME.into(),
+        on_demand: false,
+    });
     cfg
 }
 
@@ -61,7 +66,7 @@ async fn reaches_a_helper_through_its_onion_address() {
     cfg.listen = Vec::new();
     cfg.mdns = false;
     cfg.autonat = false;
-    cfg.tor = Some(TorConfig { dir: dir.join("phone"), onion_port: None, on_demand: true });
+    cfg.tor = Some(TorConfig { dir: dir.join("phone"), onion_port: None, onion_name: ONION_NAME.into(), on_demand: true });
     let (phone, _phone_events) = spawn(&[52; 32], cfg).unwrap();
     let started = Instant::now();
     timeout(PATIENCE, async {

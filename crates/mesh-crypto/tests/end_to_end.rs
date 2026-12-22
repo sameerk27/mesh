@@ -36,6 +36,7 @@ impl User {
             }],
             issued_at: 1_763_337_600,
             features: 0,
+            device_addrs: vec![],
         };
         let card_qr = encode_qr(&sign_card(&ik, &card).unwrap());
         Self { ik, dk, olm, card_qr }

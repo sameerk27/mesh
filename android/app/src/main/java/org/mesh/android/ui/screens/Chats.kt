@@ -52,6 +52,7 @@ import org.mesh.ffi.ChatSummary
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.GroupItem
 import org.mesh.ffi.GroupStatus
+import org.mesh.ffi.TorState
 
 /** Screen 2: chats list with the connection strip. */
 @Composable
@@ -129,9 +130,14 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
 fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
     val (text, good) = when {
         c == null -> "Starting…" to false
-        c.nodes == 0u -> "No community node yet · tap to add one" to false
+        c.nodes == 0u && c.tor == null -> "No community node yet · tap to add one" to false
         net == NetKind.NONE -> "No internet connection" to false
         !c.online -> "Offline" to false
+        c.nodes == 0u -> when (c.tor) {
+            TorState.REACHABLE -> "Connected · through Tor" to true
+            TorState.STARTING -> "Starting Tor…" to false
+            else -> "Same Wi-Fi only · tap for details" to false
+        }
         c.nodesConnected == 0u -> "Connecting to ${if (c.nodes == 1u) "your node" else "${c.nodes} nodes"}…" to false
         else -> {
             val parts = buildList {

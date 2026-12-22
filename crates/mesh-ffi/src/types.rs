@@ -122,6 +122,8 @@ impl From<ContactState> for ContactStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DeliveryPath {
     Direct,
+    /// Straight to their phone, through Tor.
+    Tor,
     Relay,
     Mailbox,
 }
@@ -130,6 +132,7 @@ impl From<Path> for DeliveryPath {
     fn from(p: Path) -> Self {
         match p {
             Path::Direct => Self::Direct,
+            Path::Tor => Self::Tor,
             Path::Relay => Self::Relay,
             Path::Mailbox => Self::Mailbox,
         }
@@ -558,10 +561,11 @@ impl From<mesh_proto::NodeStats> for NodeInfo {
     }
 }
 
-/// Whether contacts can reach the helper through Tor (docs/TOR_PLAN.md).
+/// Whether contacts can reach the helper, or our own phone, through Tor
+/// (docs/TOR_PLAN.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TorState {
-    /// Connecting to the Tor network, or publishing the helper there.
+    /// Connecting to the Tor network, or publishing our address there.
     Starting,
     Reachable,
     /// Tor gets nowhere: the network most likely blocks it.
@@ -642,6 +646,9 @@ pub struct ConnectionInfo {
     pub relays: u32,
     /// AutoNAT confirmed a public address: direct connections can work.
     pub direct: bool,
+    /// Whether our contacts can reach this phone through Tor, with no node
+    /// in between. `None` while that is off.
+    pub tor: Option<TorState>,
     /// Envelopes waiting to leave.
     pub outbox: u64,
 }

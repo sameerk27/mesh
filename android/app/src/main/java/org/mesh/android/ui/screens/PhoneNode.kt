@@ -537,7 +537,8 @@ fun HelperSettings(repo: MeshRepository) {
                 Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Reachable through Tor", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Lets contacts reach this phone on any network. Uses a little extra data while it is on the charger.",
+                        "Lets contacts, and people who write to them, leave messages here from any network. Whoever has the address " +
+                            "can connect, but not read anything. Uses a little extra data while it is on the charger.",
                         fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
                     )
                 }

@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId};
 
+use crate::onion_gate::OnionGate;
+
 /// Which side of the network this swarm is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -150,6 +152,9 @@ impl ConnLimits {
     }
 }
 
+/// The usual [`TorConfig::onion_name`].
+pub const ONION_NAME: &str = "mesh";
+
 /// The Tor transport (docs/TOR_PLAN.md). Needs mesh-net's `tor` feature
 /// ([`crate::TOR_SUPPORTED`]); without it, [`crate::spawn`] refuses a
 /// config that sets one.
@@ -160,6 +165,10 @@ pub struct TorConfig {
     /// Host an onion service on this port. `None`: only dial onion addresses.
     /// Its address is in [`crate::Addresses::onion`], and nowhere else.
     pub onion_port: Option<u16>,
+    /// The onion service's name in `dir` ([`ONION_NAME`] unless it changed).
+    /// Its key is kept under this name: the same name keeps its address, a
+    /// new one gets a new address. Lowercase letters, digits, `-` and `_`.
+    pub onion_name: String,
     /// Connect to the Tor network at the first onion dial instead of at
     /// once, and pause after five minutes without a connection through it.
     /// For phones, which seldom need Tor. No effect with an onion service,
@@ -208,6 +217,9 @@ pub struct NetConfig {
     /// it says so. Tor failing to start is logged, never fatal: the swarm
     /// runs on its direct addresses.
     pub tor: Option<TorConfig>,
+    /// Who may call our onion service. `None`: whoever has its address, as
+    /// for a node that keeps other people's mail.
+    pub onion_gate: Option<OnionGate>,
 }
 
 impl NetConfig {
@@ -242,6 +254,7 @@ impl NetConfig {
             kad_max_records: 1024,
             limits: ConnLimits::client(),
             tor: None,
+            onion_gate: None,
         }
     }
 

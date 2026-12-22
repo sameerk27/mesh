@@ -20,6 +20,9 @@ pub struct Route {
     /// mailbox reaches them.
     pub locator_secret: Option<[u8; 32]>,
     pub mailboxes: Vec<MailboxRef>,
+    /// Onion addresses of the contact's device itself, without `/p2p/`
+    /// (docs/TOR_PLAN.md T7).
+    pub device_addrs: Vec<String>,
     /// Skip mailboxes: this envelope already sits in an intermittent one and
     /// we keep trying the contact directly (§7.6.6).
     pub direct_only: bool,

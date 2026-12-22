@@ -107,8 +107,10 @@ message ContactCard {
   bytes  olm_ed25519 = 6;
   bytes  fallback_key = 7;         // Curve25519, so a first message needs no prekey server
   bytes  locator_secret = 8;       // LS, 32 bytes
-  repeated MailboxRef mailboxes = 9;  // 1–3 entries
+  repeated MailboxRef mailboxes = 9;  // up to 3; may be empty only with device_addrs
   uint64 issued_at = 10;           // unix seconds
+  uint32 features = 11;            // bit 0: groups (§5.5)
+  repeated string device_addrs = 12;  // up to 2 onion addresses of the phone itself (§6.6)
 }
 message MailboxRef {
   repeated string node_addrs = 1;  // multiaddrs of the community node
@@ -124,7 +126,7 @@ message SignedContactCard {
 
 **Two ways to add a contact:**
 - **In person (recommended):** each person scans the other's QR. Both sides then hold full cards and can message straight away.
-- **One-way or remote:** Alice sends her card as a `mesh:` link over another channel. Bob adds it, and his first message carries his own card (§5.3). Alice sees a "new contact request" and must accept it before anything is shown. The card is a capability: anyone holding it can message Alice's mailbox inbox, so the app warns before a card is shared remotely.
+- **One-way or remote:** Alice sends her card as a `mesh:` link over another channel. Bob adds it, and his first message carries his own card (§5.3). Alice sees a "new contact request" and must accept it before anything is shown. Through Tor alone (§6.6) that first message can't reach her until she has added Bob too. The card is a capability: anyone holding it can message Alice's mailbox inbox, so the app warns before a card is shared remotely.
 
 ### 4.3 Verification
 
@@ -225,7 +227,7 @@ The result is that a mailbox or relay sees only *an inbox ID, a size bucket, and
 
 - A group is a random 16-byte **`group_id`** chosen by its creator.
 - Its **state** is: `group_id`, `epoch` (u64, starts at 0), `name` (≤ 64 bytes), an optional avatar (a `MediaManifest`), the members, and `parent_hash`. Each member is `{identity_key, role, card, joined_epoch}`. Roles are **admin** and **member**; the creator starts as the only admin.
-- Every member is reached through a **group card**: a normal `ContactCard` with an **empty `locator_secret`** and **one fresh inbox ID per group** on each of the member's mailboxes, signed for that group:
+- Every member is reached through a **group card**: a normal `ContactCard` with an **empty `locator_secret`** and **one fresh inbox ID per group** on each of the member's mailboxes, signed for that group. It never carries `device_addrs` (§6.6), and receivers refuse one that does:
   `SignedGroupCard.signature = Ed25519(IK, "mesh/gcard/v1" || group_id || card)`.
   Binding the card to `group_id` stops an admin from replaying a member's card into another group. One inbox per group (not per member) keeps a group card the same for everyone, and leaving the group simply deletes that inbox (§7.2).
 - **State hash.** `state_hash = BLAKE3("mesh/gstate/v1" || group_id || u64_be(epoch) || lp(name) || lp(avatar) || u32_be(n) || for each member in IK order: IK || u8(role) || BLAKE3(card) || u64_be(joined_epoch) || parent_hash)`, with `lp` as in §7.6.9. It's defined on these fields, not on protobuf bytes, so every client computes the same value.
@@ -502,7 +504,7 @@ New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, rol
 
 | Component | Setting |
 |---|---|
-| Transports | QUIC v1 (preferred), plus TCP with Noise XX and Yamux as fallback. Builds with the `tor` feature also dial Tor onion addresses (§7.6.10) |
+| Transports | QUIC v1 (preferred), plus TCP with Noise XX and Yamux as fallback. Builds with the `tor` feature also use Tor onion services (§6.6, §7.6.10) |
 | Kademlia | Protocol `/mesh/kad/1.0.0`, which keeps us **separate from the IPFS DHT**. Phones run in *client mode*; nodes run in *server mode*. |
 | Identify | `/mesh/id/1.0.0` |
 | AutoNAT v2 | Works out whether the phone is publicly reachable (almost never, on mobile data) |
@@ -553,15 +555,20 @@ message Locator {
 ```
 send(envelope, contact):
   1. If a live connection to contact.DK exists → /mesh/msg. Done on ACK.
-  2. Look up the locator record (cached for ≤ 10 min).
+  2. Dial where mDNS found them on this network. Otherwise look up the locator
+     record (cached for ≤ 10 min).
      a. Dial the direct addrs (3 s timeout).
      b. Dial the relay circuit addrs. DCUtR tries to upgrade in the background.
      c. On connect → /mesh/msg. Done on ACK.
-  3. Otherwise → deposit at the first mailbox in contact.mailboxes that accepts
-     (onion addresses after every direct one, §7.6.10).
+  3. Otherwise → deposit at the first mailbox in contact.mailboxes that accepts,
+     at a direct address.
      Done on a deposit ACK (shown as "sent", not "delivered").
-  4. Otherwise → queue locally and retry with exponential backoff
-     (30 s → 1 h cap), and immediately when the network changes.
+  4. Otherwise, through Tor, if this build can (§6.6, §7.6.10):
+     a. Dial contact.device_addrs → /mesh/msg. Done on ACK.
+     b. Deposit at the onion address of a mailbox, as in step 3.
+  5. Otherwise → queue locally and retry with exponential backoff
+     (30 s → 1 h cap; 5 min cap for a contact with device_addrs), and
+     immediately when the network changes or the contact connects to us.
 ```
 
 "Delivered" ticks come from a `Receipt` payload, never from a transport ACK.
@@ -569,6 +576,19 @@ send(envelope, contact):
 ### 6.5 Relay limits
 
 rust-libp2p's default circuit relay limits (about 2 minutes and 128 KiB per circuit) are designed for hole-punch coordination, not for carrying data. `mesh-node` raises them to **10 minutes and 8 MiB per circuit**, configurable. Traffic larger than that, such as most media, goes direct when hole punching works, and through the mailbox's chunk store (§8.3) when it doesn't.
+
+### 6.6 Phone to phone through Tor (optional)
+
+In builds with the `tor` feature, and while **Use Tor when needed** is on, the phone itself hosts a Tor onion service. Two contacts then reach each other on any network with no Mesh server in between: no node, no relay, no helper. Tor's own volunteer relays carry the traffic, which stays encrypted end to end (§5) and inside Noise.
+
+- **The address** is `/onion3/<56 characters>:4001`, in `ContactCard.device_addrs`, without `/p2p/`: the peer there is `device_key`. Only onion addresses are allowed in this field, because an IP address in a card would outlive the locator (§6.3). A card with one needs no mailbox, so a fresh install can make its code once Tor has started for the first time.
+- **Contacts only.** The phone asks for every caller through Tor whether its PeerId, proven by the Noise handshake, belongs to an accepted contact. Anyone else is disconnected before any Mesh protocol starts: strangers, contact requests, group peers and blocked contacts. If the contact list can't be read, nobody gets in. Therefore **both people must add each other** before messages go this way.
+- **Who gets the address.** Whoever gets the contact card: it is in the QR code and in cards to accepted contacts. It is never in a group card (§5.5.2), the DHT, identify, AutoNAT or DCUtR.
+- **Identify is off through Tor.** Identify tells the other side all our IP addresses. On connections through Tor neither side offers it.
+- **Blocking** a contact replaces the address together with LS (§6.3). Networking restarts, which also cuts their open connection, and the remaining contacts get the new card.
+- **A rotated DK.** The one who changed it is refused until the contact has their new card. So the contact's dial accepts whichever PeerId answers at the onion address, which is as trustworthy as the signed card it came from. Envelopes are sealed to the contact's IK either way.
+- **Coming online.** Nothing in between keeps mail, so a message waits on the sender's phone. When a phone comes online or changes network, it connects to the 8 contacts it wrote with last, unless its own cards name an always-on mailbox. A contact who sees the connection sends at once what waits. The background check every 15 minutes does the same.
+- **Limits.** Both phones have to be online at the same time. Groups still need a mailbox. Two phones that both get a new address while the other is offline lose each other until they scan again. Android stops the service with the app's networking, so without **Always connected** a phone is reachable only while Mesh is open or checking.
 
 ---
 
@@ -732,9 +752,10 @@ These fill in what §7.6.4–7.6.6 leave open. Field numbers are in `mesh.proto`
 - **Relay gate.** A reservation rate limiter on the relay server: it refuses every reservation while the node isn't public, and in `friends` scope any peer whose PeerId isn't an allowlisted DK.
 - **Intermittent deposits.** An outbox entry whose only accepted deposit went to an intermittent mailbox stays in the outbox as *held*: its status shows "in their mailbox", it is retried over the direct paths only (§6.4 backoff), and it no longer blocks the envelopes behind it. A receipt, a direct ACK or the 30-day limit removes it.
 - **The helper in its owner's cards.** A running helper node joins its owner's node list as "own" with availability 2, so the owner's cards list it and contacts can take it. The owner registers there with a proof, like at a paired node.
-- **Taking a contact's node (P12-c).** A contact's card *offers* its mailboxes with a non-zero `availability`. They are shown on the contact's info screen and added to our list (kind "contact") only when the user taps Use. The exception: with no enabled node at all, adding the contact takes up to 3 of its offers, because without a node we couldn't even send our card. Either way, the user can stop using one there. Mailbox choice (§7.6.6) then ranks always-on nodes first and the rest by uptime: the share of recent mailbox syncs that reached the node, counts halved past 64.
+- **Taking a contact's node (P12-c).** A contact's card *offers* its mailboxes with a non-zero `availability`. They are shown on the contact's info screen and added to our list (kind "contact") only when the user taps Use. The exception: with no enabled node at all, adding the contact takes up to 3 of its offers, because without a node nobody could leave us a message while we are offline. Either way, the user can stop using one there. Mailbox choice (§7.6.6) then ranks always-on nodes first and the rest by uptime: the share of recent mailbox syncs that reached the node, counts halved past 64.
 - **The helper's address.** The helper is listed at a confirmed public address, else a relay circuit, else a LAN address; never loopback or Android's 464XLAT shim (192.0.0.0/29). Only a public IP counts as `Public` reachability: a private address can be "confirmed" by a peer on the same LAN or in the same app. The address is checked again when the helper starts, 3 s after every network change, and every minute.
 - **Telling contacts it moved.** When the helper's address changes, each accepted contact who may hold it (an inbox on the helper, or only our QR card) gets our card again in a `ContactIntro`. A card for a known contact reuses the inbox already bound to them on each node, so only the address changes. The receiver keeps a card with a newer `issued_at`, or the same `issued_at` and different bytes (cards arrive in order over the Olm session). The card is signed by IK, so this is used instead of an unsigned `MailboxUpdate`, which stays unused. Old app versions accept it like any newer card.
+- **Following a contact's node.** A node taken from a contact's card moves when that contact's newer card lists the same PeerId at other addresses: we keep our account and inboxes there, and re-send our own card to the contacts who hold the old addresses. Only the contact we took the node from can move it. A node taken before this existed isn't followed until it is taken again.
 - **Not yet.** A group card (§5.5.2) isn't re-sent when the helper moves; an `update_card` commit would do it. A paired node serves all accepted contacts; choosing a subset is not built.
 
 #### 7.6.10 Reaching a helper through Tor (optional)
@@ -743,13 +764,15 @@ Many networks let no connection in, so contacts can't reach a helper there direc
 
 - **The address** is `/onion3/<56 characters>:<port>/p2p/<PeerId>`. Its key is separate from the node key and stays in the node's directory, so the address survives restarts and network changes. A reinstall gives a new one.
 - **In the card.** `MailboxRef.node_addrs` lists the direct address first and the onion address second, from the moment the service is launched. A helper without any direct address is offline, and its card stays as it was. Turning Tor on or off re-sends the card like any other address change (§7.6.9).
-- **Nowhere else.** The onion address stays out of identify, Kademlia, AutoNAT and DCUtR, and out of the bootstrap candidates of §7.6.7.
+- **Nowhere else.** The onion address stays out of identify, Kademlia, AutoNAT and DCUtR, and out of the bootstrap candidates of §7.6.7. Identify doesn't run on connections through Tor, so a caller doesn't learn the helper's IP addresses from it.
+- **Open to anyone who has the address,** and off by default. Unlike the phone itself (§6.6), a helper takes mail from people who write to its owner's contacts, whom the owner may not know. They can deposit, and nothing more.
+- **Our own mailbox there.** A client uses every address of a node it took from a contact's card, for its own syncs and media too.
 - **Order.** A sender tries every direct address of all the contact's mailboxes first, then the onion addresses. It skips onion addresses if it can't dial them. Media chunks follow the same order.
 - **Timeouts.** A request to an onion address gets 90 s instead of 15 s. The dial itself may take 180 s and carries on after the request gave up, so the next attempt can use its connection. Claiming a one-time key (§7.4) never waits for Tor; the fallback key is used instead.
 - **Security.** Noise authenticates the peer inside the Tor stream, as on every transport. The allowlist and scope (§7.6.4) apply unchanged.
 - **Limits.** Tor hides the caller's IP, so all callers through Tor count as one: at most 256 connections, and one share of every per-IP limit in §11.1.
 - **Reachability** (§7.6.3) doesn't change. A helper reachable only through Tor stays `Unreachable`: it holds mail but offers no relay or DHT server.
-- **When Tor runs.** The helper's runs as long as the helper. The app's own starts at the first onion dial, pauses 5 minutes after its last connection closed, and stops with the app's networking. The owner can turn off each of them.
+- **When Tor runs.** The helper's runs as long as the helper. The app's own (§6.6) runs as long as the app's networking. The owner can turn off each of them.
 
 ---
 
@@ -863,13 +886,14 @@ From Android 14, every foreground service must declare a type. None of them fits
 
 | Adversary | Can learn | Cannot |
 |---|---|---|
-| **Passive network observer** (ISP, Wi-Fi) | That you use Mesh (libp2p traffic to known nodes), timing and volume; that you use Tor, while your helper hosts an onion service or your app dials one (§7.6.10) | Content, who you talk to (unless they also watch the peer) |
+| **Passive network observer** (ISP, Wi-Fi) | That you use Mesh (libp2p traffic to known nodes), timing and volume; that you use Tor, while your phone or helper does (§6.6, §7.6.10) | Content, who you talk to (unless they also watch the peer) |
 | **Community node operator** (relay or mailbox) | Your IP, inbox count, when mail arrives, envelope size buckets, and that two peers are connected through its relay (their PeerIds) | Content, sender identity of mailbox deposits, your IK |
 | **Friend's phone node** (`friends` scope, §7.6.4) | Everything a community node operator learns, **plus your IK** (from `FriendProof`) | Content, who deposits to you |
 | **Everyone using your phone node** | Your home IP and when your node is online (§7.6.8); with Tor, an address for it that stays the same (§7.6.10) | Your DK or IK (the node has its own key, §7.6.2) |
 | **DHT participants** | Your PeerId and IP (when you query), random record keys | Who you are, who your contacts are, locator contents |
-| **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates | Your other contacts |
-| **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates | Read your past messages |
+| **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates; when you are online | Your other contacts |
+| **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates; whether your phone is online, from its onion address (§6.6) | Read your past messages; use the onion address: it lets only accepted contacts in |
+| **Tor relays** | That someone uses an onion service, timing and volume | Which phones, content, your IP and the address together |
 | **Push distributor** | That something arrived, and when | Anything else |
 | **Group member** (including a malicious one, §5.5) | Every member's IK, group display name, DK and mailbox addresses; group messages from when it joined; can deposit to every member's group inbox | Messages from before it joined; other members' IPs, unless they are also its contacts (no locator secret in group cards); forging another member's messages (Megolm signatures); members' other contacts |
 | **Group admin** (malicious) | Everything a member learns; can add, remove and rename. Every change is a system line all members see | Reading history through a member it adds; forging a member's card; showing members different rosters without the app flagging "out of sync" (§5.5.3) |
@@ -889,7 +913,8 @@ From Android 14, every foreground service must declare a type. None of them fits
 7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
 8. Running a phone node publishes your home IP to its users, and a `friends`-scope node learns its users' IKs (§7.6.4, §7.6.8).
 9. Groups (§5.5): Megolm has no post-compromise security within a sender session; members apply a removal at different times; concurrent membership changes fork briefly before the deterministic rule settles them (§5.5.12).
-10. A helper's onion address never changes (§7.6.10). Anyone who ever had your card, a contact you blocked included, can keep checking whether your helper is online after its IP has changed. They learn nothing else from it. Turning Tor off for the helper ends it.
+10. A helper's onion address never changes (§7.6.10). Anyone who ever had your card, a contact you blocked included, can keep checking whether your helper is online after its IP has changed. They learn nothing else from it. Turning Tor off for the helper, the default, ends it.
+11. The phone's own onion address (§6.6) shows whoever has it that the phone is online, although they are turned away. Blocking a contact replaces it; a photographed QR code doesn't. Tor's own client authorization would hide this too, and isn't built.
 
 ### 11.1 Node abuse limits (P7)
 

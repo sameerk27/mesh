@@ -60,6 +60,9 @@ pub enum NetEvent {
     ReservationAccepted { relay: PeerId },
     ConnectionEstablished { peer: PeerId, relayed: bool },
     ConnectionClosed { peer: PeerId },
+    /// mDNS found a peer on this network. Dialling it without addresses works
+    /// from now on.
+    LocalPeer { peer: PeerId },
 }
 
 /// One open connection to a peer.
@@ -67,6 +70,13 @@ pub enum NetEvent {
 pub struct ConnInfo {
     pub remote: Multiaddr,
     pub relayed: bool,
+}
+
+impl ConnInfo {
+    /// Through Tor, dialled or accepted.
+    pub fn tor(&self) -> bool {
+        is_onion(&self.remote)
+    }
 }
 
 /// Our addresses as the swarm sees them.
@@ -112,7 +122,7 @@ enum Kind {
 
 enum Command {
     Request { peer: PeerId, addrs: Vec<Multiaddr>, req: Outbound, reply: oneshot::Sender<Result<Inbound>> },
-    Dial { peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Result<()>> },
+    Dial { opts: DialOpts, reply: oneshot::Sender<Result<PeerId>> },
     Connections { peer: PeerId, reply: oneshot::Sender<Vec<ConnInfo>> },
     PutRecord { key: Vec<u8>, value: Vec<u8>, reply: oneshot::Sender<Result<()>> },
     GetRecord { key: Vec<u8>, reply: oneshot::Sender<Result<Vec<Vec<u8>>>> },
@@ -169,10 +179,21 @@ impl NetHandle {
     typed_request!(keys, KeysRequest, Keys, KeysResponse, "`/mesh/keys` request.");
     typed_request!(admin, AdminRequest, Admin, AdminResponse, "`/mesh/admin` request (§7.6.5).");
 
-    /// Open a connection to `peer` using exactly `addrs`. Resolves when it is
-    /// up; wrap in a timeout (§6.4 uses 3 s for direct addresses).
+    /// Open a connection to `peer` using exactly `addrs`, or, without any,
+    /// wherever we know it to be, such as on this Wi-Fi (mDNS). Resolves when
+    /// it is up; wrap in a timeout (§6.4 uses 3 s for direct addresses).
     pub async fn dial(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
-        self.call(|reply| Command::Dial { peer, addrs, reply }).await?
+        let opts = DialOpts::peer_id(peer).condition(PeerCondition::Always);
+        let opts = if addrs.is_empty() { opts.build() } else { opts.addresses(addrs).build() };
+        self.call(|reply| Command::Dial { opts, reply }).await?.map(drop)
+    }
+
+    /// Open a connection to whoever is at `addr`, and return who that is.
+    /// Only for an address that vouches for its owner by itself, as an onion
+    /// address does.
+    pub async fn dial_owner(&self, addr: Multiaddr) -> Result<PeerId> {
+        let opts = DialOpts::unknown_peer_id().address(addr).build();
+        self.call(|reply| Command::Dial { opts, reply }).await?
     }
 
     /// Open connections to `peer`.
@@ -388,7 +409,7 @@ struct Driver {
     advertise_listen: bool,
     events: mpsc::Sender<NetEvent>,
     pending: HashMap<(Kind, OutboundRequestId), oneshot::Sender<Result<Inbound>>>,
-    dials: HashMap<ConnectionId, oneshot::Sender<Result<()>>>,
+    dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId>>>,
     puts: HashMap<kad::QueryId, oneshot::Sender<Result<()>>>,
     gets: HashMap<kad::QueryId, PendingGet>,
     replies: FuturesUnordered<BoxFuture<'static, Option<ReplyReady>>>,
@@ -458,12 +479,7 @@ impl Driver {
                 };
                 self.pending.insert((kind, id), reply);
             }
-            Command::Dial { peer, addrs, reply } => {
-                if addrs.is_empty() {
-                    let _ = reply.send(Err(NetError::Dial("no addresses".into())));
-                    return;
-                }
-                let opts = DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::Always).build();
+            Command::Dial { opts, reply } => {
                 let id = opts.connection_id();
                 match self.swarm.dial(opts) {
                     Ok(()) => {
@@ -555,7 +571,7 @@ impl Driver {
                 }
                 self.conns.entry(peer_id).or_default().insert(connection_id, ConnInfo { remote, relayed });
                 if let Some(tx) = self.dials.remove(&connection_id) {
-                    let _ = tx.send(Ok(()));
+                    let _ = tx.send(Ok(peer_id));
                 }
                 self.emit(NetEvent::ConnectionEstablished { peer: peer_id, relayed });
             }
@@ -673,8 +689,12 @@ impl Driver {
                 }
             }
             BehaviourEvent::Mdns(mdns::Event::Discovered(list)) => {
+                let mut peers = HashSet::new();
                 for (peer, addr) in list {
                     self.swarm.add_peer_address(peer, addr);
+                    if peers.insert(peer) {
+                        self.emit(NetEvent::LocalPeer { peer });
+                    }
                 }
             }
             BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }) => {
@@ -942,6 +962,28 @@ mod tests {
         only6.mdns = false;
         only6.listen = vec!["/ip6/::1/tcp/0".parse().unwrap()];
         assert_eq!(spawn(&[32; 32], only6).is_ok(), host_has_ipv6());
+    }
+
+    /// Two phones on one Wi-Fi: mDNS finds the address, and a dial without
+    /// addresses uses it. Fed by hand here, as CI has no multicast.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dials_a_peer_found_on_the_local_network() {
+        let local = || {
+            let mut c = NetConfig::client();
+            c.mdns = false;
+            c.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+            c
+        };
+        let (a, _aev) = spawn(&[35; 32], local()).unwrap();
+        let (b, _bev) = spawn(&[36; 32], local()).unwrap();
+        let addr = listening(&a).await.remove(0);
+        assert!(b.dial(a.peer_id(), Vec::new()).await.is_err(), "not found yet");
+        b.add_peer_address(a.peer_id(), addr).await.unwrap();
+        b.dial(a.peer_id(), Vec::new()).await.unwrap();
+        assert!(b.connections(a.peer_id()).await.unwrap().iter().all(|c| !c.relayed && !c.tor()));
+        // Knowing only the address, we learn who is there.
+        let (c, _cev) = spawn(&[37; 32], local()).unwrap();
+        assert_eq!(c.dial_owner(listening(&a).await.remove(0)).await.unwrap(), a.peer_id());
     }
 
     /// P12-b: two peers reach each other directly over IPv6.

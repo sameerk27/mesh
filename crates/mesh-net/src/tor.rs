@@ -308,9 +308,6 @@ mod imp {
     const BOOTSTRAP_RETRY: Duration = Duration::from_secs(60);
     /// `TorConfig::on_demand`: pause Tor when it was last used this long ago.
     const PAUSE_AFTER: Duration = Duration::from_secs(5 * 60);
-    /// The onion service's name in Arti's keystore: its key, and so its
-    /// address, persists under this name in `TorConfig::dir`.
-    const NICKNAME: &str = "mesh";
     /// How often, and how far apart, to try for the service's files while
     /// the node before us still holds them.
     const LOCK_TRIES: u32 = 20;
@@ -376,7 +373,7 @@ mod imp {
         }
         let mut tor = OnionTransport { client, uses, hosted: None, listening: None, _background: background };
         let onion = cfg.onion_port.and_then(|port| {
-            tor.host(port)
+            tor.host(&cfg.onion_name, port)
                 .inspect_err(|e| tracing::warn!(error = %e, "can't host an onion service; only dialling through Tor"))
                 .ok()
         });
@@ -423,9 +420,9 @@ mod imp {
 
     impl OnionTransport {
         /// Launch the onion service and return its address. Arti keeps its
-        /// key, so the address is the same on every start.
-        fn host(&mut self, port: u16) -> Result<Multiaddr, BoxError> {
-            let svc = OnionServiceConfigBuilder::default().nickname(NICKNAME.parse()?).build()?;
+        /// key under `name`, so the address is the same on every start.
+        fn host(&mut self, name: &str, port: u16) -> Result<Multiaddr, BoxError> {
+            let svc = OnionServiceConfigBuilder::default().nickname(name.parse()?).build()?;
             let mut tries = 0;
             let launched = loop {
                 match self.client.launch_onion_service(svc.clone()) {
@@ -675,7 +672,12 @@ mod tests {
     #[test]
     fn refuses_tor_without_the_feature() {
         let key = identity::Keypair::generate_ed25519();
-        let cfg = TorConfig { dir: std::env::temp_dir(), onion_port: None, on_demand: false };
+        let cfg = TorConfig {
+            dir: std::env::temp_dir(),
+            onion_port: None,
+            onion_name: crate::ONION_NAME.into(),
+            on_demand: false,
+        };
         assert!(transport(&key, Some(&cfg)).is_err());
         assert!(transport(&key, None).is_ok());
     }
@@ -690,7 +692,12 @@ mod tests {
         let mut cfg = crate::NetConfig::client();
         cfg.mdns = false;
         cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
-        cfg.tor = Some(crate::TorConfig { dir: file.join("tor"), onion_port: Some(4001), on_demand: false });
+        cfg.tor = Some(crate::TorConfig {
+            dir: file.join("tor"),
+            onion_port: Some(4001),
+            onion_name: crate::ONION_NAME.into(),
+            on_demand: false,
+        });
         let (net, _events) = crate::spawn(&[41; 32], cfg).expect("starts without Tor");
         let addrs = net.addresses().await.unwrap();
         assert_eq!(addrs.onion, None);

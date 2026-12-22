@@ -15,9 +15,12 @@ message ContactCard {
   bytes  olm_ed25519 = 6;
   bytes  fallback_key = 7;            // Curve25519
   bytes  locator_secret = 8;          // LS, 32 bytes
-  repeated MailboxRef mailboxes = 9;  // 1–3 entries
+  repeated MailboxRef mailboxes = 9;  // up to 3; may be empty only with device_addrs
   uint64 issued_at = 10;              // unix seconds
   uint32 features = 11;               // bit 0: groups (§5.5)
+  // Onion addresses of the device itself (§6.6), without /p2p/: the peer
+  // there is device_key. At most 2. Never in a group card.
+  repeated string device_addrs = 12;
 }
 
 message MailboxRef {

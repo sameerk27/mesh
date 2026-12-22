@@ -47,6 +47,7 @@ fn card() -> SignedContactCard {
         }],
         display_name: "Alice".into(),
         features: 0,
+        device_addrs: vec![],
     };
     mesh_crypto::sign_card(&f.ik, &c).expect("sign card")
 }

@@ -431,6 +431,7 @@ async fn contacts_without_groups_are_refused() {
         mailboxes: vec![MailboxRef { node_addrs: vec![NODE.into()], inbox_id: vec![1; 32], availability: 0 }],
         issued_at: 1,
         features: 0,
+        device_addrs: vec![],
     };
     let old = a.core.add_contact(&encode_qr(&sign_card(&ik, &card).unwrap())).unwrap();
 
@@ -479,6 +480,34 @@ async fn fallback_rotation_updates_our_group_card() {
     b.core.send_group_text(refs[1], "new keys, same group", None).unwrap();
     until("Alice shows it", 30, || a.texts(refs[0]).contains(&"new keys, same group".to_string())).await;
     until("Carol shows it", 30, || c.texts(refs[2]).contains(&"new keys, same group".to_string())).await;
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// docs/TOR_PLAN.md T7: our phone's own address is for contacts. A group's
+/// members never get it, and joining one still takes a node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn groups_never_get_our_phones_address() {
+    use mesh_proto::{ContactCard, Message, SignedGroupCard};
+    let net = FakeNet::new(0x7072, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    b.core.set_device_onion(Some(&format!("/onion3/{}:4001", "b".repeat(56)))).unwrap();
+    let (_, refs) = form_group(&a, &[&b, &c], "Not contacts").await;
+    let members = c.core.group_members(refs[2]).unwrap();
+    let bob = members.iter().find(|m| m.identity_key == b.ik && !m.is_contact).expect("Bob is no contact of Carol's");
+    let bob_at_carol = c.core.contact(bob.contact.unwrap()).unwrap();
+    let signed = SignedGroupCard::decode(bob_at_carol.card.as_slice()).unwrap();
+    let card = ContactCard::decode(signed.card.as_slice()).unwrap();
+    assert_eq!((card.mailboxes.len(), card.device_addrs.len()), (1, 0));
+
+    for n in b.core.nodes().unwrap() {
+        b.core.remove_node(n.id).unwrap();
+    }
+    let alone = b.core.contacts().unwrap()[0].id;
+    assert!(matches!(b.core.create_group("No node", &[alone]), Err(CoreError::NoMailboxNode)));
     for p in [a, b, c] {
         p.stop().await;
     }

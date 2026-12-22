@@ -94,7 +94,8 @@ struct Shared {
     /// The node on this phone (§7.6), and the task that keeps a helper
     /// node's allowlist in step with our contacts.
     node: tokio::sync::Mutex<Option<PhoneNode>>,
-    /// Dial contacts' helpers through Tor when nothing else works.
+    /// Use Tor when nothing else works: to reach contacts, and for them to
+    /// reach us.
     tor_dialing: AtomicBool,
 }
 
@@ -239,17 +240,29 @@ impl Shared {
         between
     }
 
+    fn uses_tor(&self) -> bool {
+        mesh_net::TOR_SUPPORTED && self.tor_dialing.load(Ordering::Relaxed)
+    }
+
     async fn open_session(&self, online: bool) -> Result<Session> {
         let store = self.open_store()?;
         let has_identity = store.db().identity().map_err(CoreError::from)?.is_some();
         if online && has_identity {
             let mut cfg = agent_config();
-            if mesh_net::TOR_SUPPORTED && self.tor_dialing.load(Ordering::Relaxed) {
-                // For contacts' helpers that no direct address reaches
-                // (docs/TOR_PLAN.md). Not the helper's directory: that is a
-                // Tor client of its own, and Arti locks its state.
-                let dir = self.dir.join("tor");
-                cfg.net.tor = Some(mesh_net::TorConfig { dir, onion_port: None, on_demand: true });
+            if self.uses_tor() {
+                // For contacts no direct address reaches, and for them to
+                // reach us: the agent lets nobody else in (docs/TOR_PLAN.md
+                // T7). Not the helper's directory: that is a Tor client of
+                // its own, and Arti locks its state.
+                cfg.net.tor = Some(mesh_net::TorConfig {
+                    dir: self.dir.join("tor"),
+                    onion_port: Some(DEVICE_ONION_PORT),
+                    onion_name: mesh_net::ONION_NAME.into(), // the agent has the current one
+                    on_demand: false,
+                });
+                // A conversation has pauses, and a new connection through
+                // Tor takes many seconds.
+                cfg.net.idle_timeout = TOR_IDLE;
             }
             Ok(Session::Online(Agent::start(store, cfg).await?))
         } else {
@@ -272,6 +285,11 @@ fn init_logging() {
     }
 }
 
+/// The port of our onion service. Part of its address; nothing listens
+/// there on the phone's own network.
+const DEVICE_ONION_PORT: u16 = 4001;
+/// How long an unused connection stays open while Tor is on.
+const TOR_IDLE: Duration = Duration::from_secs(5 * 60);
 /// How long a wake-up waits for the outbox (receipts) after fetching.
 const WAKE_DRAIN: Duration = Duration::from_secs(10);
 
@@ -484,6 +502,23 @@ impl MeshClient {
         Ok(f(s.core())?)
     }
 
+    /// Restart networking in the background, if it is running, for a change
+    /// it only reads at the start.
+    fn reconnect(&self, why: &'static str) {
+        let s = self.shared.clone();
+        self.rt().spawn(async move {
+            // Decide under the lock: a start under way may have read the old
+            // state, and a stop must not be undone.
+            let guard = s.transition.lock().await;
+            if !matches!(s.session().as_deref(), Ok(Session::Online(_))) {
+                return; // the next start reads the new one
+            }
+            if let Err(e) = s.restart_locked(&guard, true, None).await {
+                tracing::warn!(error = %e, why, "reconnecting failed");
+            }
+        });
+    }
+
     /// Contacts changed: tell our paired nodes, and the helper node here.
     fn allowlist_changed(&self) {
         let _ctx = self.rt().enter();
@@ -642,6 +677,7 @@ impl MeshClient {
                 nodes_connected: 0,
                 relays: 0,
                 direct: false,
+                tor: None,
                 outbox,
             };
             if let Session::Online(a) = session.as_ref() {
@@ -655,6 +691,7 @@ impl MeshClient {
                 if let Ok(addrs) = a.net().addresses().await {
                     info.relays = u32::try_from(addrs.relayed.len()).unwrap_or(u32::MAX);
                     info.direct = !addrs.external.is_empty();
+                    info.tor = addrs.tor.map(|t| TorInfo::from(t).state);
                 }
             }
             Ok(info)
@@ -731,25 +768,14 @@ impl MeshClient {
         self.core(|c| c.nodes()).map(|v| v.iter().map(NodeItem::from).collect())
     }
 
-    /// Whether to reach contacts' helper phones through Tor when no direct
-    /// address works (docs/TOR_PLAN.md). On until told otherwise; reconnects
-    /// when it changes while online.
+    /// Whether to use Tor (docs/TOR_PLAN.md): to reach contacts no direct
+    /// address leads to, and for contacts, and nobody else, to reach this
+    /// phone. On until told otherwise; reconnects when it changes while
+    /// online.
     pub fn set_tor_dialing(&self, on: bool) {
-        if self.shared.tor_dialing.swap(on, Ordering::Relaxed) == on || !mesh_net::TOR_SUPPORTED {
-            return;
+        if self.shared.tor_dialing.swap(on, Ordering::Relaxed) != on && mesh_net::TOR_SUPPORTED {
+            self.reconnect("the Tor setting changed");
         }
-        let s = self.shared.clone();
-        self.rt().spawn(async move {
-            // Decide under the lock: a start under way may have read the old
-            // value, and a stop must not be undone.
-            let guard = s.transition.lock().await;
-            if !matches!(s.session().as_deref(), Ok(Session::Online(_))) {
-                return; // the next start reads the new one
-            }
-            if let Err(e) = s.restart_locked(&guard, true, None).await {
-                tracing::warn!(error = %e, "reconnecting after the Tor setting changed failed");
-            }
-        });
     }
 
     // ───────────── phone nodes (§7.6) ─────────────
@@ -787,7 +813,12 @@ impl MeshClient {
                 // in our cards after its direct address (docs/TOR_PLAN.md).
                 let port = cfg.net.listen.iter().find_map(tcp_port).unwrap_or(4001);
                 let dir = s.dir.join("node").join("tor");
-                cfg.net.tor = Some(mesh_net::TorConfig { dir, onion_port: Some(port), on_demand: false });
+                cfg.net.tor = Some(mesh_net::TorConfig {
+                    dir,
+                    onion_port: Some(port),
+                    onion_name: mesh_net::ONION_NAME.into(),
+                    on_demand: false,
+                });
             }
             #[cfg(test)]
             {
@@ -854,7 +885,8 @@ impl MeshClient {
                         let core = session.core();
                         if core.identity_key().is_some() {
                             let own = core.mailbox_accounts()?.iter().filter(|a| {
-                                a.registered && a.addr.parse::<Multiaddr>().ok().as_ref().and_then(peer_of) == Some(node.peer_id)
+                                let peer = a.addrs.iter().find_map(|s| peer_of(&s.parse::<Multiaddr>().ok()?));
+                                a.registered && peer == Some(node.peer_id)
                             }).count();
                             info.info.accounts = info.info.accounts.saturating_sub(u32::try_from(own).unwrap_or(u32::MAX));
                         }
@@ -1087,10 +1119,15 @@ impl MeshClient {
     }
 
     /// Block (screen 12). Their inboxes are dropped at our nodes on the next
-    /// sync, and they leave our phone nodes' allowlists.
+    /// sync, they leave our phone nodes' allowlists, and this phone gets a
+    /// new onion address.
     pub fn block_contact(&self, id: i64) -> Result<()> {
         self.core(|c| c.block_contact(id))?;
         self.allowlist_changed();
+        if self.shared.uses_tor() {
+            // Moves our onion service, and drops their open connection.
+            self.reconnect("blocking a contact");
+        }
         Ok(())
     }
 

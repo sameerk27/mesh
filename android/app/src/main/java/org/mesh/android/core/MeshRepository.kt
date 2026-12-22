@@ -2,6 +2,7 @@ package org.mesh.android.core
 
 import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.util.Log
 import java.io.File
 import kotlin.coroutines.cancellation.CancellationException
@@ -116,6 +117,11 @@ class MeshRepository(context: Context) : EventListener {
     /** A failed start is tried again after this long (doubling, capped). */
     private var startBackoffMs = START_RETRY_MIN_MS
     private var startRetry: Job? = null
+
+    /** Held while online. Without it many phones drop the multicast that finds contacts on the same Wi-Fi. */
+    private val multicast by lazy {
+        app.getSystemService(WifiManager::class.java)?.createMulticastLock("mesh:mdns")?.apply { setReferenceCounted(false) }
+    }
 
     private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     /** Live progress of media transfers, by message ID. */
@@ -350,6 +356,7 @@ class MeshRepository(context: Context) : EventListener {
                 }
                 startBackoffMs = START_RETRY_MIN_MS
                 online = true
+                runCatching { multicast?.acquire() }
                 if (poller?.isActive != true) {
                     // Only while a screen shows it (A8): always-connected mode
                     // otherwise asked the core every 4 s with nobody looking.
@@ -367,6 +374,7 @@ class MeshRepository(context: Context) : EventListener {
                 startRetry?.cancel()
                 runCatching { client.stop() }
                 online = false
+                runCatching { multicast?.release() }
                 _connection.value = runCatching { client.connection() }.getOrNull()
             }
             refresh()
@@ -448,14 +456,14 @@ class MeshRepository(context: Context) : EventListener {
         if (settings.nodeRole.value == NodeRole.HELPER) Helper.networkRuleChanged(app)
     }
 
-    /** Let contacts reach the helper through Tor too, or only directly. */
+    /** Let others reach the helper through Tor too, or only directly. */
     fun setHelperTor(on: Boolean) {
         if (settings.helperTor.value == on) return
         settings.setHelperTor(on)
         if (settings.nodeRole.value == NodeRole.HELPER) Helper.torChanged(app)
     }
 
-    /** Reach contacts' helpers through Tor when nothing else works, or never. */
+    /** Reach contacts, and let them reach this phone, through Tor; or never. */
     fun setTorDialing(on: Boolean) {
         settings.setTorDialing(on)
         client.setTorDialing(on)
@@ -646,7 +654,7 @@ fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is start
  */
 fun Throwable.userMessage(): String = when (this) {
     is MeshException.NoIdentity -> msg
-    is MeshException.NoNode -> "Add a community node first. Your contact card needs a mailbox."
+    is MeshException.NoNode -> "Add a community node first, so others can leave messages for you."
     is MeshException.InvalidInput -> msg
     is MeshException.NotFound -> msg
     is MeshException.Network -> "Network problem: $msg"

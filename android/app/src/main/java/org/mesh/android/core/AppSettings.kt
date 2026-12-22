@@ -58,8 +58,12 @@ class AppSettings(context: Context) {
         _helperMobileData.value = on
     }
 
-    private val _helperTor = MutableStateFlow(prefs.getBoolean(HELPER_TOR, true))
-    /** Contacts can also reach the helper through Tor (docs/TOR_PLAN.md). */
+    private val _helperTor = MutableStateFlow(prefs.getBoolean(HELPER_TOR, false))
+    /**
+     * The helper can also be reached through Tor (docs/TOR_PLAN.md). Off
+     * unless the owner agrees: it takes mail from people who write to our
+     * contacts, so unlike our own address it can't be for contacts only.
+     */
     val helperTor: StateFlow<Boolean> = _helperTor.asStateFlow()
 
     fun setHelperTor(on: Boolean) {
@@ -68,7 +72,7 @@ class AppSettings(context: Context) {
     }
 
     private val _torDialing = MutableStateFlow(prefs.getBoolean(TOR_DIALING, true))
-    /** Reach contacts' helpers through Tor when no direct address works. */
+    /** Reach contacts, and let only them reach this phone, through Tor when no direct address works. */
     val torDialing: StateFlow<Boolean> = _torDialing.asStateFlow()
 
     fun setTorDialing(on: Boolean) {

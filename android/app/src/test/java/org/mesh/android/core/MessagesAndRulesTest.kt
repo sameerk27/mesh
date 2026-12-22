@@ -16,7 +16,7 @@ class MessagesAndRulesTest {
         assertEquals("Network problem: timed out.", MeshException.Network("timed out").userMessage())
         assertEquals("Storage problem: disk full.", MeshException.Storage("disk full").userMessage())
         assertEquals(
-            "Add a community node first. Your contact card needs a mailbox.",
+            "Add a community node first, so others can leave messages for you.",
             MeshException.NoNode("add a community node first").userMessage(),
         )
         assertEquals("That file is too large.", MediaTooLargeException("That file is too large").userMessage())

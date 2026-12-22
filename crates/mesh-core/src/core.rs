@@ -42,6 +42,10 @@ pub struct Config {
     pub retry_base: Duration,
     /// Longest retry delay (§6.4: 1 h).
     pub retry_cap: Duration,
+    /// The same for a contact we can only wait for: their phone has an onion
+    /// address, and nothing tells us when it comes back online unless it
+    /// connects to us (docs/TOR_PLAN.md T7).
+    pub retry_cap_onion: Duration,
     /// Give up and mark `Failed` after this long (mailbox TTL, §7.3: 30 days).
     pub max_age: Duration,
     /// Broadcast buffer; a slower subscriber sees `Lagged`.
@@ -59,6 +63,7 @@ impl Default for Config {
         Self {
             retry_base: Duration::from_secs(30),
             retry_cap: Duration::from_secs(3600),
+            retry_cap_onion: Duration::from_secs(5 * 60),
             max_age: Duration::from_secs(30 * 86_400),
             event_capacity: 1024,
             receipt_batch: 256,
@@ -84,6 +89,29 @@ pub enum Inbound {
 
 /// Settings key for the UnifiedPush endpoint.
 pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
+/// Settings keys: this phone's own onion address, without `/p2p/`, and how
+/// often blocking someone replaced it.
+const DEVICE_ONION: &str = "device_onion";
+const ONION_GENERATION: &str = "onion_generation";
+
+/// The name our onion service is kept under ([`mesh_net::TorConfig::onion_name`]).
+/// A new one after each block, so a new address: the blocked contact knows
+/// the old one, as they know the old locator secret (§6.3).
+pub(crate) fn onion_name(db: &Db<'_>) -> Result<String> {
+    Ok(match onion_generation(db)? {
+        0 => mesh_net::ONION_NAME.to_owned(),
+        n => format!("{}-{n}", mesh_net::ONION_NAME),
+    })
+}
+
+fn onion_generation(db: &Db<'_>) -> Result<u64> {
+    Ok(db.setting(ONION_GENERATION)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// `ContactCard.device_addrs` for our cards.
+fn device_addrs(db: &Db<'_>) -> Result<Vec<String>> {
+    Ok(db.setting(DEVICE_ONION)?.into_iter().collect())
+}
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -152,7 +180,8 @@ impl Me {
             let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
             mailboxes.push(MailboxRef { node_addrs: node.addrs(), inbox_id: inbox_id.to_vec(), availability });
         }
-        if mailboxes.is_empty() {
+        let device_addrs = device_addrs(db)?;
+        if mailboxes.is_empty() && device_addrs.is_empty() {
             return Err(CoreError::NoMailboxNode);
         }
         let card = ContactCard {
@@ -167,6 +196,7 @@ impl Me {
             mailboxes,
             issued_at: now,
             features: card_features::GROUPS,
+            device_addrs,
         };
         Ok(sign_card(&self.ik, &card)?)
     }
@@ -183,6 +213,9 @@ impl Me {
             let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
             mailboxes.push(MailboxRef { node_addrs: node.addrs(), inbox_id: inbox_id.to_vec(), availability });
         }
+        // Our phone's own address is for contacts, and it lets nobody else in.
+        // Not every member is one, so without a mailbox some couldn't write
+        // to us.
         if mailboxes.is_empty() {
             return Err(CoreError::NoMailboxNode);
         }
@@ -222,6 +255,8 @@ impl Me {
             mailboxes,
             issued_at: now,
             features: card_features::GROUPS,
+            // For contacts only, which not every member is.
+            device_addrs: Vec::new(),
         };
         Ok(sign_group_card(&self.ik, group_id, &card)?)
     }
@@ -255,9 +290,6 @@ pub(crate) struct Inner {
 /// and the DK that may reserve a relay slot, when known.
 pub type AllowEntry = ([u8; 32], Option<[u8; 32]>);
 
-/// Up to three enabled nodes for a card (§7.6.6): always-on nodes first
-/// (so there is at least one when we know one), then the rest; within
-/// each group the best observed uptime first.
 /// Where message `id` sits in its conversation, if `belongs` says it is
 /// in the one being paged: a cursor from another chat would page that chat's
 /// timestamps into this one.
@@ -268,6 +300,10 @@ pub(crate) fn cursor(db: &Db<'_>, id: &MessageId, belongs: impl Fn(&MessageRow) 
     }
 }
 
+/// Up to three enabled nodes for a card (§7.6.6): always-on nodes first
+/// (so there is at least one when we know one), then our own helper, which
+/// we can always fetch from, then the rest; within each group the best
+/// observed uptime first.
 pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
     let mut nodes: Vec<NodeRow> = nodes.into_iter().filter(|n| n.enabled).collect();
     // Default nodes last (P12-a, D24): they fill a card only while we have
@@ -276,6 +312,7 @@ pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
         (a.kind == NodeKind::Default)
             .cmp(&(b.kind == NodeKind::Default))
             .then(b.always_on().cmp(&a.always_on()))
+            .then((b.kind == NodeKind::Own).cmp(&(a.kind == NodeKind::Own)))
             .then(b.uptime().total_cmp(&a.uptime()))
             .then(a.id.cmp(&b.id))
     });
@@ -317,21 +354,69 @@ pub struct OfferedNode {
     pub node_id: Option<i64>,
 }
 
-/// The nodes `card` offers: mailboxes that announce an availability (old
-/// cards say 0 and offer nothing) at a dialable address (§7.6.6, §7.6.7).
-fn offers(card: &ContactCard) -> Vec<(String, u32)> {
-    let mut out: Vec<(String, u32)> = Vec::new();
+/// The nodes `card` offers, each with all its dialable addresses (at least
+/// one): mailboxes that announce an availability (old cards say 0 and offer
+/// nothing) (§7.6.6, §7.6.7).
+fn offers(card: &ContactCard) -> Vec<(Vec<String>, u32)> {
+    let mut out: Vec<(Vec<String>, u32)> = Vec::new();
     for mb in &card.mailboxes {
         if mb.availability == availability::UNKNOWN {
             continue;
         }
-        if let Some(addr) = mb.node_addrs.iter().find(|a| a.contains("/p2p/"))
-            && !out.iter().any(|(a, _)| a == addr)
+        let addrs: Vec<String> = mb.node_addrs.iter().filter(|a| a.contains("/p2p/")).cloned().collect();
+        if let Some(first) = addrs.first()
+            && !out.iter().any(|(a, _)| same_node(&a[0], first))
         {
-            out.push((addr.clone(), mb.availability));
+            out.push((addrs, mb.availability));
         }
     }
     out
+}
+
+/// Whether two addresses lead to the same node, by the PeerId at their end.
+fn same_node(a: &str, b: &str) -> bool {
+    let peer = |addr: &str| addr.rsplit_once("/p2p/").map(|(_, p)| p.to_owned());
+    peer(a).is_some_and(|p| peer(b) == Some(p))
+}
+
+/// Keep a mailbox on a node `contact`'s card has at `addrs`. The card also
+/// tells us from now on when it moves ([`follow_nodes`]).
+fn take_node(db: &Db<'_>, contact: ContactId, addrs: &[String], availability: u32) -> Result<i64> {
+    let (first, more) = addrs.split_first().ok_or(CoreError::Rejected("a node without an address"))?;
+    let known = db.nodes()?.into_iter().find(|n| n.kind == NodeKind::Contact && same_node(&n.addr, first));
+    if let Some(n) = known
+        && db.move_node(n.id, first, more)?
+    {
+        db.set_node_from(n.id, contact)?;
+        return Ok(n.id);
+    }
+    let id = db.add_node_with(first, NodeKind::Contact, availability, now_ms() / 1000)?;
+    // It may be a node we already had for another reason, under our own care.
+    if db.nodes()?.iter().any(|n| n.id == id && n.kind == NodeKind::Contact) {
+        db.set_node_more_addrs(id, more)?;
+        db.set_node_from(id, contact)?;
+    }
+    Ok(id)
+}
+
+/// `contact` sent a newer card: the nodes we have from them are where it says
+/// now. A helper phone moves with every new Wi-Fi, and our own mailbox on it
+/// would be lost to us and to everyone who writes to us there. Only the
+/// contact who gave us a node can move it, so nobody else's card can cut us
+/// off from it.
+fn follow_nodes(db: &Db<'_>, me: &mut Me, contact: ContactId, card: &ContactCard) -> Result<()> {
+    let offered = offers(card);
+    for n in db.nodes()? {
+        if n.kind != NodeKind::Contact || db.node_from(n.id)? != Some(contact) {
+            continue;
+        }
+        let Some((addrs, _)) = offered.iter().find(|(a, _)| same_node(&a[0], &n.addr)) else { continue };
+        if n.addrs() != *addrs && db.move_node(n.id, &addrs[0], &addrs[1..])? {
+            tracing::info!(node = n.id, "a contact's node moved");
+            resend_cards_naming(db, me, n.id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Contact card stored with a contact, decoded (it was verified when added).
@@ -367,27 +452,28 @@ fn route_of(c: &ContactRow) -> Result<Route> {
         device_key: card.device_key.as_slice().try_into().map_err(|_| CoreError::Rejected("card device_key"))?,
         locator_secret: locator_secret_of(&card)?,
         mailboxes: card.mailboxes,
+        device_addrs: card.device_addrs,
         direct_only: false,
     })
 }
 
 /// The route to a member for one group's traffic (§5.5.7): the mailboxes of
 /// their group card, so deposits land in their inbox for that group. An
-/// accepted contact keeps their locator secret, so the full §6.4 path still
-/// works; a group peer is reached through mailboxes or an existing connection.
+/// accepted contact keeps their locator secret and their phone's own address,
+/// so the full §6.4 path still works; a group peer is reached through
+/// mailboxes or an existing connection.
 fn group_route(c: &ContactRow, signed_group_card: &[u8]) -> Result<Route> {
     let signed = SignedGroupCard::decode(signed_group_card)?;
     let card = ContactCard::decode(signed.card.as_slice())?;
-    let locator_secret = if c.state == ContactState::Accepted {
-        card_of(c).ok().and_then(|own| locator_secret_of(&own).ok().flatten())
-    } else {
-        None
-    };
+    let own = if c.state == ContactState::Accepted { card_of(c).ok() } else { None };
+    let locator_secret = own.as_ref().and_then(|own| locator_secret_of(own).ok().flatten());
+    let device_addrs = own.map(|own| own.device_addrs).unwrap_or_default();
     Ok(Route {
         identity_key: c.identity_key,
         device_key: card.device_key.as_slice().try_into().map_err(|_| CoreError::Rejected("card device_key"))?,
         locator_secret,
         mailboxes: card.mailboxes,
+        device_addrs,
         direct_only: false,
     })
 }
@@ -396,8 +482,9 @@ fn group_route(c: &ContactRow, signed_group_card: &[u8]) -> Result<Route> {
 #[derive(Debug)]
 pub struct MailboxAccount {
     pub node_id: i64,
-    /// The node's multiaddr, ending in `/p2p/<PeerId>`.
-    pub addr: String,
+    /// The node's multiaddrs, ending in `/p2p/<PeerId>`, in the order to try
+    /// them. At least one.
+    pub addrs: Vec<String>,
     /// Paired and contacts' nodes may be `friends`-scoped (§7.6.4).
     pub kind: NodeKind,
     pub mok: MailboxKey,
@@ -661,6 +748,33 @@ fn send_card_to_contacts(db: &Db<'_>, me: &mut Me) -> Result<()> {
     Ok(())
 }
 
+/// A node moved, so our cards that name it are out of date: queue our card
+/// again to the contacts who may hold one. Returns whether there were any.
+fn resend_cards_naming(db: &Db<'_>, me: &mut Me, node_id: i64) -> Result<bool> {
+    let mut sent = false;
+    for c in db.contacts()? {
+        if c.state != ContactState::Accepted {
+            continue;
+        }
+        // Contacts with an inbox on the node hold a card naming it; so may
+        // those with only our QR card, whose inboxes are bound to nobody.
+        // Their own card (make_card) keeps their inboxes, new address.
+        let bound = db.contact_inboxes(c.id)?;
+        if !(bound.is_empty() || bound.iter().any(|(_, node)| *node == node_id)) {
+            continue;
+        }
+        if db.sending_session(c.id)?.is_none() {
+            // A new session opens with exactly that card.
+            open_outbound(db, me, &c, None, &card_of(&c)?, None)?;
+        } else {
+            let card = me.make_card(db, Some(c.id))?;
+            enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)?;
+        }
+        sent = true;
+    }
+    Ok(sent)
+}
+
 /// Every default node address this install has ever added (P12-a), one
 /// per line, so a default the user removed isn't added back.
 const SEEN_DEFAULTS: &str = "default_nodes_seen";
@@ -692,10 +806,13 @@ const MAX_RETIRED_SECRETS: usize = 8;
 
 /// §6.3: pick a new locator secret, remember the old one until its records
 /// are hidden, and send every accepted contact a card carrying the new one.
+/// Our onion service gets a new address too, at its next start
+/// ([`onion_name`]); the cards with that one follow it.
 /// Returns the new secret; the caller installs it in `me` after commit.
 fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>> {
     let fresh = Zeroizing::new(random::<32>());
     db.set_locator_secret(&fresh)?;
+    db.set_setting(ONION_GENERATION, Some(&(onion_generation(db)? + 1).to_string()))?;
     let mut retired = retired_secrets(db)?;
     retired.push(me.locator_secret.clone());
     let skip = retired.len().saturating_sub(MAX_RETIRED_SECRETS);
@@ -825,6 +942,22 @@ fn decrypt_known(
 pub struct MeshCore {
     pub(crate) inner: Arc<Inner>,
     worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Inner {
+    /// Whether a device is that of a contact we accepted: only they may
+    /// call this phone through Tor. `is_it` tells whether a device key is
+    /// the caller's.
+    pub(crate) fn is_contacts_device(&self, is_it: impl Fn(&[u8; 32]) -> bool) -> bool {
+        let st = self.lock();
+        // Nobody gets in on an error.
+        let contacts = st.store.db().contacts().unwrap_or_default();
+        contacts.iter().filter(|c| c.state == ContactState::Accepted).any(|c| device_key_of(c).is_some_and(|dk| is_it(&dk)))
+    }
+}
+
+fn device_key_of(c: &ContactRow) -> Option<[u8; 32]> {
+    card_of(c).ok()?.device_key.try_into().ok()
 }
 
 impl MeshCore {
@@ -1081,30 +1214,10 @@ impl MeshCore {
                     return Ok::<_, CoreError>((id, true));
                 }
                 let moved = before.is_some_and(|n| n.id == id && (n.addr != addr || n.more_addrs != more));
-                let mut sent = false;
-                if let (true, Some(me)) = (moved, me.as_mut()) {
-                    for c in db.contacts()? {
-                        if c.state != ContactState::Accepted {
-                            continue;
-                        }
-                        // Contacts with an inbox on the helper hold a card
-                        // naming it; so may those with only our QR card,
-                        // whose inboxes are bound to nobody. Their own card
-                        // (make_card) keeps their inboxes, new address.
-                        let bound = db.contact_inboxes(c.id)?;
-                        if !(bound.is_empty() || bound.iter().any(|(_, node)| *node == id)) {
-                            continue;
-                        }
-                        if db.sending_session(c.id)?.is_none() {
-                            // A new session opens with exactly that card.
-                            open_outbound(db, me, &c, None, &card_of(&c)?, None)?;
-                        } else {
-                            let card = me.make_card(db, Some(c.id))?;
-                            enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)?;
-                        }
-                        sent = true;
-                    }
-                }
+                let sent = match me.as_mut() {
+                    Some(me) if moved => resend_cards_naming(db, me, id)?,
+                    _ => false,
+                };
                 Ok::<_, CoreError>((id, sent))
             })?
         };
@@ -1112,6 +1225,77 @@ impl MeshCore {
             self.wake();
         }
         Ok(sent.0)
+    }
+
+    /// This phone hosts an onion service at `addr` (no `/p2p/`), or none
+    /// (docs/TOR_PLAN.md T7). It goes into the cards our contacts get, and
+    /// nobody else's, so they reach this phone on any network with no node
+    /// in between. They get our card again when it changes. Returns whether
+    /// it did.
+    pub fn set_device_onion(&self, addr: Option<&str>) -> Result<bool> {
+        {
+            let mut st = self.inner.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            let changed = store.write(|db| {
+                if db.setting(DEVICE_ONION)?.as_deref() == addr {
+                    return Ok::<_, CoreError>(false);
+                }
+                db.set_setting(DEVICE_ONION, addr)?;
+                send_card_to_contacts(db, me)?;
+                Ok(true)
+            })?;
+            if !changed {
+                return Ok(false);
+            }
+        }
+        self.wake();
+        Ok(true)
+    }
+
+    /// A device connected to us, or we to it. If it is a contact's, send them
+    /// now what waits for them, instead of at its next retry: with no node in
+    /// between, this is how we learn that they are back online. `is_it` tells
+    /// whether a device key is that device's.
+    pub fn device_connected(&self, is_it: impl Fn(&[u8; 32]) -> bool) -> Result<()> {
+        {
+            let st = self.inner.lock();
+            let db = st.store.db();
+            let mut theirs = None;
+            for id in db.contacts_waiting()? {
+                let Some(c) = db.contact(id)? else { continue };
+                if device_key_of(&c).is_some_and(|dk| is_it(&dk)) {
+                    theirs = Some(id);
+                    break;
+                }
+            }
+            let Some(id) = theirs else { return Ok(()) };
+            db.retry_contact_now(id, now_ms())?;
+        }
+        self.wake();
+        self.inner.media_wake.notify_one();
+        Ok(())
+    }
+
+    /// Up to `max` contacts to connect to when we come online, the one we
+    /// wrote with last first: those whose phone has an onion address. They
+    /// may hold mail for us that they couldn't leave anywhere. None once our
+    /// cards name an always-on node, where it would be.
+    pub(crate) fn contacts_to_greet(&self, max: usize) -> Result<Vec<Route>> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let mut out = Vec::new();
+        if pick_mailboxes(db.nodes()?).iter().any(NodeRow::always_on) {
+            return Ok(out);
+        }
+        for id in db.contacts_by_last_message()? {
+            if out.len() >= max {
+                break;
+            }
+            let Some(c) = db.contact(id)? else { continue };
+            out.extend(route_of(&c).ok().filter(|r| !r.device_addrs.is_empty()));
+        }
+        Ok(out)
     }
 
     /// Count one mailbox sync against a node's uptime (§7.6.6).
@@ -1179,8 +1363,9 @@ impl MeshCore {
         let ours = db.nodes()?;
         Ok(offers(&card_of(&c)?)
             .into_iter()
-            .map(|(addr, availability)| {
-                let node_id = ours.iter().find(|n| n.addr == addr).map(|n| n.id);
+            .map(|(mut addrs, availability)| {
+                let addr = addrs.swap_remove(0);
+                let node_id = ours.iter().find(|n| n.addr == addr || same_node(&n.addr, &addr)).map(|n| n.id);
                 OfferedNode { addr, availability, node_id }
             })
             .collect())
@@ -1196,11 +1381,11 @@ impl MeshCore {
             if c.state != ContactState::Accepted {
                 return Err(CoreError::ContactNotAccepted);
             }
-            let (_, availability) = offers(&card_of(&c)?)
+            let (addrs, availability) = offers(&card_of(&c)?)
                 .into_iter()
-                .find(|(a, _)| a == addr)
+                .find(|(a, _)| a[0] == addr)
                 .ok_or(CoreError::Rejected("that node isn't offered by this contact"))?;
-            Ok(db.add_node_with(addr, NodeKind::Contact, availability, now_ms() / 1000)?)
+            take_node(db, contact, &addrs, availability)
         })
     }
 
@@ -1233,29 +1418,33 @@ impl MeshCore {
         let ik: [u8; 32] = card.identity_key.as_slice().try_into().map_err(|_| CoreError::Rejected("identity_key"))?;
         let mut st = self.inner.lock();
         let State { store, me, .. } = &mut *st;
-        let me = me.as_ref().ok_or(CoreError::NoIdentity)?;
+        let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
         if ik == me.ik.public() {
             return Err(CoreError::OwnCard);
         }
         // Their nodes are offered, not taken (P12-c): see `offered_nodes`.
-        // Except with no node at all: without one we can't even send our
-        // card, so we use what they offer (D23). It shows on their contact
-        // info like any other, where the user can stop using it.
-        store.write(|db| {
+        // Except with no node at all: then nobody could leave us a message
+        // while we are offline, so we use what they offer (D23). It shows on
+        // their contact info like any other, where the user can stop using it.
+        let take_nodes = |db: &Db<'_>, contact: ContactId| {
             if db.nodes()?.iter().all(|n| !n.enabled) {
-                let now = now_ms() / 1000;
-                for (addr, availability) in offers(&card).into_iter().take(3) {
-                    db.add_node_with(&addr, NodeKind::Contact, availability, now)?;
+                for (addrs, availability) in offers(&card).into_iter().take(3) {
+                    take_node(db, contact, &addrs, availability)?;
                 }
             }
+            Ok::<_, CoreError>(())
+        };
+        store.write(|db| {
             if let Some(c) = db.contact_by_identity(&ik)? {
                 if c.state == ContactState::Blocked {
                     return Err(CoreError::ContactBlocked);
                 }
                 // A group peer we now meet in person becomes a contact in
                 // place (§5.5.2); its stored group card has no locator secret.
+                take_nodes(db, c.id)?;
                 if card.issued_at > c.card_issued_at || c.state == ContactState::GroupPeer {
                     db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
+                    follow_nodes(db, me, c.id, &card)?;
                 }
                 // Scanning someone whose request is waiting accepts it: owe
                 // the delivery receipts held back until now, as
@@ -1268,14 +1457,16 @@ impl MeshCore {
                 db.set_contact_state(c.id, ContactState::Accepted)?;
                 return Ok(c.id);
             }
-            Ok(db.insert_contact(&NewContact {
+            let id = db.insert_contact(&NewContact {
                 identity_key: ik,
                 display_name: card.display_name.clone(),
                 card: signed.encode_to_vec(),
                 card_issued_at: card.issued_at,
                 state: ContactState::Accepted,
                 added_at: now_ms() / 1000,
-            })?)
+            })?;
+            take_nodes(db, id)?;
+            Ok(id)
         })
     }
 
@@ -1623,7 +1814,7 @@ impl MeshCore {
                         to_delete: db.inboxes_in_state(a.node_id, InboxSync::DeletePending)?,
                         kind: kinds.get(&a.node_id).copied().unwrap_or_default(),
                         node_id: a.node_id,
-                        addr: a.addr,
+                        addrs: a.addrs,
                         mok: MailboxKey::from_secret_bytes(&a.mok_secret),
                         registered: a.registered,
                         push: a.push,
@@ -2018,6 +2209,10 @@ fn handle_payload(
                 // mailbox moved, §7.6.9); keep the newer one. Cards come over
                 // their Olm session in order, so within one second the later wins.
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
+                // Their card counts even if ours can't follow it.
+                if let Err(e) = db.savepoint(|db| follow_nodes(db, me, c.id, &card)) {
+                    tracing::info!(error = %e, contact = c.id, "could not follow a contact's nodes");
+                }
                 events.push(Event::ContactChanged { contact: c.id });
             }
             return Ok(());
@@ -2119,6 +2314,7 @@ mod tests {
     /// §6.3 / R5: blocking a contact rotates our locator secret. The other
     /// contacts get a card with the new one; the blocked one gets nothing,
     /// and the old secret is kept only until its DHT records are hidden.
+    /// Our onion service lets the blocked one in no more, and moves.
     #[tokio::test]
     async fn blocking_rotates_the_locator_secret() {
         let dir = tempfile::tempdir().unwrap();
@@ -2133,8 +2329,15 @@ mod tests {
         assert!(drain(&alice, &carol).iter().all(Result::is_ok));
         let old = ls_of(&alice);
         assert_eq!(card_of(&carol.contact(alice_at_carol).unwrap()).unwrap().locator_secret, old);
+        let lets_in = |c: &MeshCore| {
+            let dk = c.inner.lock().me.as_ref().unwrap().dk.public();
+            alice.inner.is_contacts_device(|known| *known == dk)
+        };
+        let onion = || onion_name(&alice.inner.lock().store.db()).unwrap();
+        assert_eq!((lets_in(&bob), lets_in(&carol), onion()), (true, true, "mesh".into()));
 
         alice.block_contact(bob_at_alice).unwrap();
+        assert_eq!((lets_in(&bob), lets_in(&carol), onion()), (false, true, "mesh-1".into()));
         let new = ls_of(&alice);
         assert_ne!(new, old, "a new locator secret");
         let stored = alice.inner.lock().store.db().identity().unwrap().unwrap().locator_secret;
@@ -2166,6 +2369,7 @@ mod tests {
         dave.send_text(dave_at_dave, "hello?", None).unwrap();
         assert!(drain(&dave, &alice).iter().all(Result::is_ok));
         let dave_at_alice = alice.contacts().unwrap().into_iter().find(|c| c.display_name == "Dave").unwrap().id;
+        assert!(!lets_in(&dave), "not before we accept them");
         alice.block_contact(dave_at_alice).unwrap();
         assert_eq!(ls_of(&alice), new);
     }
@@ -2387,7 +2591,8 @@ mod tests {
         }
     }
 
-    /// §7.6.6: an always-on mailbox first when there is one, then by uptime.
+    /// §7.6.6: an always-on mailbox first when there is one, then our own
+    /// helper, then by uptime.
     #[test]
     fn mailboxes_prefer_always_on_then_uptime() {
         let picked = pick_mailboxes(vec![
@@ -2398,5 +2603,7 @@ mod tests {
             NodeRow { enabled: false, ..node(5, NodeKind::Added, 0, 9, 0) },
         ]);
         assert_eq!(picked.iter().map(|n| n.id).collect::<Vec<_>>(), [4, 1, 3]);
+        let picked = pick_mailboxes(vec![node(1, NodeKind::Contact, 2, 9, 0), node(2, NodeKind::Own, 2, 0, 3)]);
+        assert_eq!(picked.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
     }
 }

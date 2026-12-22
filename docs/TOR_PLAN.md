@@ -36,8 +36,8 @@ is used here only so the helper can be reached.
 - **Peer authentication.** Noise still authenticates the peer over the Tor
   stream, so we don't rely on Tor for that.
 - **Battery.** The helper only runs on the charger (§7.6), so keeping an
-  onion service up there costs nothing that matters. Everyday phones never
-  host one.
+  onion service up there costs nothing that matters. T0–T5 host none on
+  everyday phones; T7 does.
 
 ## Libraries (state as of Dec 2026, to be confirmed in T0)
 
@@ -180,6 +180,35 @@ below. It has not run on a phone yet.
 **Status (2026-12-22): written.** The network test and the phone test have
 not been run yet. See the T5 log below.
 
+### T6: Robust helper
+
+Gaps found when reviewing T0–T5 for the plain case: two phones, no server.
+
+- A phone's own mailbox on a contact's helper is reached only at the
+  helper's direct address. On a blocking network, mail flows one way.
+- When a helper moves, contacts' cards follow, but our own account on it
+  doesn't, and neither do the people who write to us there.
+- Which of two phones' helpers carries the mail depends on who scanned
+  first. It should be one's own.
+
+**Status (2026-12-22): written.** See the T6 and T7 log below. It has not
+run on a phone or against the real Tor network yet.
+
+### T7: App to app, no server at all
+
+- **Each phone hosts its own onion service,** and its address goes into the
+  contact card. Two people install the app, add each other, and write to
+  each other on any network.
+- **Contacts only.** Nobody but an accepted contact can use the address.
+- **No contact code without a node** is no longer true: the address
+  replaces the mailbox in the card.
+- **Not our own Tor network.** One would need relays that somebody runs
+  all the time: servers again, and with few users no cover. The public
+  network needs none of ours.
+
+**Status (2026-12-22): written.** See the T6 and T7 log below. It has not
+run on a phone or against the real Tor network yet.
+
 ## Risks
 
 | Risk | Effect | Mitigation |
@@ -190,6 +219,8 @@ not been run yet. See the T5 log below.
 | APK +10–15 MB | Bigger download | Measure in T0. Per-ABI splits already help |
 | Slow onion connections (seconds, up to minutes under PoW) | Slow first sync | Direct addresses are always tried first. Tor is only the fallback |
 | Inbound abuse through the onion address | Load on the helper | Same allowlist as direct connections, plus a shared inbound cap |
+| Strangers reach a phone through its onion address (T7) | Load, probing | Only accepted contacts get past the handshake. A new address after each block |
+| An onion service on a phone that isn't charging (T7) | Battery, data | Runs only with the app's networking. Can be turned off. Cost not measured: [TBC] |
 
 ## T0 log
 
@@ -338,7 +369,7 @@ How it works, and what differs from the T3 plan above:
 
 How it works, and what differs from the T4 plan above:
 
-- **Two switches, not one.** "Reachable through Tor" (Settings, Help the
+- **Two switches, not one** (changed by T7, see below). "Reachable through Tor" (Settings, Help the
   network) is the planned one for the helper. "Use Tor when needed"
   (Settings, Staying reachable) turns off the T3 fallback for the app's own
   messages and media. Both are on by default, and both are hidden in builds
@@ -376,6 +407,9 @@ How it works, and what differs from the T4 plan above:
   checking whether the helper is online. Before, they lost track of it when
   its IP changed. §11 now lists this. The network can also see that the
   phone uses Tor.
+- **Correction.** T5 said the onion address and the IP addresses are kept
+  apart. They weren't: identify told every caller through Tor our IP
+  addresses. T6 turns identify off on those connections.
 - **CI tests.** The three planned ones came with T1–T3:
 
   | Planned | Test |
@@ -394,6 +428,54 @@ How it works, and what differs from the T4 plan above:
 
 - **Phone test:** docs/P8_DEMO.md, section 5, with a table for the numbers
   T0 needs. There is no P9_DEMO.md, and P8 is where phone nodes are tested.
+
+## T6 and T7 log
+
+How it works is in PROTOCOL.md §6.6, §7.6.9 and §7.6.10. What is worth
+knowing besides:
+
+- **Contacts only** is checked in the swarm (`mesh-net/src/onion_gate.rs`),
+  right after the handshake proves who calls. It asks the contact list each
+  time, so a block counts at once. A photographed QR code gets nobody in.
+- **Both have to add each other.** Until the second scan, a message through
+  Tor is refused and waits. On the same Wi-Fi, or with a node, a one-way
+  add works as before.
+- **It is for reachability first.** The gate is for Tor callers. A phone
+  that is reachable at an IP address is reachable there as before, and
+  someone with its code can send a contact request.
+- **The helper's switch is off by default now.** A helper takes mail from
+  people its owner may not know, so its address can't be contacts-only.
+  With T7 two people don't need it to reach each other. It still helps as a
+  mailbox while the everyday phone is off.
+- **The app's Tor** runs with the app's networking now, not on demand,
+  because an onion service has to be up to be reached.
+- **Same Wi-Fi.** Phones found each other through mDNS before, but nothing
+  dialled what it found, and many Android phones drop multicast without a
+  lock. Both are fixed.
+
+| What | Test |
+|---|---|
+| Two phones, no node at all | `phones_without_any_node` |
+| Only contacts get in, also after a block | `only_allowed_peers_call_through_tor`, `blocking_rotates_the_locator_secret` |
+| Groups never get the address | `groups_never_get_our_phones_address`, `a_device_address_replaces_the_mailbox` |
+| No IP address to callers through Tor | `connections_through_tor_are_left_alone` |
+| A contact's helper moves | `we_follow_a_contacts_node`, `a_contacts_node_moves` |
+| Mail at a helper's second address | `mail_is_fetched_at_a_nodes_second_address` |
+
+CI has no Tor network, so these stand in for it with local addresses. The
+real thing is docs/P8_DEMO.md, section 5.
+
+**Known gaps:**
+
+- Battery and data cost on an everyday phone aren't measured.
+- Both phones have to be online at the same time. Without "Always
+  connected", that means both have Mesh open, or their 15-minute checks
+  overlap.
+- Groups need a node or a helper.
+- Media through Tor is slow: two chunks at a time.
+- Someone with the address can see that the phone is online. Tor's client
+  authorization (Arti calls it restricted discovery) would hide that.
+- After meeting through Tor, two phones don't move to a direct connection.
 
 ## Order and size
 

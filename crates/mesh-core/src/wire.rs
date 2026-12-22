@@ -2,13 +2,15 @@
 //! libp2p.
 //!
 //! 1. A live connection to the contact's DK → `/mesh/msg`.
-//! 2. Locator lookup (cached ≤ 10 min) → dial direct addresses (3 s), then
-//!    relay circuits (DCUtR upgrades in the background) → `/mesh/msg`.
-//!    Skipped for group peers, whose cards carry no locator secret (D10).
+//! 2. Where mDNS found them on this network, else a locator lookup (cached
+//!    ≤ 10 min) → dial direct addresses (3 s), then relay circuits (DCUtR
+//!    upgrades in the background) → `/mesh/msg`. No locator for group peers,
+//!    whose cards carry no locator secret (D10).
 //! 3. Deposit at the first of the contact's mailboxes that accepts, always-on
-//!    ones before intermittent ones (§7.6.6). Onion addresses come after
-//!    every direct one (docs/TOR_PLAN.md).
-//! 4. Otherwise `Unreachable`; the outbox retries with backoff.
+//!    ones before intermittent ones (§7.6.6).
+//! 4. Through Tor (docs/TOR_PLAN.md): the contact's phone at its own onion
+//!    address → `/mesh/msg`, then their mailboxes' onion addresses.
+//! 5. Otherwise `Unreachable`; the outbox retries with backoff.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,21 +25,36 @@ use tokio::time::timeout;
 use crate::transport::{BoxFuture, Delivery, Route, Transport, TransportError};
 
 /// How an envelope actually travelled; finer than [`Delivery`], for the CLI
-/// and tests (BUILD_PLAN P3 checks all three paths).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// and tests (BUILD_PLAN P3 checks the first paths). Best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Path {
     Direct,
+    /// Straight to their phone, through Tor.
+    Tor,
     Relay,
     Mailbox,
+}
+
+impl Path {
+    /// For an envelope their device acknowledged. No node limits what goes
+    /// through Tor, so that counts as direct.
+    fn delivery(self) -> Delivery {
+        match self {
+            Path::Direct | Path::Tor => Delivery::Direct,
+            Path::Relay => Delivery::Relayed,
+            Path::Mailbox => Delivery::Mailbox,
+        }
+    }
 }
 
 /// Which paths to use. All but `tor` are for testing each on its own.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Policy {
-    /// Try mailboxes' onion addresses once every direct address failed. Off
-    /// without a Tor transport to dial them with.
+    /// Try onion addresses once every direct address failed. Off without a
+    /// Tor transport to dial them with.
     pub tor: bool,
-    /// Never dial direct addresses (relay circuits and mailboxes only).
+    /// Never dial the contact's device but through a relay (relay circuits
+    /// and mailboxes only).
     pub force_relay: bool,
     /// Skip steps 1–2: always deposit at a mailbox.
     pub force_mailbox: bool,
@@ -50,11 +67,14 @@ const REQUEST: Duration = Duration::from_secs(15);
 /// A request to an onion address. It may have to start Tor (10–30 s) and
 /// then find the onion service. A dial that takes longer goes on without the
 /// request that asked for it, and the next request uses its connection.
-const ONION_REQUEST: Duration = Duration::from_secs(90);
+pub(crate) const ONION_REQUEST: Duration = Duration::from_secs(90);
 /// After a failed dial, send straight to the mailbox for this long, so a
 /// queue of envelopes to an offline contact doesn't pay the dial timeouts
 /// once per envelope.
 const DIRECT_BACKOFF: Duration = Duration::from_secs(30);
+/// The same after dialling a phone's onion address, which takes longer to
+/// fail. A phone that comes back online connects to us (agent.rs, `greet`).
+const ONION_BACKOFF: Duration = Duration::from_secs(120);
 
 /// How long to wait for an answer from a node at `addr`: `direct`, unless
 /// the way there is through Tor.
@@ -105,7 +125,8 @@ struct Shared {
     policy: Policy,
     locators: Mutex<HashMap<[u8; 32], (Instant, Locator)>>,
     paths: Mutex<HashMap<[u8; 32], Path>>,
-    unreachable: Mutex<HashMap<[u8; 32], Instant>>,
+    unreachable: Failures,
+    onion_unreachable: Failures,
     /// How many [`TorSend`]s there are.
     tor_sends: AtomicUsize,
 }
@@ -129,6 +150,7 @@ impl NetTransport {
                 locators: Mutex::new(HashMap::new()),
                 paths: Mutex::new(HashMap::new()),
                 unreachable: Mutex::new(HashMap::new()),
+                onion_unreachable: Mutex::new(HashMap::new()),
                 tor_sends: AtomicUsize::new(0),
             }),
         }
@@ -158,7 +180,7 @@ impl NetTransport {
 
     /// Connect to a contact's device for `/mesh/chunk` (§8.3 step 1).
     /// `None` under `force_mailbox`, or when they can't be reached.
-    pub(crate) async fn connect(&self, route: &Route) -> Option<(PeerId, bool)> {
+    pub(crate) async fn connect(&self, route: &Route) -> Option<(PeerId, Path)> {
         if self.shared.policy.force_mailbox {
             return None;
         }
@@ -174,7 +196,27 @@ impl NetTransport {
     /// Forget cached locators (the network changed).
     pub fn clear_cache(&self) {
         self.shared.locators.lock().expect("locator lock").clear();
-        self.shared.unreachable.lock().expect("unreachable lock").clear();
+        self.shared.onion_unreachable.lock().expect("failures lock").clear();
+        self.forget_failures();
+    }
+
+    /// Dial every contact again who has something waiting, however recently
+    /// that failed: one of them just turned up on this network.
+    pub(crate) fn forget_failures(&self) {
+        self.shared.unreachable.lock().expect("failures lock").clear();
+    }
+
+    /// Connect to the phone of `route` through Tor, unless we are connected
+    /// to it. Whatever waits on either side goes out over that connection.
+    /// Returns whether there is one.
+    pub(crate) async fn greet(&self, route: &Route) -> bool {
+        let Ok(peer) = peer_id_from_device_key(&route.device_key) else { return false };
+        if self.shared.connected(peer).await.is_some() {
+            return true;
+        }
+        let _tor = TorSend::new(&self.shared.tor_sends);
+        let addrs = self.shared.device_onions(route);
+        !addrs.is_empty() && self.shared.dial_onion(route, addrs).await.is_ok()
     }
 }
 
@@ -193,31 +235,51 @@ impl Transport for NetTransport {
 impl Shared {
     async fn deliver(&self, route: Route, bytes: Vec<u8>) -> Result<(Delivery, Path), TransportError> {
         let envelope = Envelope::decode(bytes.as_slice()).map_err(|_| TransportError::Rejected("bad envelope".into()))?;
-        let _tor = self.may_need_tor(&route).then(|| TorSend::new(&self.tor_sends));
+        let mailboxes = if route.direct_only { Vec::new() } else { by_availability(&route.mailboxes) };
+        let order = dial_order(mailboxes.iter().map(|m| &m.node_addrs), self.policy.tor);
+        let (direct, through_tor) = order.split_at(order.partition_point(|(_, _, addr)| !is_onion(addr)));
+        let device_onions = self.device_onions(&route);
+        let _tor = (!through_tor.is_empty() || !device_onions.is_empty()).then(|| TorSend::new(&self.tor_sends));
+
         let mut why = Vec::new();
+        let mut refused = HashSet::new();
         if !self.policy.force_mailbox {
             match self.direct(&route, &envelope).await {
-                Ok(Path::Relay) => return Ok((Delivery::Relayed, Path::Relay)),
-                Ok(path) => return Ok((Delivery::Direct, path)),
+                Ok(path) => return Ok((path.delivery(), path)),
                 Err(e) => why.push(e),
             }
         }
-        if route.direct_only {
-            return Err(TransportError::Unreachable(why.join("; ")));
+        if let Some(d) = self.deposit(&mailboxes, direct, &bytes, &mut refused, &mut why).await {
+            return Ok((d, Path::Mailbox));
         }
-        match self.mailbox(&route, bytes).await {
-            Ok(false) => Ok((Delivery::Mailbox, Path::Mailbox)),
-            Ok(true) => Ok((Delivery::IntermittentMailbox, Path::Mailbox)),
-            Err(e) => {
-                why.push(e);
-                Err(TransportError::Unreachable(why.join("; ")))
+        if !device_onions.is_empty() {
+            match self.through_tor(&route, device_onions, &envelope).await {
+                Ok(path) => return Ok((path.delivery(), path)),
+                Err(e) => why.push(e),
             }
         }
+        if let Some(d) = self.deposit(&mailboxes, through_tor, &bytes, &mut refused, &mut why).await {
+            return Ok((d, Path::Mailbox));
+        }
+        // They may have connected to us while we tried all that.
+        if !self.policy.force_mailbox
+            && let Ok(peer) = peer_id_from_device_key(&route.device_key)
+            && let Some(path) = self.send_msg(peer, &envelope).await
+        {
+            return Ok((path.delivery(), path));
+        }
+        if !route.direct_only && order.is_empty() {
+            why.push("no mailbox".into());
+        }
+        Err(TransportError::Unreachable(why.join("; ")))
     }
 
-    fn may_need_tor(&self, route: &Route) -> bool {
-        let addrs = dial_order(route.mailboxes.iter().map(|m| &m.node_addrs), self.policy.tor);
-        !route.direct_only && addrs.iter().any(|(_, _, addr)| is_onion(addr))
+    /// The contact's own onion addresses, if we may dial them.
+    fn device_onions(&self, route: &Route) -> Vec<Multiaddr> {
+        if !self.policy.tor || self.policy.force_relay || self.policy.force_mailbox {
+            return Vec::new();
+        }
+        route.device_addrs.iter().filter_map(|a| a.parse().ok()).filter(is_onion).collect()
     }
 
     /// Steps 1 and 2.
@@ -228,54 +290,105 @@ impl Shared {
             && let Some(path) = self.send_msg(card_peer, envelope).await {
                 return Ok(path);
             }
-        if route.locator_secret.is_none() {
-            return Err("not connected, and no locator secret".into());
-        }
-        let backing_off = self
-            .unreachable
-            .lock()
-            .expect("unreachable lock")
-            .get(&ik)
-            .is_some_and(|t| t.elapsed() < DIRECT_BACKOFF);
-        if backing_off {
+        if recently(&self.unreachable, &ik, DIRECT_BACKOFF) {
             return Err("recently unreachable".into());
         }
-        let result = self.dial_and_send(route, envelope).await;
-        let mut unreachable = self.unreachable.lock().expect("unreachable lock");
-        match &result {
-            Ok(_) => unreachable.remove(&ik),
-            Err(_) => unreachable.insert(ik, Instant::now()),
-        };
+        let result = self.dial_and_send(route, card_peer, envelope).await;
+        note(&self.unreachable, ik, result.is_ok());
         result
     }
 
-    /// Step 2: locator lookup, then dial direct and relay addresses.
-    async fn dial_and_send(&self, route: &Route, envelope: &Envelope) -> Result<Path, String> {
-        let peer = self.dial(route).await?;
+    /// Step 2: dial the device, then send.
+    async fn dial_and_send(&self, route: &Route, card_peer: PeerId, envelope: &Envelope) -> Result<Path, String> {
+        let peer = self.dial(route, card_peer).await?;
         self.send_msg(peer, envelope).await.ok_or_else(|| "no ACK".into())
     }
 
-    /// A live connection to the contact's device: an existing one, or one
-    /// dialled from their locator. Returns the peer and whether every
-    /// connection to it is relayed.
-    async fn connect(&self, route: &Route) -> Result<(PeerId, bool), String> {
-        let card_peer = peer_id_from_device_key(&route.device_key).map_err(|e| e.to_string())?;
-        if let Some(relayed) = self.connected(card_peer).await {
-            return Ok((card_peer, relayed));
-        }
-        let peer = self.dial(route).await?;
-        let relayed = self.connected(peer).await.ok_or("connection closed")?;
-        Ok((peer, relayed))
+    /// Step 4: the contact's phone at its onion address. It lets us in once
+    /// they have added us too.
+    async fn through_tor(&self, route: &Route, addrs: Vec<Multiaddr>, envelope: &Envelope) -> Result<Path, String> {
+        let peer = self.dial_onion(route, addrs).await?;
+        self.send_msg(peer, envelope).await.ok_or_else(|| "onion: no ACK".into())
     }
 
-    /// Look up the locator and dial its direct, then relay, addresses.
-    async fn dial(&self, route: &Route) -> Result<PeerId, String> {
+    /// Connect to the contact's phone at its own onion addresses, and return
+    /// its PeerId. That may be a new one: their signed card gives the
+    /// address, and only their phone can answer there. Coming to them is how
+    /// we get the card with their new device key, as we would refuse a
+    /// caller with a key we don't know.
+    async fn dial_onion(&self, route: &Route, addrs: Vec<Multiaddr>) -> Result<PeerId, String> {
+        let ik = route.identity_key;
+        let peer = peer_id_from_device_key(&route.device_key).map_err(|e| e.to_string())?;
+        if recently(&self.onion_unreachable, &ik, ONION_BACKOFF) {
+            return Err("onion: recently unreachable".into());
+        }
+        let dial = async {
+            let mut why = String::from("no address");
+            for addr in addrs {
+                match self.net.dial_owner(addr).await {
+                    Ok(owner) => return Ok(owner),
+                    Err(e) => why = e.to_string(),
+                }
+            }
+            Err(why)
+        };
+        // When both phones come online they dial each other, and either
+        // connection will do.
+        let they_came = async {
+            while self.connected(peer).await.is_none() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let result = tokio::select! {
+            r = timeout(ONION_REQUEST, dial) => match r {
+                Ok(r) => r.map_err(|e| format!("onion: {e}")),
+                Err(_) => Err("onion: timeout".into()),
+            },
+            () = they_came => Ok(peer),
+        };
+        note(&self.onion_unreachable, ik, result.is_ok());
+        result
+    }
+
+    /// A live connection to the contact's device: an existing one, or a new
+    /// one. Returns the peer and how it is connected.
+    async fn connect(&self, route: &Route) -> Result<(PeerId, Path), String> {
+        let card_peer = peer_id_from_device_key(&route.device_key).map_err(|e| e.to_string())?;
+        if let Some(path) = self.connected(card_peer).await {
+            return Ok((card_peer, path));
+        }
+        let peer = match self.dial(route, card_peer).await {
+            Ok(peer) => peer,
+            Err(e) => {
+                let onions = self.device_onions(route);
+                if onions.is_empty() {
+                    return Err(e);
+                }
+                self.dial_onion(route, onions).await.map_err(|onion| format!("{e}; {onion}"))?
+            }
+        };
+        let path = self.connected(peer).await.ok_or("connection closed")?;
+        Ok((peer, path))
+    }
+
+    /// Dial the contact's device: where it is on this network (mDNS), then
+    /// at its locator's direct addresses, then through the relays in there.
+    async fn dial(&self, route: &Route, card_peer: PeerId) -> Result<PeerId, String> {
+        if !self.policy.force_relay {
+            let _ = timeout(DIRECT_DIAL, self.net.dial(card_peer, Vec::new())).await;
+            if self.connected(card_peer).await == Some(Path::Direct) {
+                return Ok(card_peer);
+            }
+        }
+        if route.locator_secret.is_none() {
+            return Err("not connected, and no locator secret".into());
+        }
         let loc = self.locate(route).await.ok_or("no locator")?;
         // The locator is IK-signed, so a rotated DK in it is trustworthy (§6.3).
         let peer = peer_id_from_device_key(&loc.device_key).map_err(|e| e.to_string())?;
         let addrs: Vec<Multiaddr> = loc.addrs.iter().filter_map(|a| a.parse().ok()).collect();
         let (relayed, direct): (Vec<_>, Vec<_>) = addrs.into_iter().partition(is_relayed);
-        if !self.policy.force_relay && !direct.is_empty() && self.connected(peer).await.is_none() {
+        if !self.policy.force_relay && !direct.is_empty() && self.connected(peer).await != Some(Path::Direct) {
             let _ = timeout(DIRECT_DIAL, self.net.dial(peer, direct)).await;
         }
         if self.connected(peer).await.is_none() && !relayed.is_empty() {
@@ -289,19 +402,18 @@ impl Shared {
         Ok(peer)
     }
 
-    /// Some(relayed?) if there is an open connection to `peer`.
-    async fn connected(&self, peer: PeerId) -> Option<bool> {
+    /// The best way we are connected to `peer`, if at all.
+    async fn connected(&self, peer: PeerId) -> Option<Path> {
         let conns = self.net.connections(peer).await.ok()?;
-        if conns.is_empty() {
-            return None;
-        }
-        Some(conns.iter().all(|c| c.relayed))
+        conns.iter().map(|c| if c.relayed { Path::Relay } else if c.tor() { Path::Tor } else { Path::Direct }).min()
     }
 
     async fn send_msg(&self, peer: PeerId, envelope: &Envelope) -> Option<Path> {
-        let relayed = self.connected(peer).await?;
-        match timeout(REQUEST, self.net.send_envelope(peer, Vec::new(), envelope.clone())).await {
-            Ok(Ok(ack)) if ack.ok => Some(if relayed { Path::Relay } else { Path::Direct }),
+        let path = self.connected(peer).await?;
+        // libp2p gives up on its own before this.
+        let patience = if path == Path::Tor { ONION_REQUEST } else { REQUEST };
+        match timeout(patience, self.net.send_envelope(peer, Vec::new(), envelope.clone())).await {
+            Ok(Ok(ack)) if ack.ok => Some(path),
             Ok(Ok(ack)) => {
                 tracing::info!(%peer, error = %ack.error, "peer refused envelope");
                 None
@@ -345,47 +457,74 @@ impl Shared {
         Some(loc)
     }
 
-    /// Step 3: deposit at the first mailbox that accepts, trying always-on
-    /// mailboxes first. Returns whether the one that took it is intermittent.
-    async fn mailbox(&self, route: &Route, bytes: Vec<u8>) -> Result<bool, String> {
-        let mut why = Vec::new();
-        let mut order: Vec<&MailboxRef> = route.mailboxes.iter().collect();
-        order.sort_by_key(|m| match m.availability {
-            availability::ALWAYS_ON => 0,
-            availability::INTERMITTENT => 2,
-            _ => 1,
-        });
-        let mut refused = HashSet::new();
-        for (i, node, addr) in dial_order(order.iter().map(|m| &m.node_addrs), self.policy.tor) {
+    /// Step 3: deposit at the first of `order` that accepts. Its indexes are
+    /// into `mailboxes`; those that refused go into `refused`.
+    async fn deposit(
+        &self,
+        mailboxes: &[&MailboxRef],
+        order: &[(usize, PeerId, Multiaddr)],
+        bytes: &[u8],
+        refused: &mut HashSet<usize>,
+        why: &mut Vec<String>,
+    ) -> Option<Delivery> {
+        for (i, node, addr) in order {
             // It would say the same at its other addresses.
-            if refused.contains(&i) {
+            if refused.contains(i) {
                 continue;
             }
-            let mb = order[i];
+            let mb = mailboxes[*i];
             let req = MailboxRequest {
                 auth: None,
                 op: Some(mailbox_request::Op::Deposit(MbxDeposit {
                     inbox_id: mb.inbox_id.clone(),
-                    envelope: bytes.clone(),
+                    envelope: bytes.to_vec(),
                 })),
             };
-            let patience = request_timeout(&addr, REQUEST);
-            match timeout(patience, self.net.mailbox(node, vec![addr], req)).await {
+            let patience = request_timeout(addr, REQUEST);
+            match timeout(patience, self.net.mailbox(*node, vec![addr.clone()], req)).await {
                 Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => {
-                    return Ok(mb.availability == availability::INTERMITTENT);
+                    return Some(if mb.availability == availability::INTERMITTENT {
+                        Delivery::IntermittentMailbox
+                    } else {
+                        Delivery::Mailbox
+                    });
                 }
                 Ok(Ok(r)) => {
-                    refused.insert(i);
+                    refused.insert(*i);
                     why.push(format!("mailbox: {:?} {}", r.status(), r.error));
                 }
                 Ok(Err(e)) => why.push(format!("mailbox: {e}")),
                 Err(_) => why.push("mailbox: timeout".into()),
             }
         }
-        if why.is_empty() {
-            why.push("no mailbox".into());
-        }
-        Err(why.join("; "))
+        None
+    }
+}
+
+/// Always-on mailboxes first, intermittent ones last (§7.6.6).
+fn by_availability(mailboxes: &[MailboxRef]) -> Vec<&MailboxRef> {
+    let mut order: Vec<&MailboxRef> = mailboxes.iter().collect();
+    order.sort_by_key(|m| match m.availability {
+        availability::ALWAYS_ON => 0,
+        availability::INTERMITTENT => 2,
+        _ => 1,
+    });
+    order
+}
+
+/// Contacts we failed to reach, and when.
+type Failures = Mutex<HashMap<[u8; 32], Instant>>;
+
+fn recently(failures: &Failures, ik: &[u8; 32], within: Duration) -> bool {
+    failures.lock().expect("failures lock").get(ik).is_some_and(|t| t.elapsed() < within)
+}
+
+fn note(failures: &Failures, ik: [u8; 32], reached: bool) {
+    let mut failures = failures.lock().expect("failures lock");
+    if reached {
+        failures.remove(&ik);
+    } else {
+        failures.insert(ik, Instant::now());
     }
 }
 

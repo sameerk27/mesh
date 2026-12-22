@@ -48,12 +48,18 @@ pub(crate) async fn run(inner: Arc<Inner>) {
             }
             let Some(mut route) = inner.route(&head) else { continue };
             route.direct_only = head.held;
+            // One that is held also waits at their helper, so no hurry.
+            let cap = if route.device_addrs.is_empty() || head.held {
+                inner.config.retry_cap
+            } else {
+                inner.config.retry_cap.min(inner.config.retry_cap_onion)
+            };
             in_flight.insert(head.contact_id);
             let inner = inner.clone();
             tasks.spawn(async move {
                 let contact = head.contact_id;
                 let result = inner.transport.send(route, head.envelope.clone()).await;
-                inner.on_send_result(&head, result);
+                inner.on_send_result(&head, result, cap);
                 contact
             });
         }
@@ -76,8 +82,9 @@ pub(crate) async fn run(inner: Arc<Inner>) {
 }
 
 impl Inner {
-    /// Apply a transport result to the outbox and the message status.
-    pub(crate) fn on_send_result(&self, row: &OutboxRow, result: Result<Delivery, TransportError>) {
+    /// Apply a transport result to the outbox and the message status. `cap`
+    /// is the longest to wait before the next try.
+    pub(crate) fn on_send_result(&self, row: &OutboxRow, result: Result<Delivery, TransportError>, cap: Duration) {
         let now = now_ms();
         // A media manifest that didn't go over a direct connection: the
         // recipient may not reach us for the chunks, so copy them to their
@@ -89,7 +96,7 @@ impl Inner {
             Ok(Delivery::Mailbox) => Outcome::Done(DeliveryStatus::Mailbox),
             Ok(Delivery::IntermittentMailbox) => {
                 // §7.6.6: it may sit on an unplugged phone; keep trying directly.
-                let delay = backoff(1, self.config.retry_base, self.config.retry_cap);
+                let delay = backoff(1, self.config.retry_base, cap);
                 Outcome::Held(now + delay.as_millis() as u64)
             }
             Err(TransportError::Rejected(e)) => Outcome::Fail(e),
@@ -98,7 +105,7 @@ impl Inner {
                 if age >= self.config.max_age {
                     Outcome::Fail(format!("expired: {e}"))
                 } else {
-                    let delay = backoff(row.attempts + 1, self.config.retry_base, self.config.retry_cap);
+                    let delay = backoff(row.attempts + 1, self.config.retry_base, cap);
                     Outcome::Retry(now + delay.as_millis() as u64, e)
                 }
             }

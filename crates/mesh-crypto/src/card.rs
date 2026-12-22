@@ -17,6 +17,9 @@ pub const MAX_QR_LEN: usize = 4296;
 const KEY_LEN: usize = 32;
 const MAX_MAILBOXES: usize = 3;
 const MAX_NODE_ADDRS: usize = 8;
+const MAX_DEVICE_ADDRS: usize = 2;
+/// `/onion3/<56 characters>:<port>` is at most 70.
+const MAX_DEVICE_ADDR_LEN: usize = 128;
 
 fn check_len(bytes: &[u8], what: &'static str) -> Result<()> {
     if bytes.len() == KEY_LEN { Ok(()) } else { Err(CryptoError::Malformed(what)) }
@@ -31,11 +34,14 @@ fn validate(card: &ContactCard) -> Result<()> {
 /// A group card (§5.5.2): a contact card with no locator secret.
 pub(crate) fn validate_group_card(card: &ContactCard) -> Result<()> {
     validate_fields(card)?;
-    if card.locator_secret.is_empty() {
-        Ok(())
-    } else {
-        Err(CryptoError::Malformed("group card carries a locator secret"))
+    if !card.locator_secret.is_empty() {
+        return Err(CryptoError::Malformed("group card carries a locator secret"));
     }
+    // That address is for contacts, which not every member is.
+    if !card.device_addrs.is_empty() {
+        return Err(CryptoError::Malformed("group card carries a device address"));
+    }
+    Ok(())
 }
 
 fn validate_fields(card: &ContactCard) -> Result<()> {
@@ -50,8 +56,18 @@ fn validate_fields(card: &ContactCard) -> Result<()> {
     if card.display_name.len() > MAX_DISPLAY_NAME {
         return Err(CryptoError::Malformed("display_name too long"));
     }
-    if card.mailboxes.is_empty() || card.mailboxes.len() > MAX_MAILBOXES {
-        return Err(CryptoError::Malformed("mailboxes must have 1-3 entries"));
+    if card.mailboxes.len() > MAX_MAILBOXES {
+        return Err(CryptoError::Malformed("more than 3 mailboxes"));
+    }
+    // Onion addresses only: an IP address in a card would outlive the
+    // locator, which is how contacts find those (§6.3).
+    if card.device_addrs.len() > MAX_DEVICE_ADDRS
+        || card.device_addrs.iter().any(|a| !a.starts_with("/onion3/") || a.len() > MAX_DEVICE_ADDR_LEN)
+    {
+        return Err(CryptoError::Malformed("device_addrs"));
+    }
+    if card.mailboxes.is_empty() && card.device_addrs.is_empty() {
+        return Err(CryptoError::Malformed("neither a mailbox nor a device address"));
     }
     for mbx in &card.mailboxes {
         check_len(&mbx.inbox_id, "inbox_id")?;
@@ -105,6 +121,8 @@ mod tests {
     use super::*;
     use mesh_proto::MailboxRef;
 
+    const ONION: &str = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001";
+
     fn card_for(ik: &IdentityKey) -> ContactCard {
         ContactCard {
             version: PROTOCOL_VERSION,
@@ -122,6 +140,7 @@ mod tests {
             }],
             issued_at: 1_700_000_000,
             features: 0,
+            device_addrs: vec![],
         }
     }
 
@@ -195,6 +214,9 @@ mod tests {
             })),
             ("inbox", Box::new(|c| c.mailboxes[0].inbox_id.clear())),
             ("addrs", Box::new(|c| c.mailboxes[0].node_addrs.clear())),
+            ("device IP", Box::new(|c| c.device_addrs = vec!["/ip4/203.0.113.7/tcp/4001".into()])),
+            ("long device addr", Box::new(|c| c.device_addrs = vec![format!("/onion3/{}:4001", "a".repeat(200))])),
+            ("3 device addrs", Box::new(|c| c.device_addrs = vec![ONION.into(); 3])),
         ];
         for (name, mutate) in cases {
             let mut c = base.clone();
@@ -211,6 +233,22 @@ mod tests {
         let mut ok = base;
         ok.display_name = "é".repeat(32); // 64 bytes exactly
         assert!(sign_card(&ik, &ok).is_ok());
+    }
+
+    /// docs/TOR_PLAN.md T7: a phone with an onion address of its own needs
+    /// no mailbox, and its code is no longer than one with a mailbox.
+    #[test]
+    fn a_device_address_replaces_the_mailbox() {
+        let ik = IdentityKey::generate();
+        let mut card = card_for(&ik);
+        card.mailboxes.clear();
+        card.device_addrs = vec![ONION.into()];
+        let qr = encode_qr(&sign_card(&ik, &card).unwrap());
+        assert!(qr.len() < 800, "QR too long: {}", qr.len());
+        assert_eq!(decode_qr(&qr).unwrap().1, card);
+
+        card.locator_secret.clear();
+        assert!(validate_group_card(&card).is_err(), "never in a group");
     }
 
     #[test]

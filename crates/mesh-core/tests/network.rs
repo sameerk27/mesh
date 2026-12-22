@@ -51,6 +51,18 @@ async fn start_agent(dir: &FsPath, force_relay: bool, force_mailbox: bool) -> Ag
     Agent::start(store, cfg).await.unwrap()
 }
 
+/// A phone that knows no node. A message it can't deliver waits 30 s.
+async fn phone_without_a_node(dir: &FsPath, name: &str) -> Agent {
+    std::fs::create_dir_all(dir).unwrap();
+    let open = || Store::open(dir.join("mesh.db"), &KEY).unwrap();
+    {
+        let core = MeshCore::open(open(), Arc::new(Offline), Config::default()).unwrap();
+        core.create_identity(name).unwrap();
+        core.shutdown().await;
+    }
+    Agent::start(open(), AgentConfig { net: loopback_net(), ..AgentConfig::default() }).await.unwrap()
+}
+
 /// Retry `f` until it is true or ~20 s pass.
 async fn eventually<F, Fut>(what: &str, mut f: F)
 where
@@ -109,6 +121,63 @@ async fn send_and_check(from: &Agent, to: ContactId, text: &str, rx: &mut broadc
         assert_eq!(next_text(rx).await, text);
     }
     path
+}
+
+/// docs/TOR_PLAN.md T7: app to app, with no node anywhere. What waits for a
+/// contact goes out when they connect to us, and a contact found on our own
+/// network needs nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phones_without_any_node() {
+    // CI has no Tor: the addresses only have to be in the codes.
+    let onion = |c: char| format!("/onion3/{}:4001", c.to_string().repeat(56));
+    let dir = tempfile::tempdir().unwrap();
+    let alice = phone_without_a_node(&dir.path().join("alice"), "Alice").await;
+    let bob = phone_without_a_node(&dir.path().join("bob"), "Bob").await;
+    let carol = phone_without_a_node(&dir.path().join("carol"), "Carol").await;
+    assert!(alice.core().my_contact_card_qr().is_err(), "no way to reach her: no code");
+    for (agent, c) in [(&alice, 'a'), (&bob, 'b'), (&carol, 'c')] {
+        assert!(agent.core().set_device_onion(Some(&onion(c))).unwrap());
+    }
+    let mut alice_rx = alice.core().subscribe();
+
+    // Bob doesn't know where Alice is, until she connects to him.
+    let (bob_id, alice_at_bob) = introduce(&alice, &bob).await;
+    bob.core().send_text(alice_at_bob, "anyone home?", None).unwrap();
+    assert!(!bob.wait_outbox_empty(Duration::from_secs(2)).await, "nowhere to send it");
+    let addr_of = |a: &Agent| {
+        let net = a.net().clone();
+        async move { net.addresses().await.unwrap().listen.into_iter().next().expect("listening") }
+    };
+    alice.net().dial(bob.peer_id(), vec![addr_of(&bob).await]).await.unwrap();
+    assert_eq!(timeout(Duration::from_secs(20), next_text(&mut alice_rx)).await.expect("before Bob's next retry"), "anyone home?");
+    let mut bob_rx = bob.core().subscribe();
+    assert_eq!(send_and_check(&alice, bob_id, "just back", &mut bob_rx).await, Path::Direct);
+
+    // Carol finds Alice as mDNS would.
+    carol.net().add_peer_address(alice.peer_id(), addr_of(&alice).await).await.unwrap();
+    let (_, alice_at_carol) = introduce(&alice, &carol).await;
+    assert_eq!(send_and_check(&carol, alice_at_carol, "same Wi-Fi", &mut alice_rx).await, Path::Direct);
+    for a in [alice, bob, carol] {
+        a.shutdown().await;
+    }
+}
+
+/// docs/TOR_PLAN.md T6: our mail is on a node whose first address is dead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_is_fetched_at_a_nodes_second_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(&dir.path().join("node"));
+    let live = node.addrs().await.into_iter().next().expect("node is listening");
+    let dead = format!("/ip4/127.0.0.1/tcp/9/p2p/{}", mesh_net::peer_of(&live).unwrap());
+    let alice = phone_without_a_node(&dir.path().join("alice"), "Alice").await;
+    alice.core().set_own_node(&[dead.as_str(), live.to_string().as_str()]).unwrap();
+    alice.core().my_contact_card_qr().unwrap(); // makes our account there
+    eventually("the account is registered", || async {
+        alice.sync_mailboxes().await.unwrap();
+        alice.core().mailbox_accounts().unwrap()[0].registered
+    })
+    .await;
+    alice.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

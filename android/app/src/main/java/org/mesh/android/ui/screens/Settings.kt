@@ -170,8 +170,8 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             if (hasTor) {
                 Toggle(
                     "Use Tor when needed",
-                    "When a contact's helper phone can't be reached directly, Mesh connects to it through Tor. " +
-                        "Slower, and uses some extra data.",
+                    "When there is no direct way, you and your contacts reach each other through Tor, with no Mesh server in between. " +
+                        "Only contacts you added can reach this phone that way. Slower, and uses extra data and battery.",
                     torDialing,
                 ) { repo.setTorDialing(it) }
                 HorizontalDivider(color = Mesh.LineSoft)

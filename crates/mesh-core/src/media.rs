@@ -357,8 +357,8 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().media_retry_later(id, progressed, at_ms, error)?)
     }
 
-    /// Our mailbox account (node address, MOK seed) for one of our inboxes.
-    pub(crate) fn account_for_inbox(&self, inbox_id: &[u8]) -> Result<Option<(String, [u8; 32])>> {
+    /// Our mailbox account (node addresses, MOK seed) for one of our inboxes.
+    pub(crate) fn account_for_inbox(&self, inbox_id: &[u8]) -> Result<Option<(Vec<String>, [u8; 32])>> {
         Ok(self.inner.lock().store.db().account_for_inbox(inbox_id)?)
     }
 

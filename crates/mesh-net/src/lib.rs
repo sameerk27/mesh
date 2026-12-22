@@ -10,12 +10,14 @@ pub mod codec;
 mod config;
 pub mod mailbox;
 mod net;
+mod onion_gate;
 mod tor;
 mod transport;
 mod unadvertised;
 
 pub use caller::{Caller, is_onion};
-pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role, TorConfig};
+pub use config::{ConnLimits, NetConfig, ONION_NAME, Reachability, RelayGate, RelayLimits, Role, TorConfig};
+pub use onion_gate::OnionGate;
 pub use tor::{TorState, TorStatus};
 
 /// Whether this build can use [`TorConfig`] (mesh-net's `tor` feature).

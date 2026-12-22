@@ -20,6 +20,7 @@ use mesh_proto::{
 
 use crate::codec::ProtoCodec;
 use crate::config::{NetConfig, Role};
+use crate::onion_gate::Doorkeeper;
 use crate::unadvertised::Unadvertised;
 
 pub type MsgBehaviour = request_response::Behaviour<ProtoCodec<Envelope, MsgAck>>;
@@ -32,6 +33,8 @@ pub type AdminBehaviour = request_response::Behaviour<ProtoCodec<AdminRequest, A
 pub struct Behaviour {
     // First, so it can deny a connection before any other behaviour sets one up.
     pub limits: connection_limits::Behaviour,
+    // Next, for the same reason.
+    pub onion_gate: Doorkeeper,
     pub relay_client: relay::client::Behaviour,
     pub relay: Toggle<relay::Behaviour>,
     pub autonat_client: Toggle<autonat::v2::client::Behaviour>,
@@ -123,6 +126,7 @@ impl Behaviour {
             .with_max_established_per_peer(l.max_per_peer);
         Ok(Self {
             limits: connection_limits::Behaviour::new(limits),
+            onion_gate: Doorkeeper(cfg.onion_gate.clone()),
             relay_client,
             relay: relay.into(),
             autonat_client: cfg.autonat.then(autonat::v2::client::Behaviour::default).into(),
@@ -130,7 +134,7 @@ impl Behaviour {
             dcutr: (cfg.dcutr && !node).then(|| dcutr::Behaviour::new(peer_id)).into(),
             mdns: mdns.into(),
             upnp: cfg.upnp.then(upnp::tokio::Behaviour::default).into(),
-            identify: Unadvertised(identify),
+            identify: Unadvertised::new(identify),
             ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(30))),
             kad,
             msg: rr(protocols::MSG, client_side.clone(), cfg),

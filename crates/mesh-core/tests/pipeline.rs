@@ -613,6 +613,79 @@ async fn contacts_learn_our_helpers_onion_address() {
     bob.stop().await;
 }
 
+/// docs/TOR_PLAN.md T7: two fresh phones and no node. Their codes carry the
+/// phones' own onion addresses, and contacts learn a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phones_own_addresses_replace_a_node() {
+    use mesh_proto::{ContactCard, Message, SignedContactCard};
+    let onion = |c: char| format!("/onion3/{}:4001", c.to_string().repeat(56));
+    let net = FakeNet::new(78, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    for (p, c) in [(&alice, 'a'), (&bob, 'b')] {
+        for n in p.core.nodes().unwrap() {
+            p.core.remove_node(n.id).unwrap();
+        }
+        assert!(matches!(p.core.my_contact_card_qr(), Err(CoreError::NoMailboxNode)));
+        assert!(p.core.set_device_onion(Some(&onion(c))).unwrap());
+        assert!(!p.core.set_device_onion(Some(&onion(c))).unwrap(), "nothing new");
+    }
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    let card_at_bob = || {
+        let row = bob.core.contact(alice_id).unwrap();
+        ContactCard::decode(SignedContactCard::decode(row.card.as_slice()).unwrap().card.as_slice()).unwrap()
+    };
+    assert_eq!((card_at_bob().mailboxes.len(), card_at_bob().device_addrs), (0, vec![onion('a')]));
+    alice.core.send_text(bob_id, "no servers", None).unwrap();
+    until("Bob got it", 10, || texts(&bob.core, alice_id, false) == ["no servers"]).await;
+
+    assert!(alice.core.set_device_onion(Some(&onion('d'))).unwrap());
+    until("Bob has her new address", 10, || card_at_bob().device_addrs == [onion('d')]).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// docs/TOR_PLAN.md T6: Bob keeps his mail on Alice's helper. When it moves,
+/// her card tells him, he follows, and his own card tells her.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn we_follow_a_contacts_node() {
+    use mesh_proto::{ContactCard, Message, SignedContactCard};
+    const HELPER: &str = "p2p/12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa";
+    let old = format!("/ip4/172.16.2.102/tcp/4001/{HELPER}");
+    let new = format!("/ip4/192.168.1.50/tcp/4001/{HELPER}");
+    let onion = format!("/onion3/{}:4001/{HELPER}", "a".repeat(56));
+    let net = FakeNet::new(79, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    alice.core.set_own_node(&[old.as_str(), onion.as_str()]).unwrap();
+    for p in [&alice, &bob] {
+        for n in p.core.nodes().unwrap().into_iter().filter(|n| n.kind != NodeKind::Own) {
+            p.core.remove_node(n.id).unwrap();
+        }
+    }
+    let (bob_id, _) = pair(&alice, &bob);
+    let bobs_node = || {
+        let nodes = bob.core.nodes().unwrap();
+        assert_eq!((nodes.len(), nodes[0].kind), (1, NodeKind::Contact));
+        (nodes[0].id, nodes[0].addrs())
+    };
+    let (id, addrs) = bobs_node();
+    assert_eq!(addrs, [old, onion.clone()], "every address, not just the first");
+
+    alice.core.set_own_node(&[new.as_str(), onion.as_str()]).unwrap();
+    let moved = vec![new, onion];
+    until("Bob follows", 10, || bobs_node() == (id, moved.clone())).await;
+    until("Alice writes to Bob there", 10, || {
+        let row = alice.core.contact(bob_id).unwrap();
+        let signed = SignedContactCard::decode(row.card.as_slice()).unwrap();
+        let card = ContactCard::decode(signed.card.as_slice()).unwrap();
+        card.mailboxes.iter().any(|m| m.node_addrs == moved)
+    })
+    .await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// P11-d: a failed message can be sent again, and arrives once.
 #[tokio::test]
 async fn a_failed_message_is_sent_again_and_arrives_once() {

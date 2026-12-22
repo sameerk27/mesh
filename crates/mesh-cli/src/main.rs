@@ -142,7 +142,12 @@ async fn online(cli: &Cli) -> Res<Agent> {
         ];
     }
     if cli.tor {
-        net.tor = Some(TorConfig { dir: cli.data.join("tor"), onion_port: None, on_demand: false });
+        net.tor = Some(TorConfig {
+            dir: cli.data.join("tor"),
+            onion_port: None,
+            onion_name: mesh_net::ONION_NAME.into(),
+            on_demand: false,
+        });
     }
     let cfg = AgentConfig {
         net,

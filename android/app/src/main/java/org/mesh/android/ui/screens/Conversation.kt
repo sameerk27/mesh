@@ -319,6 +319,7 @@ private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
     if (c == null) return
     val route = when (path) {
         DeliveryPath.DIRECT -> "direct connection"
+        DeliveryPath.TOR -> "through Tor"
         DeliveryPath.RELAY -> "via relay"
         DeliveryPath.MAILBOX -> "via mailbox"
         null -> null
