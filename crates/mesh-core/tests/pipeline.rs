@@ -663,7 +663,8 @@ async fn we_follow_a_contacts_node() {
             p.core.remove_node(n.id).unwrap();
         }
     }
-    let (bob_id, _) = pair(&alice, &bob);
+    // Bob scans first: he has a code only once he has her helper.
+    let (_, bob_id) = pair(&bob, &alice);
     let bobs_node = || {
         let nodes = bob.core.nodes().unwrap();
         assert_eq!((nodes.len(), nodes[0].kind), (1, NodeKind::Contact));
