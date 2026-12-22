@@ -153,6 +153,9 @@ below. It has not run against the real Tor network yet.
     this network".
 - **Data use.** Show Tor's data use next to the mailbox size.
 
+**Status (2026-12-22): written, ahead of the T0 decision.** See the T4 log
+below. It has not run on a phone yet.
+
 ### T5: Docs and tests
 
 - **PROTOCOL.md.**
@@ -327,8 +330,38 @@ How it works, and what differs from the T3 plan above:
   copy of the network directory. Sharing one would save data and memory.
 - Only the order, the timeouts and the pause have tests. The way from a
   failed direct dial to a delivery through Tor needs the phone test.
-- There is no switch for it yet: a build with the `tor` feature always has
-  the fallback on. T4 only plans a switch for hosting.
+
+## T4 log
+
+How it works, and what differs from the T4 plan above:
+
+- **Two switches, not one.** "Reachable through Tor" (Settings, Help the
+  network) is the planned one for the helper. "Use Tor when needed"
+  (Settings, Staying reachable) turns off the T3 fallback for the app's own
+  messages and media. Both are on by default, and both are hidden in builds
+  without the `tor` feature.
+- **Switching the helper's Tor** restarts the helper, with the same key and
+  address. Contacts get the card again without the onion address, or with it.
+- **Status line.** "Reachable through Tor" appears once Arti says the
+  published service can be reached, not when it is launched. "Tor
+  unavailable on this network" appears when Arti reports that it is blocked:
+  after a minute and six failed connections at the earliest. It is Arti's
+  best guess, not a certainty.
+- **One more state.** If Tor can't start on the phone at all, the line says
+  so instead of blaming the network.
+- **Data use** counts the TCP connections to Tor relays, both ways, since
+  the helper started. Arti has no such counter, so ours sits under it. IP
+  and TCP headers are not included. The line also gives the time, so it
+  answers T0's "data per hour" question.
+- **Restarting.** Arti locks the onion service's files, and the old helper
+  lets go of them in the background. The new one waits for that, up to 2
+  seconds.
+
+**Still open:**
+
+- Data use covers the helper only, not the app's own Tor client.
+- Arti remembers that it once connected. If the network starts to block Tor
+  later, the line can go back to "starting Tor…" instead of "unavailable".
 
 ## Order and size
 

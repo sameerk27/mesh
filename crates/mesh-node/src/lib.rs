@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
-use mesh_net::{Addresses, Caller, Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, peer_of};
+use mesh_net::{Addresses, Caller, Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, TorStatus, peer_of};
 use mesh_proto::{ChunkResponse, MbxStatus, MsgAck, NodePairing, NodeScope, NodeStats};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -254,6 +254,12 @@ impl RunningNode {
         let Ok(a) = self.net.addresses().await else { return Vec::new() };
         let with_peer = |m: Multiaddr| if peer_of(&m).is_some() { m } else { m.with(Protocol::P2p(self.peer_id)) };
         card_addrs(&a).into_iter().map(with_peer).collect()
+    }
+
+    /// How this node's onion service is doing; `None` if it wasn't asked to
+    /// host one.
+    pub async fn tor(&self) -> Option<TorStatus> {
+        self.net.addresses().await.ok()?.tor
     }
 
     /// Whether others can dial this node (§7.6.3).

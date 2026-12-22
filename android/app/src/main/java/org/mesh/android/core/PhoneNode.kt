@@ -34,7 +34,6 @@ import kotlinx.coroutines.withContext
 import org.mesh.android.MainActivity
 import org.mesh.android.MeshApp
 import org.mesh.android.R
-import org.mesh.ffi.NodeMode
 
 /** What this phone does for the network (PROTOCOL.md §7.6.1). */
 enum class NodeRole {
@@ -232,6 +231,9 @@ object Helper {
     /** Mobile data was allowed or not: queue again with the new network rule. */
     fun networkRuleChanged(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
 
+    /** Tor was switched on or off for the helper: run it again that way. */
+    fun torChanged(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
+
     /** The charger was just connected: check now, replacing a delayed recheck. */
     fun powerConnected(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
 
@@ -274,7 +276,7 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
         val locks = Locks(applicationContext, "helper")
         locks.acquire()
         return try {
-            repo.startNode(NodeMode.Helper, owner = this@HelperNodeWorker)
+            repo.startNode(repo.helperMode(), owner = this@HelperNodeWorker)
             // Run until unplugged (losing the allowed network cancels us instead), then
             // queue the next check before stopping.
             while (Helper.pluggedIn(applicationContext)) delay(UNPLUG_POLL_MS)

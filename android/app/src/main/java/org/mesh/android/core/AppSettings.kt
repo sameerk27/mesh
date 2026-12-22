@@ -58,6 +58,24 @@ class AppSettings(context: Context) {
         _helperMobileData.value = on
     }
 
+    private val _helperTor = MutableStateFlow(prefs.getBoolean(HELPER_TOR, true))
+    /** Contacts can also reach the helper through Tor (docs/TOR_PLAN.md). */
+    val helperTor: StateFlow<Boolean> = _helperTor.asStateFlow()
+
+    fun setHelperTor(on: Boolean) {
+        prefs.edit().putBoolean(HELPER_TOR, on).apply()
+        _helperTor.value = on
+    }
+
+    private val _torDialing = MutableStateFlow(prefs.getBoolean(TOR_DIALING, true))
+    /** Reach contacts' helpers through Tor when no direct address works. */
+    val torDialing: StateFlow<Boolean> = _torDialing.asStateFlow()
+
+    fun setTorDialing(on: Boolean) {
+        prefs.edit().putBoolean(TOR_DIALING, on).apply()
+        _torDialing.value = on
+    }
+
     /** Helper mode was suggested once after onboarding (decision D5). */
     var helperOffered: Boolean
         get() = prefs.getBoolean(HELPER_OFFERED, false)
@@ -98,5 +116,7 @@ class AppSettings(context: Context) {
         const val DEDICATED_STORAGE = "dedicated_storage_mib"
         const val HELPER_OFFERED = "helper_offered"
         const val HELPER_MOBILE_DATA = "helper_mobile_data"
+        const val HELPER_TOR = "helper_tor"
+        const val TOR_DIALING = "tor_dialing"
     }
 }

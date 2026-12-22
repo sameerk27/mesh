@@ -85,7 +85,10 @@ class MeshRepository(context: Context) : EventListener {
             // The bindings copied it into Rust; don't leave it on the heap (R15).
             key.fill(0)
         }
-    }.also { c -> _me.value = runCatching { c.me() }.getOrNull() }
+    }.also { c ->
+        c.setTorDialing(settings.torDialing.value)
+        _me.value = runCatching { c.me() }.getOrNull()
+    }
 
     val me: StateFlow<MyIdentity?> = _me.asStateFlow()
 
@@ -394,6 +397,8 @@ class MeshRepository(context: Context) : EventListener {
     /** Dedicated mode with the storage chosen at setup. */
     fun dedicatedMode(): NodeMode = NodeMode.Dedicated(settings.dedicatedStorageMib.toULong())
 
+    fun helperMode(): NodeMode = NodeMode.Helper(tor = settings.helperTor.value)
+
     /** Start (or switch) the node on this phone. Calls are serialised. */
     /** Who started the running node (a worker or service); guarded by [nodeLock]. */
     private var nodeOwner: Any? = null
@@ -441,6 +446,19 @@ class MeshRepository(context: Context) : EventListener {
         if (settings.helperMobileData.value == on) return
         settings.setHelperMobileData(on)
         if (settings.nodeRole.value == NodeRole.HELPER) Helper.networkRuleChanged(app)
+    }
+
+    /** Let contacts reach the helper through Tor too, or only directly. */
+    fun setHelperTor(on: Boolean) {
+        if (settings.helperTor.value == on) return
+        settings.setHelperTor(on)
+        if (settings.nodeRole.value == NodeRole.HELPER) Helper.torChanged(app)
+    }
+
+    /** Reach contacts' helpers through Tor when nothing else works, or never. */
+    fun setTorDialing(on: Boolean) {
+        settings.setTorDialing(on)
+        client.setTorDialing(on)
     }
 
     /** First launch on a spare phone: be a dedicated node (§7.6.5). */

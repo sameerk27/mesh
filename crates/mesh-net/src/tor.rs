@@ -17,16 +17,52 @@ use {crate::TorConfig, libp2p::identity};
 pub(crate) type Optional = OptionalTransport<Boxed<(PeerId, StreamMuxerBox)>>;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The Tor transport, or none when `cfg` is `None`, and the address of the
-/// onion service it hosts, if any, for the swarm to listen on.
+/// Whether contacts can come in through our onion service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorState {
+    /// Connecting to the Tor network, or publishing the service there.
+    Starting,
+    Reachable,
+    /// Tor runs but gets nowhere: the network most likely blocks it.
+    Unavailable,
+    /// Tor could not start on this device, or the service stopped.
+    Failed,
+}
+
+/// Our onion service, for the owner's status screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TorStatus {
+    pub state: TorState,
+    /// Sent and received on the connections to the Tor network since it
+    /// started, Tor's own upkeep included.
+    pub bytes: u64,
+}
+
+/// Reads the current [`TorStatus`].
+pub(crate) type Monitor = Box<dyn Fn() -> TorStatus + Send>;
+
+/// Tor, as the swarm needs it.
+pub(crate) struct Tor {
+    /// None without a [`crate::TorConfig`], or when Tor failed to start.
+    pub transport: Optional,
+    /// The address of the onion service we host, if any, to listen on.
+    pub onion: Option<Multiaddr>,
+    /// Set when an onion service was asked for, even if it failed.
+    pub monitor: Option<Monitor>,
+}
+
+impl Tor {
+    fn none() -> Self {
+        Self { transport: OptionalTransport::none(), onion: None, monitor: None }
+    }
+}
+
+/// The Tor transport and onion service `cfg` asks for.
 #[cfg(not(feature = "tor"))]
-pub(crate) fn transport(
-    _key: &identity::Keypair,
-    cfg: Option<&TorConfig>,
-) -> Result<(Optional, Option<Multiaddr>), BoxError> {
+pub(crate) fn transport(_key: &identity::Keypair, cfg: Option<&TorConfig>) -> Result<Tor, BoxError> {
     match cfg {
         Some(_) => Err("this build has no Tor support (mesh-net feature `tor`)".into()),
-        None => Ok((OptionalTransport::none(), None)),
+        None => Ok(Tor::none()),
     }
 }
 
@@ -116,15 +152,125 @@ async fn doze_when_idle(
     }
 }
 
+/// Adds up what passes through the TCP connections Arti opens. Arti keeps no
+/// such count itself, and Android's covers the whole app.
+#[cfg(feature = "tor")]
+mod counted {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll, ready};
+
+    use futures::{AsyncRead, AsyncWrite, Stream, StreamExt};
+    use tor_rtcompat::{NetStreamListener, NetStreamProvider, StreamOps};
+
+    /// A network provider whose connections add to `bytes`, or one of its
+    /// listeners or connections.
+    #[derive(Clone)]
+    pub(super) struct Counted<T> {
+        pub inner: T,
+        pub bytes: Arc<AtomicU64>,
+    }
+
+    impl<T> Counted<T> {
+        fn wrap<U>(&self, inner: U) -> Counted<U> {
+            Counted { inner, bytes: self.bytes.clone() }
+        }
+
+        fn add(&self, n: usize) {
+            self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<R: NetStreamProvider> NetStreamProvider for Counted<R> {
+        type Stream = Counted<R::Stream>;
+        type Listener = Counted<R::Listener>;
+        type ConnectOptions = R::ConnectOptions;
+        type ListenOptions = R::ListenOptions;
+
+        async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
+            Ok(self.wrap(self.inner.connect(addr, options).await?))
+        }
+
+        async fn listen(&self, addr: &SocketAddr, options: &Self::ListenOptions) -> io::Result<Self::Listener> {
+            Ok(self.wrap(self.inner.listen(addr, options).await?))
+        }
+    }
+
+    impl<L: NetStreamListener> NetStreamListener for Counted<L> {
+        type Stream = Counted<L::Stream>;
+        type Incoming = Counted<L::Incoming>;
+
+        fn incoming(self) -> Self::Incoming {
+            Counted { inner: self.inner.incoming(), bytes: self.bytes }
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.local_addr()
+        }
+    }
+
+    /// A listener's incoming connections.
+    impl<I, S> Stream for Counted<I>
+    where
+        I: Stream<Item = io::Result<(S, SocketAddr)>> + Unpin,
+    {
+        type Item = io::Result<(Counted<S>, SocketAddr)>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let next = ready!(self.inner.poll_next_unpin(cx));
+            Poll::Ready(next.map(|r| r.map(|(stream, from)| (self.wrap(stream), from))))
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let n = ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
+            self.add(n);
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+            self.add(n);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_close(cx)
+        }
+    }
+
+    impl<S: StreamOps> StreamOps for Counted<S> {
+        fn set_tcp_notsent_lowat(&self, notsent_lowat: u32) -> io::Result<()> {
+            self.inner.set_tcp_notsent_lowat(notsent_lowat)
+        }
+
+        fn new_handle(&self) -> Box<dyn StreamOps + Send + Unpin> {
+            self.inner.new_handle()
+        }
+    }
+}
+
 #[cfg(feature = "tor")]
 mod imp {
     use std::pin::Pin;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Weak};
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     use arti_client::config::TorClientConfigBuilder;
-    use arti_client::{DataStream, DormantMode, TorAddr, TorClient};
+    use arti_client::{DataStream, DormantMode, ErrorKind, HasKind, TorAddr, TorClient};
     use futures::future::BoxFuture;
     use futures::stream::BoxStream;
     use futures::{AsyncRead, AsyncWrite, StreamExt};
@@ -139,12 +285,17 @@ mod imp {
     use tokio::task::JoinSet;
     use tor_cell::relaycell::msg::Connected;
     use tor_hsservice::config::OnionServiceConfigBuilder;
-    use tor_hsservice::status::OnionServiceStatus;
+    use tor_hsservice::status::{OnionServiceStatus, State};
     use tor_hsservice::{RunningOnionService, StreamRequest, handle_rend_requests};
-    use tor_rtcompat::tokio::TokioRustlsRuntime;
+    use tor_rtcompat::tokio::TokioRustlsRuntime as Tokio;
+    use tor_rtcompat::{CompoundRuntime, RuntimeSubstExt};
 
-    use super::{BoxError, InUse, Optional, Uses, doze_when_idle, onion_multiaddr, onion_target};
+    use super::counted::Counted;
+    use super::{BoxError, InUse, Monitor, Tor, TorState, TorStatus, Uses, doze_when_idle, onion_multiaddr, onion_target};
     use crate::TorConfig;
+
+    /// Tokio, with the TCP connections counted.
+    type Runtime = CompoundRuntime<Tokio, Tokio, Tokio, Counted<Tokio>, Tokio, Tokio, Tokio>;
 
     /// Dial and handshake through Tor. This can take minutes while the
     /// service asks for proof of work (eigenwallet/core#1190).
@@ -160,21 +311,38 @@ mod imp {
     /// The onion service's name in Arti's keystore: its key, and so its
     /// address, persists under this name in `TorConfig::dir`.
     const NICKNAME: &str = "mesh";
+    /// How often, and how far apart, to try for the service's files while
+    /// the node before us still holds them.
+    const LOCK_TRIES: u32 = 20;
+    const LOCK_RETRY: Duration = Duration::from_millis(100);
 
-    pub(crate) fn transport(
-        key: &identity::Keypair,
-        cfg: Option<&TorConfig>,
-    ) -> Result<(Optional, Option<Multiaddr>), BoxError> {
-        let Some(cfg) = cfg else { return Ok((OptionalTransport::none(), None)) };
+    pub(crate) fn transport(key: &identity::Keypair, cfg: Option<&TorConfig>) -> Result<Tor, BoxError> {
+        let Some(cfg) = cfg else { return Ok(Tor::none()) };
         // Tor only adds a way in. Without it the direct addresses still work.
         Ok(start(key, cfg).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "Tor failed to start; running without it");
-            (OptionalTransport::none(), None)
+            let failed: Monitor = Box::new(|| TorStatus { state: TorState::Failed, bytes: 0 });
+            Tor { monitor: cfg.onion_port.map(|_| failed), ..Tor::none() }
         }))
     }
 
-    fn start(key: &identity::Keypair, cfg: &TorConfig) -> Result<(Optional, Option<Multiaddr>), BoxError> {
-        let runtime = TokioRustlsRuntime::current()?;
+    /// What the service's state means to its owner. Arti's word that it is
+    /// reachable wins over its guess that the network is blocked: that guess
+    /// is about connecting, and can outlive the problem.
+    pub(super) fn tor_state(service: State, blocked: bool) -> TorState {
+        if service.is_fully_reachable() {
+            TorState::Reachable
+        } else if blocked || matches!(service, State::Broken) {
+            TorState::Unavailable
+        } else {
+            TorState::Starting
+        }
+    }
+
+    fn start(key: &identity::Keypair, cfg: &TorConfig) -> Result<Tor, BoxError> {
+        let rt = Tokio::current()?;
+        let bytes = Arc::new(AtomicU64::new(0));
+        let runtime = rt.with_tcp_provider(Counted { inner: rt.clone(), bytes: bytes.clone() });
         // Mutated only on Android, below.
         #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut builder = TorClientConfigBuilder::from_directories(cfg.dir.join("state"), cfg.dir.join("cache"));
@@ -212,6 +380,7 @@ mod imp {
                 .inspect_err(|e| tracing::warn!(error = %e, "can't host an onion service; only dialling through Tor"))
                 .ok()
         });
+        let monitor = cfg.onion_port.map(|_| tor.monitor(bytes));
         let upgraded = tor
             .upgrade(Version::V1)
             .authenticate(noise::Config::new(key)?)
@@ -219,7 +388,7 @@ mod imp {
             .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
         let timed = TransportTimeout::with_ingoing_timeout(upgraded, ACCEPT_TIMEOUT);
         let timed = TransportTimeout::with_outgoing_timeout(timed, DIAL_TIMEOUT);
-        Ok((OptionalTransport::some(timed.boxed()), onion))
+        Ok(Tor { transport: OptionalTransport::some(timed.boxed()), onion, monitor })
     }
 
     /// A failed Tor dial or accept.
@@ -234,7 +403,7 @@ mod imp {
     /// The onion service, launched but not yet listened on, or listened on.
     struct Hosted {
         /// Dropping it stops the service.
-        _service: Arc<RunningOnionService>,
+        service: Arc<RunningOnionService>,
         addr: Multiaddr,
         requests: BoxStream<'static, StreamRequest>,
         status: Option<BoxStream<'static, OnionServiceStatus>>,
@@ -242,7 +411,7 @@ mod imp {
     }
 
     struct OnionTransport {
-        client: Arc<TorClient<TokioRustlsRuntime>>,
+        client: Arc<TorClient<Runtime>>,
         uses: watch::Sender<Uses>,
         hosted: Option<Hosted>,
         listening: Option<(ListenerId, Hosted)>,
@@ -257,8 +426,20 @@ mod imp {
         /// key, so the address is the same on every start.
         fn host(&mut self, port: u16) -> Result<Multiaddr, BoxError> {
             let svc = OnionServiceConfigBuilder::default().nickname(NICKNAME.parse()?).build()?;
-            let (service, rend) =
-                self.client.launch_onion_service(svc)?.ok_or("the onion service is disabled in its config")?;
+            let mut tries = 0;
+            let launched = loop {
+                match self.client.launch_onion_service(svc.clone()) {
+                    // A helper that restarts gets here while the old one's
+                    // service still shuts down in the background. Without
+                    // the wait it would run without Tor until next time.
+                    Err(e) if e.kind() == ErrorKind::LocalResourceAlreadyInUse && tries < LOCK_TRIES => {
+                        tries += 1;
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                    done => break done?,
+                }
+            };
+            let (service, rend) = launched.ok_or("the onion service is disabled in its config")?;
             let id = service.onion_address().ok_or("the onion service has no address")?;
             // Our own address, ours to publish: shown unredacted.
             let domain = id.display_unredacted().to_string();
@@ -266,12 +447,26 @@ mod imp {
             tracing::info!(%addr, "onion service launched");
             self.hosted = Some(Hosted {
                 status: Some(Box::pin(service.status_events())),
-                _service: service,
+                service,
                 addr: addr.clone(),
                 requests: Box::pin(handle_rend_requests(rend)),
                 started: Instant::now(),
             });
             Ok(addr)
+        }
+
+        /// Watches the service [`Self::host`] launched, if it did, without
+        /// keeping it running.
+        fn monitor(&self, bytes: Arc<AtomicU64>) -> Monitor {
+            let client = self.client.clone();
+            let service = self.hosted.as_ref().map_or_else(Weak::new, |h| Arc::downgrade(&h.service));
+            Box::new(move || {
+                let state = match service.upgrade() {
+                    Some(s) => tor_state(s.status().state(), client.bootstrap_status().blocked().is_some()),
+                    None => TorState::Failed,
+                };
+                TorStatus { state, bytes: bytes.load(Ordering::Relaxed) }
+            })
         }
     }
 
@@ -497,7 +692,56 @@ mod tests {
         cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
         cfg.tor = Some(crate::TorConfig { dir: file.join("tor"), onion_port: Some(4001), on_demand: false });
         let (net, _events) = crate::spawn(&[41; 32], cfg).expect("starts without Tor");
-        assert_eq!(net.addresses().await.unwrap().onion, None);
+        let addrs = net.addresses().await.unwrap();
+        assert_eq!(addrs.onion, None);
+        assert_eq!(addrs.tor, Some(TorStatus { state: TorState::Failed, bytes: 0 }), "the owner is told");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[cfg(feature = "tor")]
+    #[test]
+    fn service_state_for_the_owner() {
+        use tor_hsservice::status::State;
+        use {TorState::*, imp::tor_state};
+
+        assert_eq!(tor_state(State::Shutdown, false), Starting, "launched a moment ago");
+        assert_eq!(tor_state(State::Bootstrapping, false), Starting);
+        assert_eq!(tor_state(State::Recovering, false), Starting);
+        assert_eq!(tor_state(State::Bootstrapping, true), Unavailable, "the network blocks Tor");
+        assert_eq!(tor_state(State::Broken, false), Unavailable);
+        assert_eq!(tor_state(State::Running, false), Reachable);
+        assert_eq!(tor_state(State::DegradedReachable, true), Reachable, "reachable whatever Arti guesses");
+    }
+
+    /// Tor's data use is what its TCP connections carry, both ways.
+    #[cfg(feature = "tor")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn counts_what_tor_sends_and_receives() {
+        use futures::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tor_rtcompat::NetStreamProvider;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = [0; 5];
+            s.read_exact(&mut got).unwrap();
+            s.write_all(b"answer").unwrap();
+            got
+        });
+
+        let bytes = Arc::new(AtomicU64::new(0));
+        let inner = tor_rtcompat::tokio::TokioRustlsRuntime::current().unwrap();
+        let net = counted::Counted { inner, bytes: bytes.clone() };
+        let mut s = net.connect(&addr, &Default::default()).await.unwrap();
+        s.write_all(b"hello").await.unwrap();
+        s.flush().await.unwrap();
+        let mut answer = [0; 6];
+        s.read_exact(&mut answer).await.unwrap();
+        assert_eq!((&relay.join().unwrap(), &answer), (b"hello", b"answer"));
+        assert_eq!(bytes.load(Ordering::Relaxed), 11);
     }
 }

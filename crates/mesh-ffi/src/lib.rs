@@ -19,6 +19,7 @@ mod android;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -93,6 +94,8 @@ struct Shared {
     /// The node on this phone (§7.6), and the task that keeps a helper
     /// node's allowlist in step with our contacts.
     node: tokio::sync::Mutex<Option<PhoneNode>>,
+    /// Dial contacts' helpers through Tor when nothing else works.
+    tor_dialing: AtomicBool,
 }
 
 /// The node on this phone: its mode, the node, and a helper's allowlist task.
@@ -155,7 +158,17 @@ impl Shared {
     /// As [`Self::restart`], running `between` while no session holds the
     /// database (restore replaces the file).
     async fn restart_with(&self, online: bool, between: Option<Box<dyn FnOnce() -> Result<()> + Send>>) -> Result<()> {
-        let _guard = self.transition.lock().await;
+        let guard = self.transition.lock().await;
+        self.restart_locked(&guard, online, between).await
+    }
+
+    /// As [`Self::restart_with`], for a caller that holds `transition`.
+    async fn restart_locked(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        online: bool,
+        between: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+    ) -> Result<()> {
         tracing::info!(online, "session restart");
         // Leave the old session in the slot while calls are still using it,
         // so the UI keeps working instead of answering "Mesh is starting"
@@ -231,7 +244,7 @@ impl Shared {
         let has_identity = store.db().identity().map_err(CoreError::from)?.is_some();
         if online && has_identity {
             let mut cfg = agent_config();
-            if mesh_net::TOR_SUPPORTED {
+            if mesh_net::TOR_SUPPORTED && self.tor_dialing.load(Ordering::Relaxed) {
                 // For contacts' helpers that no direct address reaches
                 // (docs/TOR_PLAN.md). Not the helper's directory: that is a
                 // Tor client of its own, and Arti locks its state.
@@ -348,7 +361,7 @@ impl Shared {
         }
         let Some(s) = self.this.upgrade() else { return };
         tokio::spawn(async move {
-            if let Some((NodeMode::Helper, node, _)) = s.node.lock().await.as_ref() {
+            if let Some((NodeMode::Helper { .. }, node, _)) = s.node.lock().await.as_ref() {
                 s.sync_helper_allowlist(node);
             }
         });
@@ -404,13 +417,13 @@ async fn local_node_info(mode: NodeMode, node: &RunningNode) -> Result<LocalNode
         mode,
         peer_id: node.peer_id.to_string(),
         info: stats.into(),
+        tor: node.tor().await.map(Into::into),
         // Helper nodes are never paired: their allowlist is our contacts.
         pairing_code: pairing.filter(|_| matches!(mode, NodeMode::Dedicated { .. })).map(|p| mesh_crypto::encode_node_pairing(&p)),
         node_code: format!("{}{}", mesh_crypto::NODE_QR_PREFIX, addrs.join(",")),
     })
 }
 
-/// Parse `MESHNODE1:<addr>,<addr>` (as printed by mesh-node) or one multiaddr.
 /// The TCP port of a listen address, if it names one (not 0).
 fn tcp_port(addr: &Multiaddr) -> Option<u16> {
     addr.iter().find_map(|p| match p {
@@ -419,6 +432,7 @@ fn tcp_port(addr: &Multiaddr) -> Option<u16> {
     })
 }
 
+/// Parse `MESHNODE1:<addr>,<addr>` (as printed by mesh-node) or one multiaddr.
 fn parse_node_code(code: &str) -> Result<Vec<String>> {
     let code = code.trim();
     let list = code.strip_prefix("MESHNODE1:").unwrap_or(code);
@@ -434,6 +448,13 @@ fn parse_node_code(code: &str) -> Result<Vec<String>> {
         return Err(MeshError::invalid("no node address found"));
     }
     Ok(out)
+}
+
+/// Whether this build can use Tor (docs/TOR_PLAN.md). Without it the app
+/// shows no Tor settings.
+#[uniffi::export]
+pub fn tor_supported() -> bool {
+    mesh_net::TOR_SUPPORTED
 }
 
 /// A Mesh client for one data directory.
@@ -513,6 +534,7 @@ impl MeshClient {
             transition: tokio::sync::Mutex::new(()),
             forwarder: Mutex::new(None),
             node: tokio::sync::Mutex::new(None),
+            tor_dialing: AtomicBool::new(true),
         });
         {
             let _ctx = rt.enter();
@@ -552,7 +574,7 @@ impl MeshClient {
             tokio::time::sleep(NETWORK_SETTLE).await;
             let Some(s) = shared.upgrade() else { return };
             let guard = s.node.lock().await;
-            if let Some((NodeMode::Helper, node, _)) = guard.as_ref() {
+            if let Some((NodeMode::Helper { .. }, node, _)) = guard.as_ref() {
                 s.refresh_own_node(node).await;
             }
         });
@@ -709,9 +731,30 @@ impl MeshClient {
         self.core(|c| c.nodes()).map(|v| v.iter().map(NodeItem::from).collect())
     }
 
+    /// Whether to reach contacts' helper phones through Tor when no direct
+    /// address works (docs/TOR_PLAN.md). On until told otherwise; reconnects
+    /// when it changes while online.
+    pub fn set_tor_dialing(&self, on: bool) {
+        if self.shared.tor_dialing.swap(on, Ordering::Relaxed) == on || !mesh_net::TOR_SUPPORTED {
+            return;
+        }
+        let s = self.shared.clone();
+        self.rt().spawn(async move {
+            // Decide under the lock: a start under way may have read the old
+            // value, and a stop must not be undone.
+            let guard = s.transition.lock().await;
+            if !matches!(s.session().as_deref(), Ok(Session::Online(_))) {
+                return; // the next start reads the new one
+            }
+            if let Err(e) = s.restart_locked(&guard, true, None).await {
+                tracing::warn!(error = %e, "reconnecting after the Tor setting changed failed");
+            }
+        });
+    }
+
     // ───────────── phone nodes (§7.6) ─────────────
 
-    /// Run a node on this phone, or switch its mode. Helper mode serves our
+    /// Run a node on this phone, or restart it in another mode. Helper mode serves our
     /// contacts; dedicated mode serves whoever pairs it. Its key and mailbox
     /// live in `<data_dir>/node`, apart from our identity. Kotlin keeps it
     /// alive in a foreground service and calls [`Self::stop_node`] when the
@@ -730,13 +773,16 @@ impl MeshClient {
                 }
                 old.stop().await;
             }
-            let phone_mode = match mode {
-                NodeMode::Helper => PhoneMode::Helper,
-                NodeMode::Dedicated { storage_mib } => PhoneMode::Dedicated { storage_bytes: storage_mib.max(64) << 20 },
+            let (phone_mode, tor) = match mode {
+                NodeMode::Helper { tor } => (PhoneMode::Helper, tor),
+                NodeMode::Dedicated { storage_mib } => {
+                    (PhoneMode::Dedicated { storage_bytes: storage_mib.max(64) << 20 }, false)
+                }
             };
+            let helper = matches!(mode, NodeMode::Helper { .. });
             #[allow(unused_mut)]
             let mut cfg = NodeConfig::phone(s.dir.join("node"), phone_mode, s.node_bootstrap());
-            if mesh_net::TOR_SUPPORTED && mode == NodeMode::Helper && !cfg!(test) {
+            if mesh_net::TOR_SUPPORTED && tor && !cfg!(test) {
                 // The helper also hosts an onion service on its port, listed
                 // in our cards after its direct address (docs/TOR_PLAN.md).
                 let port = cfg.net.listen.iter().find_map(tcp_port).unwrap_or(4001);
@@ -751,7 +797,7 @@ impl MeshClient {
             }
             let node = mesh_node::start(cfg).map_err(|e| MeshError::Network { msg: e.to_string() })?;
             tracing::info!(peer = %node.peer_id, ?mode, "node started on this phone");
-            let task = (mode == NodeMode::Helper).then(|| {
+            let task = helper.then(|| {
                 s.sync_helper_allowlist(&node);
                 let weak = Arc::downgrade(&s);
                 tokio::spawn(async move {
@@ -767,7 +813,7 @@ impl MeshClient {
                 })
             });
             let info = local_node_info(mode, &node).await;
-            if mode == NodeMode::Helper {
+            if helper {
                 // List the helper in our cards (§7.6.1) so contacts can use it.
                 s.refresh_own_node(&node).await;
             }
@@ -1517,13 +1563,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = MeshClient::open(dir.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
         assert_eq!(block(c.local_node()).unwrap(), None);
-        let helper = block(c.start_node(NodeMode::Helper)).unwrap();
-        assert_eq!(helper.mode, NodeMode::Helper);
+        let mode = NodeMode::Helper { tor: true };
+        let helper = block(c.start_node(mode)).unwrap();
+        assert_eq!(helper.mode, mode);
+        assert_eq!(helper.tor, None, "tests stay off the Tor network");
         assert_eq!(helper.info.scope, NodeScope::Friends);
         assert_eq!(helper.info.storage_total, 512 << 20);
         assert!(helper.pairing_code.is_none(), "helpers aren't paired");
         assert!(helper.node_code.starts_with("MESHNODE1:/"));
         assert!(dir.path().join("node").join("node.key").exists());
+
+        // Turning Tor off restarts the helper as the same node.
+        let no_tor = block(c.start_node(NodeMode::Helper { tor: false })).unwrap();
+        assert_eq!((no_tor.mode, &no_tor.peer_id), (NodeMode::Helper { tor: false }, &helper.peer_id));
 
         let dedicated = block(c.start_node(NodeMode::Dedicated { storage_mib: 1024 })).unwrap();
         assert_eq!(dedicated.peer_id, helper.peer_id, "same node key in both modes");

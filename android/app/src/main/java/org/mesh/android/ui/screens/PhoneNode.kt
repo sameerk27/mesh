@@ -74,6 +74,8 @@ import org.mesh.ffi.NodeInfo
 import org.mesh.ffi.NodeScope
 import org.mesh.ffi.NodeStatus
 import org.mesh.ffi.Reachability
+import org.mesh.ffi.TorState
+import org.mesh.ffi.torSupported
 
 /** What sharing a node means, said before anyone turns one on (§7.6.8). */
 private const val HOME_IP_NOTE =
@@ -278,6 +280,26 @@ fun reachabilityText(r: Reachability): Pair<String, String> = when (r) {
     Reachability.UNKNOWN -> "Checking…" to "Finding out whether others can connect to it."
 }
 
+/**
+ * How contacts can reach a running helper, for "Running: …"
+ * (docs/TOR_PLAN.md, T4). Tor that doesn't work is [torProblem]'s to tell.
+ */
+internal fun helperReach(r: Reachability, tor: TorState?): String {
+    val public = r == Reachability.PUBLIC
+    return when (tor) {
+        TorState.REACHABLE -> if (public) "reachable directly and through Tor" else "reachable through Tor"
+        TorState.STARTING -> if (public) "reachable directly, starting Tor\u2026" else "starting Tor\u2026"
+        TorState.UNAVAILABLE, TorState.FAILED, null -> reachabilityText(r).first.lowercase()
+    }
+}
+
+/** Why contacts can't come in through Tor although it is on, if they can't. */
+internal fun torProblem(tor: TorState?): String? = when (tor) {
+    TorState.UNAVAILABLE -> "Tor unavailable on this network."
+    TorState.FAILED -> "Tor couldn't start. It is tried again the next time this phone starts helping."
+    TorState.STARTING, TorState.REACHABLE, null -> null
+}
+
 /** "holding mail for 2 of your contacts", without "1 … contacts" or "0 of". */
 fun heldFor(accounts: UInt): String = when (accounts) {
     0u -> "not holding mail for anyone yet"
@@ -466,6 +488,8 @@ fun HelperSettings(repo: MeshRepository) {
     val context = LocalContext.current
     val role by repo.settings.nodeRole.collectAsState()
     val mobileData by repo.settings.helperMobileData.collectAsState()
+    val tor by repo.settings.helperTor.collectAsState()
+    val hasTor = remember { torSupported() }
     val on = role == NodeRole.HELPER
     val (turnOn, networkDialog) = rememberHelperStarter(repo)
     networkDialog()
@@ -507,16 +531,42 @@ fun HelperSettings(repo: MeshRepository) {
                 colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
             )
         }
+        if (hasTor) {
+            HorizontalDivider(color = Mesh.LineSoft)
+            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Reachable through Tor", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Lets contacts reach this phone on any network. Uses a little extra data while it is on the charger.",
+                        fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
+                    )
+                }
+                Switch(
+                    checked = tor,
+                    onCheckedChange = { repo.setHelperTor(it) },
+                    colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+                )
+            }
+        }
         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val n = node
             Text(
                 when {
-                    n != null -> "Running: ${reachabilityText(n.info.reachability).first.lowercase()}, ${heldFor(n.info.accounts)}."
+                    n != null -> "Running: ${helperReach(n.info.reachability, n.tor?.state)}, ${heldFor(n.info.accounts)}."
                     mobileData -> "Waiting for the charger and a connection."
                     else -> "Waiting for the charger and Wi-Fi."
                 },
                 fontSize = 13.sp, color = Mesh.TealDark,
             )
+            val t = n?.tor
+            if (n != null && t != null) {
+                torProblem(t.state)?.let { Text(it, fontSize = 12.sp, color = Mesh.AmberInk, lineHeight = 17.sp) }
+                Text(
+                    "Mail stored: ${sizeLabel(n.info.storageUsed.toLong())}. " +
+                        "Tor data: ${sizeLabel(t.bytes.toLong())} in ${duration(n.info.uptimeSecs.toLong())}.",
+                    fontSize = 12.sp, color = Mesh.Muted, lineHeight = 17.sp,
+                )
+            }
             if (mobileData && network.link == PublicIpv6.Link.WIFI) {
                 Text(
                     "On Wi-Fi, where your router may stop contacts from connecting in. Turn Wi-Fi off to help over mobile data.",

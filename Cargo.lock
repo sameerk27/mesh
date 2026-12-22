@@ -3737,6 +3737,7 @@ name = "mesh-net"
 version = "0.1.0"
 dependencies = [
  "arti-client",
+ "async-trait",
  "futures",
  "libp2p",
  "mesh-crypto",

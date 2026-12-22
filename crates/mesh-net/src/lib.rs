@@ -16,6 +16,7 @@ mod unadvertised;
 
 pub use caller::{Caller, is_onion};
 pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role, TorConfig};
+pub use tor::{TorState, TorStatus};
 
 /// Whether this build can use [`TorConfig`] (mesh-net's `tor` feature).
 pub const TOR_SUPPORTED: bool = cfg!(feature = "tor");

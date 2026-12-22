@@ -79,6 +79,9 @@ pub struct Addresses {
     /// Our onion service, while Tor hosts one (docs/TOR_PLAN.md). Not in
     /// `listen`: it is for contact cards only, never for discovery.
     pub onion: Option<Multiaddr>,
+    /// How that service is doing. Set whenever [`crate::TorConfig::onion_port`]
+    /// is, also when the service failed and `onion` is `None`.
+    pub tor: Option<crate::TorStatus>,
     pub reachability: Reachability,
 }
 
@@ -300,8 +303,8 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     let keypair = identity::Keypair::ed25519_from_bytes(&mut seed).map_err(|_| NetError::InvalidKey)?;
     let peer_id = keypair.public().to_peer_id();
     let build_err = |e: &dyn std::fmt::Display| NetError::Transport(e.to_string());
-    let (tor, onion) = crate::tor::transport(&keypair, config.tor.as_ref()).map_err(|e| build_err(&e))?;
-    let (transport, relay_client) = crate::transport::build(&keypair, tor).map_err(|e| build_err(&e))?;
+    let tor = crate::tor::transport(&keypair, config.tor.as_ref()).map_err(|e| build_err(&e))?;
+    let (transport, relay_client) = crate::transport::build(&keypair, tor.transport).map_err(|e| build_err(&e))?;
     let behaviour = Behaviour::new(&keypair, relay_client, &config).map_err(|e| build_err(&e))?;
     let swarm_config = swarm::Config::with_tokio_executor().with_idle_connection_timeout(config.idle_timeout);
     let swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
@@ -321,6 +324,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         conns: HashMap::new(),
         inbound: InboundCaps::new(&config.limits),
         onion: None,
+        tor: tor.monitor,
         relay_listeners: HashSet::new(),
         reservations: HashMap::new(),
         reachability: Reachability::Unknown,
@@ -345,7 +349,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     if listening == 0 && !config.listen.is_empty() {
         return Err(NetError::Transport("could not listen on any address".into()));
     }
-    if let Some(addr) = onion {
+    if let Some(addr) = tor.onion {
         match driver.swarm.listen_on(addr.clone()) {
             Ok(id) => {
                 tracing::info!(addr = %addr.clone().with(Protocol::P2p(peer_id)), "listening on our onion service");
@@ -393,6 +397,7 @@ struct Driver {
     inbound: InboundCaps,
     /// Our onion service's listener and address.
     onion: Option<(ListenerId, Multiaddr)>,
+    tor: Option<crate::tor::Monitor>,
     relay_listeners: HashSet<ListenerId>,
     reservations: HashMap<PeerId, Multiaddr>,
     reachability: Reachability,
@@ -503,6 +508,7 @@ impl Driver {
                     external: self.swarm.external_addresses().cloned().collect(),
                     relayed: self.reservations.values().cloned().collect(),
                     onion: self.onion.as_ref().map(|(_, a)| a.clone()),
+                    tor: self.tor.as_ref().map(|status| status()),
                     reachability: self.reachability,
                 });
             }
