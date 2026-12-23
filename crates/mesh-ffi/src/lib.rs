@@ -690,7 +690,7 @@ impl MeshClient {
                 }
                 if let Ok(addrs) = a.net().addresses().await {
                     info.relays = u32::try_from(addrs.relayed.len()).unwrap_or(u32::MAX);
-                    info.direct = !addrs.external.is_empty();
+                    info.direct = addrs.direct;
                     info.tor = addrs.tor.map(|t| TorInfo::from(t).state);
                 }
             }

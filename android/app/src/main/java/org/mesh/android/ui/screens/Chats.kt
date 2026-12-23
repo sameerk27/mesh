@@ -143,6 +143,7 @@ fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
             val parts = buildList {
                 if (c.direct) add("direct")
                 if (c.relays > 0u) add("${c.relays} relay${if (c.relays == 1u) "" else "s"}")
+                if (c.tor == TorState.REACHABLE) add("through Tor")
             }
             (if (parts.isEmpty()) "Connected · via mailbox" else "Connected · ${parts.joinToString(" + ")}") to true
         }

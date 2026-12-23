@@ -53,6 +53,12 @@ class ReachLineTest {
             line(conn(), reach = Reachability.PUBLIC).first.startsWith("Reachable directly"),
         )
         assertTrue(line(conn(relays = 1u)).first.startsWith("Reachable through a relay"))
+        assertTrue(
+            "a node, but only Tor lets contacts in",
+            line(conn(tor = TorState.REACHABLE), reach = Reachability.UNREACHABLE).first.startsWith("Reachable through Tor"),
+        )
+        assertTrue(line(conn(direct = true, tor = TorState.REACHABLE)).first.startsWith("Reachable directly"))
+        assertTrue(line(conn(tor = TorState.STARTING)).first.startsWith("Reachable by mailbox only"))
         assertEquals(true, line(conn()).second)
         assertTrue(line(conn()).first.startsWith("Reachable by mailbox only"))
     }

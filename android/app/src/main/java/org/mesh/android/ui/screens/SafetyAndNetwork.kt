@@ -415,6 +415,7 @@ internal fun reachLine(c: ConnectionInfo, net: NetKind, localReach: Reachability
     c.nodesConnected == 0u -> "Connecting to your nodes\u2026" to false
     c.direct || localReach == Reachability.PUBLIC -> "Reachable directly: contacts connect straight to this phone." to true
     c.relays > 0u -> "Reachable through a relay: contacts connect through your node, and directly when the networks allow." to true
+    c.tor == TorState.REACHABLE -> "Reachable through Tor: contacts you added connect while Mesh is running. Otherwise messages wait on your node." to true
     else -> "Reachable by mailbox only: messages wait on your node until this phone checks." to true
 }
 
@@ -445,7 +446,8 @@ private fun RunANode(onHelper: () -> Unit) {
     Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
         NodeOption(
             "This phone, while charging",
-            "Holds mail for your contacts while plugged in on Wi-Fi. Never uses mobile data. Contacts see your home internet address.",
+            "Holds mail for your contacts while plugged in. Runs on Wi-Fi, and on mobile data only if you allow it. " +
+                "Contacts see your internet address.",
             action = "Settings" to onHelper,
         )
         HorizontalDivider(color = Mesh.LineSoft)

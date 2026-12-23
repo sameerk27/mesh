@@ -644,7 +644,8 @@ pub struct ConnectionInfo {
     pub nodes_connected: u32,
     /// Relay reservations held, so contacts can reach us behind NAT.
     pub relays: u32,
-    /// AutoNAT confirmed a public address: direct connections can work.
+    /// Another device confirmed a public address of ours (AutoNAT): direct
+    /// connections can work. This phone's own helper doesn't count.
     pub direct: bool,
     /// Whether our contacts can reach this phone through Tor, with no node
     /// in between. `None` while that is off.
