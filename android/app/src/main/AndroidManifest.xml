@@ -95,6 +95,11 @@
                 android:value="Community node for a peer-to-peer messenger: the user set up this spare phone to hold encrypted mail and relay connections for their contacts, all the time." />
         </service>
 
+        <!-- Reply and Mark as read on a message notification. -->
+        <receiver
+            android:name=".core.ReplyReceiver"
+            android:exported="false" />
+
         <receiver
             android:name=".core.BootReceiver"
             android:exported="false">

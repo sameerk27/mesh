@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mesh.android.ui.screens.mediaCount
 import org.mesh.android.ui.screens.sharedSummary
 import org.mesh.ffi.MediaItem
 import org.mesh.ffi.MessageItem
@@ -49,6 +50,13 @@ class SharingTest {
         assertEquals("1 file\nlook", sharedSummary("look", listOf(null)))
         assertEquals("3 files: a.pdf, b.jpg", sharedSummary(null, listOf("a.pdf", null, "b.jpg")))
         assertEquals("2 files", sharedSummary(null, listOf(null, null)))
+    }
+
+    @Test
+    fun aMixOfMediaIsCounted() {
+        assertEquals("photo", mediaCount(listOf(MediaKind.IMAGE)))
+        assertEquals("3 videos", mediaCount(List(3) { MediaKind.VIDEO }))
+        assertEquals("2 items", mediaCount(listOf(MediaKind.IMAGE, MediaKind.FILE)))
     }
 
     private fun message(text: String? = null, media: TransferStatus? = null, outgoing: Boolean = false, system: Boolean = false) = MessageItem(

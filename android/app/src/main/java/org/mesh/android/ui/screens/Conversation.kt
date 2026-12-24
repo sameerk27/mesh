@@ -138,7 +138,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     val player = rememberVoicePlayer(repo, contactId) { error = it }
     val note = repo.voice.notes.collectAsState().value[contactId]
     var menu by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<PendingMedia?>(null) }
+    var pending by remember { mutableStateOf<List<PendingMedia>?>(null) }
     var deleting by remember { mutableStateOf<MessageItem?>(null) }
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[contactId]
@@ -178,9 +178,9 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         repo.io { repo.autoDownload(list) }
     }
 
-    fun sendMedia(p: PendingMedia, original: Boolean) {
+    fun sendMedia(p: List<PendingMedia>, original: Boolean) {
         pending = null
-        repo.sendMediaInBackground(contactId, p.uri, p.kind, original, answering?.id)
+        repo.sendMediaInBackground(contactId, p.map { it.uri to it.kind }, original, answering?.id)
         answering = null
     }
 

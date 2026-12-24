@@ -341,7 +341,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     val player = rememberVoicePlayer(repo, groupKey(groupId)) { error = it }
     val note = repo.voice.notes.collectAsState().value[groupKey(groupId)]
     var menu by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<PendingMedia?>(null) }
+    var pending by remember { mutableStateOf<List<PendingMedia>?>(null) }
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[groupKey(groupId)]
     val sendError = repo.sendErrors.collectAsState().value[groupKey(groupId)]
@@ -408,9 +408,9 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     }
     LaunchedEffect(answering) { if (answering != null) runCatching { focus.requestFocus() } }
 
-    fun sendMedia(p: PendingMedia, original: Boolean) {
+    fun sendMedia(p: List<PendingMedia>, original: Boolean) {
         pending = null
-        repo.sendMediaInBackground(groupKey(groupId), p.uri, p.kind, original, answering?.id)
+        repo.sendMediaInBackground(groupKey(groupId), p.map { it.uri to it.kind }, original, answering?.id)
         answering = null
     }
 

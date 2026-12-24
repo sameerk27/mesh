@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -83,6 +85,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.mesh.android.core.MAX_SHARED_FILES
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.MeshRepository
@@ -274,19 +277,22 @@ internal fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
 /** A picked item waiting for confirmation (screen 10). */
 data class PendingMedia(val uri: Uri, val kind: MediaKind)
 
-/** Paperclip button: photo/video picker (no storage permission) or any file. */
+/** Paperclip button: photo/video picker (no storage permission) or any files, several at once. */
 @Composable
-fun AttachButton(enabled: Boolean, onPicked: (PendingMedia) -> Unit) {
+fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
     val context = LocalContext.current
     // Coming back from the picker must not trigger the app lock.
     val lock = (context.applicationContext as org.mesh.android.MeshApp).repo.lock
     var menu by remember { mutableStateOf(false) }
-    val visual = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) onPicked(PendingMedia(uri, MediaPrep.kindOf(context, uri)))
+    fun picked(uris: List<Uri>) {
+        // The file picker has no limit of its own.
+        if (uris.isNotEmpty()) onPicked(uris.take(MAX_SHARED_FILES).map { PendingMedia(it, MediaPrep.kindOf(context, it)) })
+        if (uris.size > MAX_SHARED_FILES) {
+            android.widget.Toast.makeText(context, "Only the first $MAX_SHARED_FILES are taken", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
-    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onPicked(PendingMedia(uri, MediaPrep.kindOf(context, uri)))
-    }
+    val visual = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_SHARED_FILES)) { picked(it) }
+    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { picked(it) }
     Box {
         IconButton(onClick = { menu = true }, enabled = enabled) {
             Icon(Icons.Filled.AttachFile, contentDescription = "Attach", tint = if (enabled) Mesh.Muted else Mesh.Outline)
@@ -306,11 +312,20 @@ fun AttachButton(enabled: Boolean, onPicked: (PendingMedia) -> Unit) {
     }
 }
 
-/** Screen 10: confirm a photo, video or file before it is prepared and sent. */
+/** "photo", "3 videos", or "4 items" for a mix. */
+internal fun mediaCount(kinds: List<MediaKind>): String {
+    val one = when (kinds.distinct().singleOrNull()) {
+        MediaKind.IMAGE -> "photo"
+        MediaKind.VIDEO -> "video"
+        MediaKind.FILE -> "file"
+        null -> "item"
+    }
+    return if (kinds.size == 1) one else "${kinds.size} ${one}s"
+}
+
 @Composable
-fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Boolean) -> Unit, onDismiss: () -> Unit) {
+private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
     val context = LocalContext.current
-    var original by remember { mutableStateOf(false) }
     val preview by androidx.compose.runtime.produceState<ImageBitmap?>(null, pending) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -331,33 +346,53 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
             }.getOrNull()
         }
     }
-    val what = when (pending.kind) {
-        MediaKind.IMAGE -> "photo"
-        MediaKind.VIDEO -> "video"
-        MediaKind.FILE -> "file"
-    }
-    val fileName by androidx.compose.runtime.produceState<String?>(null, pending) {
-        value = if (pending.kind == MediaKind.FILE) withContext(Dispatchers.IO) { MediaPrep.fileName(context, pending.uri) } else null
+    return preview
+}
+
+/** Screen 10: confirm photos, videos or files before they are prepared and sent. */
+@Composable
+fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean) -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var original by remember { mutableStateOf(false) }
+    val kinds = pending.map { it.kind }
+    val seen = pending.filter { it.kind != MediaKind.FILE }
+    val files by androidx.compose.runtime.produceState("", pending) {
+        val picked = pending.filter { it.kind == MediaKind.FILE }
+        value = withContext(Dispatchers.IO) { sharedSummary(null, picked.map { MediaPrep.fileName(context, it.uri) }) }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Send $what to $name?") },
+        title = { Text("Send ${mediaCount(kinds)} to $name?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                preview?.let {
-                    Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)))
+                if (seen.size == 1) {
+                    rememberPreview(seen.single())?.let {
+                        Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)))
+                    }
+                } else if (seen.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(seen) { p ->
+                            Box(Modifier.size(96.dp).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)), contentAlignment = Alignment.Center) {
+                                val preview = rememberPreview(p)
+                                if (preview != null) Image(preview, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                if (p.kind == MediaKind.VIDEO) Icon(Icons.Outlined.Movie, contentDescription = "Video", tint = if (preview != null) Color.White else Mesh.Muted)
+                            }
+                        }
+                    }
                 }
-                fileName?.let { Text(it, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                if (files.isNotEmpty()) Text(files, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(
-                    when (pending.kind) {
-                        MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
-                        MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
-                        MediaKind.FILE -> "Files are sent as they are, with their name, up to 25 MB."
+                    kinds.distinct().sorted().joinToString(" ") { kind ->
+                        when (kind) {
+                            MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
+                            MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
+                            MediaKind.FILE -> "Files are sent as they are, with their name, up to 25 MB."
+                        }
                     },
                     fontSize = 14.sp, color = Mesh.Ink2,
                 )
-                if (pending.kind != MediaKind.FILE) {
+                if (seen.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { original = !original }) {
                         Checkbox(checked = original, onCheckedChange = { original = it }, colors = CheckboxDefaults.colors(checkedColor = Mesh.Teal))
                         Text("Send original size", fontSize = 14.sp)

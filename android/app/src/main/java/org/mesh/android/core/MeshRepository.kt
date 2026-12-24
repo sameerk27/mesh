@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.EventListener
 import org.mesh.ffi.LocalNode
@@ -156,13 +157,18 @@ class MeshRepository(context: Context) : EventListener {
     val sendErrors: StateFlow<Map<Long, String>> = _sendErrors.asStateFlow()
 
     /**
-     * Prepare and send media for a chat (a contact, or [groupKey] for a
+     * Prepare and send [items] to a chat (a contact, or [groupKey] for a
      * group) in the app's scope, not the screen's: converting a video takes
      * a while, and leaving the chat must not cancel a send the user confirmed.
      */
-    fun sendMediaInBackground(chat: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?) {
+    fun sendMediaInBackground(chat: Long, items: List<Pair<Uri, MediaKind>>, original: Boolean, replyTo: String?) {
         _sendErrors.update { it - chat }
-        scope.launch { sendMediaTo(listOf(chat), kind, replyTo) { MediaPrep.prepare(app, uri, kind, original) } }
+        scope.launch {
+            items.forEachIndexed { i, (uri, kind) ->
+                // Only the first answers the message, or each would quote it.
+                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }) { MediaPrep.prepare(app, uri, kind, original) }
+            }
+        }
     }
 
     /** Prepare one photo, video or file, and send it to each of [chats]; one that can't get it says so. */
@@ -294,6 +300,43 @@ class MeshRepository(context: Context) : EventListener {
         }
     }
 
+    /**
+     * The user answered on a chat's notification, or marked it read ([reply]
+     * null). [done] is called in time for a broadcast receiver, even if the
+     * work takes longer.
+     */
+    fun fromNotification(chat: Long, reply: String?, done: () -> Unit) {
+        val work = scope.launch {
+            val name = runCatching { io { if (chat < 0) group(-chat).name else contact(chat).displayName } }.getOrDefault("Mesh")
+            try {
+                // It may have been turned on since the notification was shown.
+                check(!lock.enabled.value) { "Open Mesh to answer: the app lock is on" }
+                if (reply != null) {
+                    io { if (chat < 0) sendGroupText(-chat, reply, null) else sendText(chat, reply, null) }
+                    notifier.replied(chat, name, reply)
+                } else {
+                    notifier.clear(chat)
+                }
+                runCatching { io { if (chat < 0) markGroupRead(-chat) else markRead(chat) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "could not answer from the notification", e)
+                if (reply != null) {
+                    setDraft(chat, restoredDraft(reply, _drafts.value[chat].orEmpty()))
+                    _sendErrors.update { it + (chat to e.userMessage()) }
+                    notifier.notSent(chat, name)
+                }
+            }
+            refresh()
+            Wake.now(app) // the app may be closed: connect, so that it goes out
+        }
+        scope.launch {
+            withTimeoutOrNull(RECEIVER_MS) { work.join() }
+            done()
+        }
+    }
+
     private fun loadChatState(c: MeshClient) {
         runCatching { c.drafts().associate { it.chat to it.text } }
             .onSuccess { _drafts.value = it }.onFailure { Log.w(TAG, "could not load drafts", it) }
@@ -365,8 +408,8 @@ class MeshRepository(context: Context) : EventListener {
         _typing.update { if (active) it + contact else it - contact }
     }
 
-    /** Whom we last told that we're typing, and when; UI thread only. */
-    private var typingTold: Pair<Long, Long>? = null
+    /** Whom we last told that we're typing, and when. */
+    @Volatile private var typingTold: Pair<Long, Long>? = null
 
     /**
      * The user changed the text for [contact]: tell them we're typing, at
@@ -773,12 +816,12 @@ class MeshRepository(context: Context) : EventListener {
                 val g = runCatching { client.group(group) }.getOrNull()
                 if (g != null && !g.muted) {
                     val who = message.senderName ?: "Someone"
-                    notifier.message(key, g.name, "$who: ${messagePreview(message)}")
+                    notifier.message(key, g.name, "$who: ${messagePreview(message)}", canReply = !lock.enabled.value)
                 }
             }
         } else if (!message.outgoing && !(uiVisible && openChat == message.contact) && message.contact !in _mutedContacts.value) {
             val name = runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
-            notifier.message(message.contact, name, messagePreview(message))
+            notifier.message(message.contact, name, messagePreview(message), canReply = !lock.enabled.value)
         }
         refresh()
     }
@@ -837,6 +880,8 @@ class MeshRepository(context: Context) : EventListener {
         /** Longer than the repeat, for a slow connection. */
         private const val TYPING_SHOWN_MS = 8_000L
         private const val STARTING_WAIT_MS = 15_000L
+        /** Android gives a receiver 10 seconds. */
+        private const val RECEIVER_MS = 8_000L
         private const val START_RETRY_MIN_MS = 5_000L
         private const val START_RETRY_MAX_MS = 5 * 60_000L
     }
