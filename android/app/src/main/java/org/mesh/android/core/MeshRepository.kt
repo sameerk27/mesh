@@ -82,6 +82,9 @@ class MeshRepository(context: Context) : EventListener {
     val settings = AppSettings(context)
     val notifier = Notifier(context, settings)
 
+    /** Voice messages being recorded or not sent yet. */
+    val voice = VoiceRecorder(context)
+
     /** App lock (screen 14). */
     val lock = AppLock(context)
 
@@ -161,7 +164,12 @@ class MeshRepository(context: Context) : EventListener {
         _sendErrors.update { it - chat }
         scope.launch {
             try {
-                if (chat < 0) sendGroupMedia(-chat, uri, kind, original, replyTo) else sendMedia(chat, uri, kind, original, replyTo)
+                val p = MediaPrep.prepare(app, uri, kind, original)
+                try {
+                    sendPrepared(chat, p, replyTo)
+                } finally {
+                    p.file.delete()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -169,6 +177,24 @@ class MeshRepository(context: Context) : EventListener {
                 _sendErrors.update { it + (chat to e.userMessage()) }
             } finally {
                 _preparing.update { it - chat }
+            }
+        }
+    }
+
+    /** Send what was recorded for [chat], also in the app's scope. If that fails, it waits in the chat again. */
+    fun sendVoiceInBackground(chat: Long, replyTo: String?) {
+        val note = voice.take(chat) ?: return
+        _sendErrors.update { it - chat }
+        scope.launch {
+            try {
+                sendPrepared(chat, PreparedMedia(note.file, VOICE_MIME, 0, 0, (note.durationMs ?: 0L).toInt(), ByteArray(0)), replyTo)
+                note.file.delete()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "voice send failed", e)
+                voice.giveBack(chat, note)
+                _sendErrors.update { it + (chat to e.userMessage()) }
             }
         }
     }
@@ -233,6 +259,7 @@ class MeshRepository(context: Context) : EventListener {
     fun chatDeleted(chat: Long) {
         draftWrites.remove(chat)?.cancel()
         _drafts.update { it - chat }
+        voice.discard(chat)
     }
 
     /** The core removed this contact and everything it kept about them. */
@@ -291,17 +318,10 @@ class MeshRepository(context: Context) : EventListener {
 
     fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
 
-    /**
-     * Prepare (§8.1) and send a picked photo, video or file. The prepared
-     * copy is deleted once the core has encrypted it into its store.
-     */
-    suspend fun sendMedia(contact: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?): MessageItem {
-        val p = MediaPrep.prepare(app, uri, kind, original)
-        try {
-            return client.sendMedia(contact, p.outgoing(replyTo)).also { refresh() }
-        } finally {
-            p.file.delete()
-        }
+    /** Returns once the core has encrypted [p] into its store; its file can go then. */
+    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?) {
+        if (chat < 0) client.sendGroupMedia(-chat, p.outgoing(replyTo)) else client.sendMedia(chat, p.outgoing(replyTo))
+        refresh()
     }
 
     /** Download whatever the user's rules allow on the current network. */
@@ -696,16 +716,6 @@ class MeshRepository(context: Context) : EventListener {
         refresh()
     }
 
-    /** Like [sendMedia], to everyone in a group. */
-    suspend fun sendGroupMedia(group: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?): MessageItem {
-        val p = MediaPrep.prepare(app, uri, kind, original)
-        try {
-            return client.sendGroupMedia(group, p.outgoing(replyTo)).also { refresh() }
-        } finally {
-            p.file.delete()
-        }
-    }
-
     override fun onGroupInvite(group: Long, name: String, invitedBy: Long) = guard("onGroupInvite") {
         val who = runCatching { client.contact(invitedBy).displayName }.getOrDefault("A contact")
         notifier.message(groupKey(group), name, "$who invited you to this group")
@@ -778,6 +788,7 @@ fun messagePreview(m: MessageItem): String {
     return when {
         mime.startsWith("image/") -> "Photo"
         mime.startsWith("video/") -> "Video"
+        m.media?.isVoice == true -> "Voice message"
         else -> m.media?.fileName ?: "File"
     }
 }

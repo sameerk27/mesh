@@ -84,7 +84,7 @@ object MediaPrep {
     private const val THUMB_SIDE = 160
     private const val THUMB_CAP = 8 * 1024
 
-    private fun outDir(context: Context) = File(context.cacheDir, "outgoing").apply { mkdirs() }
+    internal fun outDir(context: Context) = File(context.cacheDir, "outgoing").apply { mkdirs() }
 
     /** Guess the kind from the content type the picker reports. */
     fun kindOf(context: Context, uri: Uri): MediaKind {

@@ -3,6 +3,7 @@ package org.mesh.android.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.restoredDraft
 import org.mesh.android.ui.screens.MISSING_QUOTE
@@ -73,6 +74,8 @@ class ChatBasicsTest {
         assertEquals("Notes.pdf", messagePreview(media("application/pdf", "Notes.pdf")))
         assertEquals("from an older app", "File", messagePreview(media("application/pdf", null)))
         assertEquals("Photo", messagePreview(media("image/webp", null)))
+        assertEquals("Voice message", messagePreview(media(VOICE_MIME, null)))
+        assertEquals("song.aac", messagePreview(media(VOICE_MIME, "song.aac")))
     }
 
     @Test

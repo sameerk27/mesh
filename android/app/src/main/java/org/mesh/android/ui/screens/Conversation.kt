@@ -76,6 +76,7 @@ import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
 import org.mesh.android.core.TransferProgress
+import org.mesh.android.core.isVoice
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
@@ -132,6 +133,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
+    val player = rememberVoicePlayer(repo, contactId) { error = it }
+    val note = repo.voice.notes.collectAsState().value[contactId]
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
     var deleting by remember { mutableStateOf<MessageItem?>(null) }
@@ -176,6 +179,11 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     fun sendMedia(p: PendingMedia, original: Boolean) {
         pending = null
         repo.sendMediaInBackground(contactId, p.uri, p.kind, original, answering?.id)
+        answering = null
+    }
+
+    fun sendVoice() {
+        repo.sendVoiceInBackground(contactId, answering?.id)
         answering = null
     }
 
@@ -326,7 +334,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     }
                     val quote = rememberQuote(repo, m, held, c?.displayName ?: "")
                     Bubble(
-                        m, c?.displayName ?: "", transfers[m.id],
+                        m, c?.displayName ?: "", transfers[m.id], player,
                         onOpen = { nav.navigate(Routes.media(contactId, m.id)) },
                         onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
                         onRetry = if (m.outgoing && m.status == MessageStatus.FAILED) ({
@@ -380,6 +388,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             DeleteMessageDialog("${c?.displayName ?: "They"} keeps their copy.", onDismiss = { deleting = null }, onDelete = {
                 deleting = null
                 if (answering?.id == m.id) answering = null
+                if (player.current == m.id) player.stop()
                 scope.launch {
                     runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
                 }
@@ -387,7 +396,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         }
         HorizontalDivider(color = Mesh.Line)
         answering?.let { m -> ReplyBar(quoteOf(m, c?.displayName ?: "")) { answering = null } }
-        Row(
+        if (note != null) VoiceBar(note, onDiscard = { repo.voice.discard(contactId) }, onSend = ::sendVoice)
+        else Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -408,7 +418,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
                 ),
             )
-            IconButton(
+            if (draft.isBlank() && !blocked) MicButton(repo, contactId, player) { error = it }
+            else IconButton(
                 onClick = ::send,
                 enabled = draft.isNotBlank() && !blocked,
                 modifier = Modifier.size(44.dp).clip(CircleShape).background(if (draft.isNotBlank()) Mesh.Teal else Mesh.Outline),
@@ -451,6 +462,7 @@ internal fun Bubble(
     m: MessageItem,
     name: String,
     progress: TransferProgress?,
+    player: VoicePlayer,
     onOpen: () -> Unit,
     onDownload: () -> Unit,
     sender: String? = null,
@@ -514,7 +526,9 @@ internal fun Bubble(
             if (quote != null) {
                 QuoteBox(quote, if (m.outgoing && !queued) Color.White else Mesh.TealDark, fg, Modifier.padding(bottom = 6.dp), onQuote)
             }
-            if (m.media != null) {
+            if (m.media?.isVoice == true) {
+                VoiceContent(m, player, progress, fg, onDownload)
+            } else if (m.media != null) {
                 MediaContent(m, progress, fg, onOpen, onDownload)
             } else if (links.isNotEmpty()) {
                 LinkedText(

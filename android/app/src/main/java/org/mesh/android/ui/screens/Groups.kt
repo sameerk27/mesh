@@ -336,6 +336,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
+    val player = rememberVoicePlayer(repo, groupKey(groupId)) { error = it }
+    val note = repo.voice.notes.collectAsState().value[groupKey(groupId)]
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
     // Owned by the repository: a send carries on after leaving the chat.
@@ -370,6 +372,11 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     }
     LoadOlderNearTop(window, listState)
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
+
+    fun sendVoice() {
+        repo.sendVoiceInBackground(groupKey(groupId), answering?.id)
+        answering = null
+    }
 
     fun edit(text: String) {
         draft = text
@@ -458,7 +465,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                         val sameAuthor = older != null && !older.isSystem && !older.outgoing && older.contact == m.contact
                         val quote = rememberQuote(repo, m, held, "")
                         Bubble(
-                            m, "a member", transfers[m.id],
+                            m, "a member", transfers[m.id], player,
                             onOpen = { nav.navigate(Routes.groupMedia(groupId, m.id)) },
                             onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
                             sender = if (sameAuthor) null else (m.senderName ?: "Someone"),
@@ -500,6 +507,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
             DeleteMessageDialog("The other members keep theirs.", onDismiss = { deleting = null }, onDelete = {
                 deleting = null
                 if (answering?.id == m.id) answering = null
+                if (player.current == m.id) player.stop()
                 scope.launch {
                     runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
                 }
@@ -509,7 +517,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
 
         HorizontalDivider(color = Mesh.Line)
         answering?.let { m -> ReplyBar(quoteOf(m, "")) { answering = null } }
-        Row(
+        if (note != null) VoiceBar(note, onDiscard = { repo.voice.discard(groupKey(groupId)) }, onSend = ::sendVoice)
+        else Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -539,7 +548,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
                 ),
             )
-            IconButton(
+            if (draft.isBlank() && canSend) MicButton(repo, groupKey(groupId), player) { error = it }
+            else IconButton(
                 onClick = ::send,
                 enabled = draft.isNotBlank() && canSend,
                 modifier = Modifier.size(44.dp).clip(CircleShape).background(if (draft.isNotBlank() && canSend) Mesh.Teal else Mesh.Outline),

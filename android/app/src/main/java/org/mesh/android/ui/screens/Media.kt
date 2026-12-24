@@ -87,6 +87,7 @@ import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TransferProgress
+import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.DarkSystemBars
@@ -115,6 +116,7 @@ fun extensionFor(mime: String): String = when (mime) {
     "image/gif" -> "gif"
     "video/mp4" -> "mp4"
     "application/pdf" -> "pdf"
+    VOICE_MIME -> "aac"
     else -> android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
 }
 
@@ -252,7 +254,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
     }
 }
 
-private fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
+internal fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
     val size = media.size.toLong()
     if (m.outgoing) {
         return when (media.upload) {

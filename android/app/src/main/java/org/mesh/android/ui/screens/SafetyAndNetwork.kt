@@ -335,7 +335,7 @@ private fun AutoDownloadRules(repo: MeshRepository) {
         modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 8.dp),
     )
     Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
-        RuleRow("Photos", rules.images) { repo.mediaRules.set(rules.copy(images = it)) }
+        RuleRow("Photos and voice messages", rules.images) { repo.mediaRules.set(rules.copy(images = it)) }
         HorizontalDivider(color = Mesh.LineSoft)
         RuleRow("Videos", rules.videos) { repo.mediaRules.set(rules.copy(videos = it)) }
         HorizontalDivider(color = Mesh.LineSoft)

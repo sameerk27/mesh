@@ -785,7 +785,10 @@ Many networks let no connection in, so contacts can't reach a helper there direc
 |---|---|---|
 | Image | Decode → strip EXIF and all metadata → longest side 2048 px → WebP (quality 80) | ~1 MB typical, 10 MB hard cap |
 | Video | Media3 Transformer → H.264/AAC, 720p, about 1.5 Mbps, metadata stripped | 3 minutes / 50 MB direct; 25 MB if it has to go through a mailbox |
+| Voice message | Recorded in the app: AAC, mono, 44.1 kHz, about 32 kbps, as a bare ADTS stream, which has no room for metadata | 10 minutes, about 2.5 MB |
 | File/other | As is | 25 MB |
+
+A voice message is `mime` `audio/aac` with `duration_ms` and no `file_name` (§8.2); a sound file sent as a file has a name. An app without voice messages shows it as a file.
 
 A "send original" option skips recompression but keeps the metadata stripping and the caps.
 
