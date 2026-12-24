@@ -635,13 +635,30 @@ pub struct MyIdentity {
     pub short_id: String,
 }
 
+/// This phone's own helper node, when it is one of our nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum HelperState {
+    /// Not running: it waits for the charger, say, or was switched off.
+    Off,
+    /// Running, but contacts on other networks can't connect to it.
+    Running,
+    /// Contacts can leave messages on it from other networks: at a public
+    /// address, through a relay, or through Tor.
+    Reachable,
+}
+
 /// The connection strip on the chats list (screen 2).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ConnectionInfo {
     /// Networking is running (an identity exists and `start` was called).
     pub online: bool,
+    /// Enabled nodes on other devices, and how many of them we have a
+    /// connection to.
     pub nodes: u32,
     pub nodes_connected: u32,
+    /// Our own helper, apart from `nodes`: reaching a node on this very phone
+    /// doesn't mean that we are connected to anything. `None` if we have none.
+    pub helper: Option<HelperState>,
     /// Relay reservations held, so contacts can reach us behind NAT.
     pub relays: u32,
     /// Another device confirmed a public address of ours (AutoNAT): direct

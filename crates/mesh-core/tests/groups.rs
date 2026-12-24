@@ -485,6 +485,174 @@ async fn fallback_rotation_updates_our_group_card() {
     }
 }
 
+/// Removing a contact leaves the groups we share alone: what they wrote
+/// stays, and both keep writing there, but they are no contact any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_contact_keeps_shared_groups() {
+    let net = FakeNet::new(0xDE1, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let (_, refs) = form_group(&a, &[&b], "Still here").await;
+    b.core.send_group_text(refs[1], "before", None).unwrap();
+    until("before", 30, || a.texts(refs[0]).contains(&"before".to_string())).await;
+
+    let bob = a.core.contacts().unwrap()[0].id;
+    a.core.remove_contact(bob).unwrap();
+    assert!(a.core.contacts().unwrap().is_empty());
+    assert!(matches!(a.core.send_text(bob, "psst", None), Err(CoreError::ContactNotAccepted)));
+    assert!(a.texts(refs[0]).contains(&"before".to_string()), "group history stays");
+
+    a.core.send_group_text(refs[0], "from Alice", None).unwrap();
+    b.core.send_group_text(refs[1], "from Bob", None).unwrap();
+    until("Bob shows it", 30, || b.texts(refs[1]).contains(&"from Alice".to_string())).await;
+    until("Alice shows it", 30, || a.texts(refs[0]).contains(&"from Bob".to_string())).await;
+
+    // Bob still has Alice as a contact, so his app sends her his new cards.
+    // That is no contact request.
+    b.core.set_display_name("Robert").unwrap();
+    until("the group has his new name", 30, || {
+        a.core.group_members(refs[0]).unwrap().iter().any(|m| m.display_name == "Robert") && b.core.outbox_len().unwrap() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(a.core.contacts().unwrap().is_empty(), "nobody asked");
+
+    // Scanning his code makes him a contact again, and tells him where Alice
+    // is now: her address changed when she removed him.
+    let secret = |signed: &[u8]| {
+        let signed = mesh_proto::SignedContactCard::decode(signed).unwrap();
+        mesh_proto::ContactCard::decode(signed.card.as_slice()).unwrap().locator_secret
+    };
+    let alice_at_bob = b.core.contacts().unwrap()[0].id;
+    let before = secret(&b.core.contact(alice_at_bob).unwrap().card);
+    assert!(a.core.retired_locator_secrets().unwrap().iter().any(|old| old.as_slice() == before));
+    assert_eq!(a.core.add_contact(&b.core.my_contact_card_qr().unwrap()).unwrap(), bob);
+    a.core.establish_session(bob, None).unwrap();
+    until("Bob has her new card", 30, || secret(&b.core.contact(alice_at_bob).unwrap().card) != before).await;
+    a.core.send_text(bob, "psst", None).unwrap();
+    until("Bob reads it", 30, || b.core.messages(alice_at_bob).unwrap().iter().any(|m| m.body == MessageBody::Text("psst".into()))).await;
+    for p in [a, b] {
+        p.stop().await;
+    }
+}
+
+/// An invite doesn't outlive the contact: who we removed can't join by it any
+/// more, and an invite from someone we removed or blocked can still be declined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invites_and_removed_contacts() {
+    let net = FakeNet::new(0xDE2, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    // Bob stays known to Alice through this group.
+    form_group(&a, &[&b], "Shared").await;
+    let bob = a.core.contacts().unwrap()[0].id;
+    let (carol, alice_at_carol) = pair(&a, &c);
+    let mut gids = Vec::new();
+    for name in ["One", "Two", "Three"] {
+        let g = a.core.create_group(name, &[bob, carol]).unwrap();
+        gids.push((g, a.core.group(g).unwrap().group_id));
+    }
+    let invited = |p: &Peer| gids.iter().all(|(_, gid)| p.group(gid).is_some_and(|g| g.state == GroupState::Invited));
+    until("the invites arrive", 30, || invited(&b) && invited(&c)).await;
+
+    a.core.remove_contact(bob).unwrap();
+    let (one, gid) = gids[0];
+    b.core.accept_group_invite(b.group(&gid).unwrap().id).unwrap();
+    until("Bob's answer is out", 30, || b.core.outbox_len().unwrap() == 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.core.group(one).unwrap().member_count, 1, "Bob isn't let in");
+
+    let decline = |i: usize| {
+        let g = c.group(&gids[i].1).unwrap().id;
+        c.core.decline_group_invite(g).unwrap();
+        assert_eq!(c.core.group(g).unwrap().state, GroupState::Declined);
+    };
+    c.core.block_contact(alice_at_carol).unwrap();
+    decline(0);
+    c.core.unblock_contact(alice_at_carol).unwrap();
+    c.core.remove_contact(alice_at_carol).unwrap();
+    decline(1);
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// Carol declined, removed Alice, and later added her back. Alice's next
+/// invite to the same group is answered to her, and works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invited_again_after_a_new_start() {
+    let net = FakeNet::new(0xDE3, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let c = Peer::new(&net, "Carol");
+    let (carol, alice) = pair(&a, &c);
+    let g = a.core.create_group("Again", &[carol]).unwrap();
+    let gid = a.core.group(g).unwrap().group_id;
+    let invited = || c.group(&gid).is_some_and(|v| v.state == GroupState::Invited);
+    until("the invite arrives", 30, invited).await;
+    let local = c.group(&gid).unwrap().id;
+    c.core.decline_group_invite(local).unwrap();
+    let quiet = || a.core.outbox_len().unwrap() == 0 && c.core.outbox_len().unwrap() == 0;
+    until("her answer is out", 30, quiet).await;
+
+    c.core.remove_contact(alice).unwrap();
+    assert!(matches!(c.core.contact(alice), Err(CoreError::NoSuchContact)), "no group needs her");
+    let alice = c.core.add_contact(&a.core.my_contact_card_qr().unwrap()).unwrap();
+    c.core.establish_session(alice, None).unwrap();
+    until("Alice has Carol's card", 30, quiet).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    a.core.invite_to_group(g, &[carol]).unwrap();
+    until("the second invite arrives", 30, invited).await;
+    c.core.accept_group_invite(local).unwrap();
+    until("Carol joined", 30, || converged(&[&a, &c], &gid, 2)).await;
+    for p in [a, c] {
+        p.stop().await;
+    }
+}
+
+/// An invite that never got out goes with the contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_invite_goes_with_the_contact() {
+    let net = FakeNet::new(0xDE4, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let d = Peer::with(&net, "Dave", fast(), false);
+    let (dave, _) = pair(&a, &d);
+    net.set_online(&d.ik, false);
+    a.core.create_group("Late", &[dave]).unwrap();
+    assert!(a.core.outbox_len().unwrap() > 0);
+    a.core.remove_contact(dave).unwrap();
+    assert_eq!(a.core.outbox_len().unwrap(), 0);
+    assert!(matches!(a.core.contact(dave), Err(CoreError::NoSuchContact)));
+    for p in [a, d] {
+        p.stop().await;
+    }
+}
+
+/// Leaving a removed contact's node takes our group inboxes there along, so
+/// the group gets our card without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn groups_learn_that_we_left_a_node() {
+    const HOME: &str = "/dns4/home.example/udp/4001/quic-v1/p2p/12D3KooWHome";
+    let net = FakeNet::new(0xDE5, Faults::default());
+    let a = Peer::new(&net, "Alice");
+    let b = Peer::new(&net, "Bob");
+    let c = Peer::new(&net, "Carol");
+    b.core.add_paired_node(HOME).unwrap();
+    let (bob, _) = pair(&a, &b);
+    a.core.use_offered_node(bob, HOME).unwrap();
+    let (gid, _) = form_group(&a, &[&c], "Moved").await;
+    let epoch = a.group(&gid).unwrap().epoch;
+    assert!(a.core.remove_contact(bob).unwrap(), "his node goes");
+    until("Carol has the new card", 30, || {
+        converged(&[&a, &c], &gid, 2) && c.group(&gid).unwrap().epoch == epoch + 1
+    })
+    .await;
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
 /// docs/TOR_PLAN.md T7: our phone's own address is for contacts. A group's
 /// members never get it, and joining one still takes a node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

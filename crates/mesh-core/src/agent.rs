@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{decode_node_pairing, locator_epoch, locator_record_key, seal_locator, verify_one_time_key};
@@ -62,6 +62,10 @@ pub struct AgentConfig {
     pub relays: usize,
     /// Keep this many one-time keys on each mailbox (§7.4: up to 50).
     pub one_time_keys: u32,
+    /// Whether this phone's own helper node runs, if it has one. While it
+    /// doesn't, we leave its mailbox alone: trying to reach it, last of all
+    /// through Tor, would hold up the other nodes.
+    pub own_node_runs: Arc<AtomicBool>,
 }
 
 impl Default for AgentConfig {
@@ -76,6 +80,7 @@ impl Default for AgentConfig {
             locator_refresh: Duration::from_secs(6 * 3600),
             relays: 2,
             one_time_keys: 50,
+            own_node_runs: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -89,6 +94,9 @@ const GREET: usize = 8;
 /// After a node's onion address didn't answer, leave it alone for this long:
 /// each try can take [`ONION_REQUEST`], and starts Tor.
 const ONION_NODE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// When Tor is back we try everything again, but at most this often: on a weak
+/// network it comes and goes.
+const TOR_BACK_GAP: Duration = Duration::from_secs(120);
 /// Re-send the allowlist to our phone nodes this often, in case a push was lost.
 const ALLOWLIST_REFRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -206,6 +214,7 @@ impl Agent {
             tokio::spawn(relay_loop(shared.clone(), nodes)),
             tokio::spawn(crate::transfer::run(shared.clone())),
             tokio::spawn(greet_loop(shared.clone())),
+            tokio::spawn(tor_loop(shared.clone())),
         ];
         Ok(Self { shared, tasks })
     }
@@ -306,6 +315,11 @@ impl Agent {
         self.shared.sync_mailboxes().await
     }
 
+    /// Start a mailbox sync, without waiting for it.
+    pub fn sync_soon(&self) {
+        self.shared.sync_now.notify_one();
+    }
+
     /// Set or clear the UnifiedPush endpoint our mailboxes wake (§7.5). If it
     /// changed, every node is told on a mailbox sync that starts right away.
     pub fn set_push_endpoint(&self, endpoint: Option<&str>) -> Result<()> {
@@ -344,11 +358,8 @@ impl Agent {
     /// The network changed (§6.4 step 4): drop cached locators, retry the
     /// outbox, republish, and connect to contacts again.
     pub fn on_network_changed(&self) -> Result<()> {
-        self.shared.transport.clear_cache();
-        self.shared.onion_nodes_down.lock().expect("nodes lock").clear();
         self.shared.addresses_changed.notify_one();
-        self.shared.greet_now.notify_one();
-        self.shared.core.on_network_changed()
+        self.shared.retry_all()
     }
 
     /// Wait until the outbox is empty, up to `max`. Returns whether it is.
@@ -452,6 +463,33 @@ async fn greet_loop(s: Arc<Shared>) {
     loop {
         s.greet().await;
         s.greet_now.notified().await;
+    }
+}
+
+/// What failed while Tor was away waits for a retry that can be minutes off,
+/// and contacts were greeted in vain: do both again once Tor is back, as after
+/// a network change.
+async fn tor_loop(s: Arc<Shared>) {
+    if !s.transport.tor() {
+        return;
+    }
+    let mut up = false;
+    let mut due = false;
+    let mut last: Option<Instant> = None;
+    loop {
+        let tor = s.net.addresses().await.ok().and_then(|a| a.tor);
+        let was = std::mem::replace(&mut up, tor.is_some_and(|t| t.state == mesh_net::TorState::Reachable));
+        due |= up && !was;
+        if due && up && last.is_none_or(|t| t.elapsed() >= TOR_BACK_GAP) {
+            due = false;
+            last = Some(Instant::now());
+            // Our nodes may only be reachable through Tor too.
+            s.sync_now.notify_one();
+            if let Err(e) = s.retry_all() {
+                tracing::warn!(error = %e, "cannot retry now that Tor is back");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -626,6 +664,9 @@ impl Shared {
         let _one = self.sync_lock.lock().await;
         let mut set = JoinSet::new();
         for acct in self.core.mailbox_accounts()? {
+            if acct.kind == NodeKind::Own && !self.cfg.own_node_runs.load(Ordering::Relaxed) {
+                continue;
+            }
             let s = self.clone();
             set.spawn(async move {
                 let r = s.sync_one(&acct).await;
@@ -646,6 +687,14 @@ impl Shared {
             }
         }
         Ok(total)
+    }
+
+    /// Forget what failed: retry the outbox and connect to contacts again.
+    fn retry_all(&self) -> Result<()> {
+        self.transport.clear_cache();
+        self.onion_nodes_down.lock().expect("nodes lock").clear();
+        self.greet_now.notify_one();
+        self.core.on_network_changed()
     }
 
     /// Connect to a node of ours: at its direct addresses, then through Tor.
@@ -673,6 +722,7 @@ impl Shared {
                 }
             }
             let patience = if onion { ONION_REQUEST } else { REQUEST };
+            let network = self.transport.network();
             match timeout(patience, self.net.dial(node, vec![addr.clone()])).await {
                 Ok(Ok(())) => {
                     self.onion_nodes_down.lock().expect("nodes lock").remove(&node);
@@ -681,7 +731,8 @@ impl Shared {
                 Ok(Err(e)) => why.push(e.to_string()),
                 Err(_) => why.push("dial timed out".into()),
             }
-            if onion {
+            // A try that began before the network changed says nothing now.
+            if onion && self.transport.network() == network {
                 self.onion_nodes_down.lock().expect("nodes lock").insert(node, Instant::now());
             }
         }

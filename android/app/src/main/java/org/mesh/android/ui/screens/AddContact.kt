@@ -52,6 +52,7 @@ import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
+import org.mesh.android.ui.go
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
@@ -104,7 +105,11 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                     when {
                         r == null -> CircularProgressIndicator(color = Mesh.Teal)
                         r.isSuccess -> QrCode(r.getOrThrow(), Modifier.size(232.dp), "Your contact QR code")
-                        else -> NoCard(r.exceptionOrNull()!!, hasTor && !torDialing, onScan = { nav.navigate(Routes.scan(ScanMode.CONTACT)) }) { nav.navigate(Routes.NETWORK) }
+                        else -> NoCard(r.exceptionOrNull()!!, hasTor && !torDialing, onScan = { nav.navigate(Routes.scan(ScanMode.CONTACT)) }) {
+                            // A tab: leave this screen first, or that tab would lead back here.
+                            nav.popBackStack(Routes.ADD, inclusive = true)
+                            go(nav, Routes.NETWORK)
+                        }
                     }
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {

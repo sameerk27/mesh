@@ -742,6 +742,144 @@ async fn deleting_messages_and_chats_is_local() {
     bob.stop().await;
 }
 
+/// Removing a contact takes the chat along and shuts them out; scanning
+/// their code again starts over, and both sides can message.
+#[tokio::test]
+async fn a_removed_contact_can_be_added_again() {
+    let net = FakeNet::new(26, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "hi", None).unwrap();
+    until("hi", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+    bob.core.send_text(alice_id, "hello", None).unwrap();
+    until("hello", 10, || texts(&alice.core, bob_id, false).len() == 1).await;
+
+    alice.core.block_contact(bob_id).unwrap();
+    assert!(matches!(alice.core.remove_contact(bob_id), Err(CoreError::ContactBlocked)), "that would undo the block");
+    alice.core.unblock_contact(bob_id).unwrap();
+
+    until("the unblock card is out", 10, || alice.core.outbox_len().unwrap() == 0).await;
+
+    assert!(!alice.core.remove_contact(bob_id).unwrap(), "we used no node of his");
+    assert!(alice.core.contacts().unwrap().is_empty());
+    assert!(matches!(alice.core.contact(bob_id), Err(CoreError::NoSuchContact)));
+    assert!(matches!(alice.core.remove_contact(bob_id), Err(CoreError::NoSuchContact)));
+    assert!(!alice.core.retired_locator_secrets().unwrap().is_empty(), "Bob's card no longer finds us");
+    assert_eq!(texts(&bob.core, alice_id, false), ["hi"], "Bob keeps his copy");
+
+    // Bob isn't told and writes on. Alice drops it: an error would leave it at
+    // the head of his queue, and hold up everything after it for weeks.
+    bob.core.send_text(alice_id, "anyone?", None).unwrap();
+    until("Bob's message is out", 10, || bob.core.outbox_len().unwrap() == 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!alice.pump.is_finished(), "receiving it failed");
+    assert!(alice.core.contacts().unwrap().is_empty(), "his app sending is no request");
+
+    let bob_id = alice.core.add_contact(&bob.core.my_contact_card_qr().unwrap()).unwrap();
+    assert!(alice.core.establish_session(bob_id, None).unwrap());
+    assert!(alice.core.messages(bob_id).unwrap().is_empty(), "a new chat");
+    // Bob writes first. He has a session with Alice that she deleted; her
+    // card, sent on adding him, gives him one she can read.
+    until("Alice's card is out", 10, || alice.core.outbox_len().unwrap() == 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bob.core.send_text(alice_id, "welcome back", None).unwrap();
+    until("Bob's message", 10, || texts(&alice.core, bob_id, false) == ["welcome back"]).await;
+    alice.core.send_text(bob_id, "me again", None).unwrap();
+    until("Alice's reply", 10, || texts(&bob.core, alice_id, false) == ["hi", "me again"]).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Alice removed Bob, who doesn't know. Scanning her code again asks her, as
+/// for a stranger, and once she accepts both can message.
+#[tokio::test]
+async fn a_removed_contact_can_ask_again() {
+    use mesh_proto::{ContactCard, Message, SignedContactCard};
+    let net = FakeNet::new(27, Faults::default());
+    let mut alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "hi", None).unwrap();
+    until("hi", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+    until("receipts are out", 10, || bob.core.outbox_len().unwrap() == 0).await;
+    alice.core.remove_contact(bob_id).unwrap();
+    // Cards carry whole seconds, and only a newer one counts.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    alice.drain_events();
+
+    assert_eq!(bob.core.add_contact(&alice.core.my_contact_card_qr().unwrap()).unwrap(), alice_id, "still a contact there");
+    assert!(bob.core.establish_session(alice_id, None).unwrap(), "a new session, which opens with his card");
+    until("Bob's request", 10, || alice.core.contacts().unwrap().len() == 1).await;
+    let c = alice.core.contacts().unwrap().remove(0);
+    assert_eq!(c.state, ContactState::Request);
+    assert_ne!(c.id, bob_id, "nothing meant for the old chat ends up in this one");
+    assert!(alice.drain_events().iter().any(|e| matches!(e, Event::ContactRequest { contact, .. } if *contact == c.id)));
+
+    alice.core.accept_contact(c.id).unwrap();
+    bob.core.send_text(alice_id, "me again", None).unwrap();
+    until("Bob's message", 10, || texts(&alice.core, c.id, false) == ["me again"]).await;
+    alice.core.send_text(c.id, "welcome back", None).unwrap();
+    until("Alice's reply", 10, || texts(&bob.core, alice_id, false) == ["hi", "welcome back"]).await;
+    let secret = |signed: &[u8]| {
+        let signed = SignedContactCard::decode(signed).unwrap();
+        ContactCard::decode(signed.card.as_slice()).unwrap().locator_secret
+    };
+    let held = secret(&bob.core.contact(alice_id).unwrap().card);
+    assert!(!alice.core.retired_locator_secrets().unwrap().iter().any(|old| old.as_slice() == held), "her current address");
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Bob asked, and Alice deleted the request without an answer. His app goes on
+/// sending on the session it has, which opens with her fallback key and so
+/// would open again. None of that asks anew.
+#[tokio::test]
+async fn a_deleted_request_stays_deleted() {
+    let net = FakeNet::new(29, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let alice_id = bob.core.add_contact(&alice.core.my_contact_card_qr().unwrap()).unwrap();
+    bob.core.establish_session(alice_id, None).unwrap();
+    until("Bob's request", 10, || alice.core.contacts().unwrap().len() == 1).await;
+    alice.core.remove_contact(alice.core.contacts().unwrap()[0].id).unwrap();
+
+    bob.core.set_display_name("Robert").unwrap();
+    bob.core.send_text(alice_id, "hello?", None).unwrap();
+    until("Bob's app sent it all", 10, || bob.core.outbox_len().unwrap() == 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!alice.pump.is_finished(), "receiving it failed");
+    assert!(alice.core.contacts().unwrap().is_empty(), "nobody asked again");
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Removing a contact also leaves the node we have from them, unless another
+/// contact offers the same one.
+#[tokio::test]
+async fn removing_a_contact_leaves_their_node() {
+    const HOME: &str = "/dns4/home.example/udp/4001/quic-v1/p2p/12D3KooWHome";
+    let net = FakeNet::new(28, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let carol = Peer::mem(&net, "Carol");
+    bob.core.add_paired_node(HOME).unwrap();
+    carol.core.add_paired_node(HOME).unwrap();
+    let (bob_id, _) = pair(&alice, &bob);
+    let (carol_id, _) = pair(&alice, &carol);
+    let node = alice.core.use_offered_node(bob_id, HOME).unwrap();
+    let uses_it = || alice.core.nodes().unwrap().iter().any(|n| n.id == node);
+
+    assert!(!alice.core.remove_contact(bob_id).unwrap());
+    assert!(uses_it(), "Carol offers it too");
+    assert!(alice.core.remove_contact(carol_id).unwrap());
+    assert!(!uses_it());
+    assert!(!alice.core.nodes().unwrap().is_empty(), "our other nodes stay");
+    for p in [alice, bob, carol] {
+        p.stop().await;
+    }
+}
+
 /// P11-d: after unblocking, both sides can message again.
 #[tokio::test]
 async fn an_unblocked_contact_can_message_again() {

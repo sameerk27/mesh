@@ -311,6 +311,22 @@ fn invite_key(g: GroupRef, ik: &[u8]) -> String {
     format!("group_invite:{g}:{}", hex(ik))
 }
 
+/// Take back our open invites to `c`, whom we remove as a contact: those that
+/// still wait to go out, and the note that makes us add them when they accept.
+pub(crate) fn withdraw_invites(db: &Db<'_>, c: &ContactRow) -> Result<()> {
+    for g in db.groups()? {
+        let key = invite_key(g.id, &c.identity_key);
+        if db.setting(&key)?.is_none() {
+            continue;
+        }
+        db.set_setting(&key, None)?;
+        if db.group_member(g.id, &c.identity_key)?.is_none() {
+            db.outbox_clear_group_member(g.id, c.id)?;
+        }
+    }
+    Ok(())
+}
+
 fn change(c: Change) -> GroupChange {
     GroupChange { change: Some(c) }
 }
@@ -805,6 +821,8 @@ impl<'a, 'c> Cx<'a, 'c> {
             Some(g) => {
                 // Invited again after leaving or declining: history stays.
                 self.db.set_group_state(g.id, GroupState::Invited)?;
+                // The answer goes to who invited us now.
+                self.db.set_group_invited_by(g.id, c.id)?;
                 g.id
             }
         };
@@ -1391,9 +1409,16 @@ impl<'a, 'c> Cx<'a, 'c> {
             return bad("no pending invite");
         }
         let inviter = match row.invited_by {
-            Some(id) => self.db.contact(id)?.ok_or(CoreError::NoSuchContact)?,
-            None => return Err(CoreError::NoSuchContact),
+            Some(id) => self.db.contact(id)?,
+            None => None,
         };
+        if !accept && !inviter.as_ref().is_some_and(|c| check_direct(c).is_ok()) {
+            // Blocked or removed since: there is nobody to answer.
+            self.db.set_group_state(g, GroupState::Declined)?;
+            self.changed(g);
+            return Ok(());
+        }
+        let inviter = inviter.ok_or(CoreError::NoSuchContact)?;
         check_direct(&inviter)?;
         let card = if accept { Some(self.me.make_group_card(self.db, g, &row.group_id)?) } else { None };
         let j = GroupJoin { group_id: row.group_id.to_vec(), accept, card, invite_epoch: row.epoch };

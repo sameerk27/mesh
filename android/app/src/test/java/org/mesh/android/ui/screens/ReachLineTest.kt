@@ -5,7 +5,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.NodeRole
 import org.mesh.ffi.ConnectionInfo
+import org.mesh.ffi.HelperState
 import org.mesh.ffi.Reachability
 import org.mesh.ffi.TorState
 
@@ -18,8 +20,10 @@ class ReachLineTest {
         relays: UInt = 0u,
         direct: Boolean = false,
         tor: TorState? = null,
+        helper: HelperState? = null,
     ) = ConnectionInfo(
-        online = online, nodes = nodes, nodesConnected = connected, relays = relays, direct = direct, tor = tor, outbox = 0uL,
+        online = online, nodes = nodes, nodesConnected = connected, helper = helper, relays = relays, direct = direct, tor = tor,
+        outbox = 0uL,
     )
 
     private fun line(c: ConnectionInfo, net: NetKind = NetKind.MOBILE, reach: Reachability? = null) = reachLine(c, net, reach)
@@ -41,8 +45,64 @@ class ReachLineTest {
         fun alone(tor: TorState) = line(conn(nodes = 0u, connected = 0u, tor = tor))
         assertEquals(true, alone(TorState.REACHABLE).second)
         assertTrue(alone(TorState.REACHABLE).first.contains("Nobody else can"))
-        assertTrue(alone(TorState.STARTING).first.startsWith("Starting Tor"))
+        assertTrue(alone(TorState.STARTING).first.startsWith("Connecting to Tor"))
         listOf(TorState.STARTING, TorState.UNAVAILABLE, TorState.FAILED).forEach { assertFalse(alone(it).second) }
+    }
+
+    /** Nodes that are away don't hide that contacts get in through Tor. */
+    @Test
+    fun torCountsWhileNodesAreAway() {
+        val away = conn(connected = 0u, tor = TorState.REACHABLE)
+        assertTrue(line(away).first.startsWith("Reachable through Tor"))
+        assertEquals("Connected · through Tor" to true, stripLine(away, NetKind.WIFI))
+        assertFalse(stripLine(conn(connected = 0u, tor = TorState.STARTING), NetKind.WIFI).second)
+        assertEquals("No internet connection" to false, stripLine(away, NetKind.NONE))
+    }
+
+    /**
+     * The helper runs on this very phone. With it alone, and Tor still
+     * starting, the app said "Connected · via mailbox" while messages waited.
+     */
+    @Test
+    fun ourOwnHelperIsNoConnection() {
+        fun only(helper: HelperState, tor: TorState? = null) = conn(nodes = 0u, connected = 0u, helper = helper, tor = tor)
+        val starting = only(HelperState.REACHABLE, TorState.STARTING)
+        assertFalse(starting.connected)
+        assertEquals("Connecting to Tor…" to false, stripLine(starting, NetKind.MOBILE))
+        assertFalse(line(starting).second)
+
+        listOf(HelperState.OFF, HelperState.RUNNING).forEach { h ->
+            assertFalse(stripLine(only(h), NetKind.WIFI).second)
+            assertFalse(line(only(h)).second)
+        }
+        assertTrue(line(only(HelperState.OFF)).first.startsWith("This phone's helper is off"))
+        assertTrue("contacts get to it from anywhere", stripLine(only(HelperState.REACHABLE), NetKind.WIFI).second)
+        assertTrue(line(only(HelperState.REACHABLE)).second)
+        // Also while a node elsewhere is away: the strip, the status and the headline agree.
+        val nodeAway = conn(connected = 0u, helper = HelperState.REACHABLE)
+        assertTrue(stripLine(nodeAway, NetKind.WIFI).second && line(nodeAway, net = NetKind.WIFI).second)
+        assertEquals("Connected · through Tor" to true, stripLine(only(HelperState.OFF, TorState.REACHABLE), NetKind.MOBILE))
+    }
+
+    /** "Same Wi-Fi" means nothing on mobile data. */
+    @Test
+    fun withoutTorOnlyWifiIsLeft() {
+        listOf(
+            conn(nodes = 0u, connected = 0u, tor = TorState.UNAVAILABLE),
+            conn(nodes = 0u, connected = 0u, helper = HelperState.RUNNING),
+        ).forEach { c ->
+            assertTrue(stripLine(c, NetKind.WIFI).first.startsWith("Same Wi-Fi only"))
+            assertTrue(stripLine(c, NetKind.MOBILE).first.startsWith("Not connected"))
+            assertTrue(line(c, net = NetKind.WIFI).first.contains("same Wi-Fi"))
+            assertFalse(line(c, net = NetKind.MOBILE).first.contains("same Wi-Fi"))
+        }
+    }
+
+    @Test
+    fun theHelperSaysWhatItWaitsFor() {
+        assertTrue(helperOffLine(NodeRole.OFF, mobileData = true).contains("Settings"))
+        assertTrue(helperOffLine(NodeRole.HELPER, mobileData = false).endsWith("the charger and Wi-Fi"))
+        assertTrue(helperOffLine(NodeRole.HELPER, mobileData = true).endsWith("the charger and a connection"))
     }
 
     @Test

@@ -136,7 +136,7 @@ class MeshRepository(context: Context) : EventListener {
     val preparing: StateFlow<Map<Long, MediaKind>> = _preparing.asStateFlow()
 
     private val _sendErrors = MutableStateFlow<Map<Long, String>>(emptyMap())
-    /** A background media send failed, by chat key; the chat shows it, then [sendErrorShown]. */
+    /** A send failed, by chat key; the chat shows it, then [sendErrorShown]. */
     val sendErrors: StateFlow<Map<Long, String>> = _sendErrors.asStateFlow()
 
     /**
@@ -157,6 +157,30 @@ class MeshRepository(context: Context) : EventListener {
                 _sendErrors.update { it + (chat to e.userMessage()) }
             } finally {
                 _preparing.update { it - chat }
+            }
+        }
+    }
+
+    /**
+     * Send a text, also in the app's scope: while the core restarts this waits
+     * for it, and leaving the chat meanwhile must not lose the message.
+     * [onFailed] gives the screen, if still there, its text back.
+     */
+    fun sendTextInBackground(chat: Long, text: String, onFailed: () -> Unit) {
+        _sendErrors.update { it - chat }
+        scope.launch {
+            try {
+                io {
+                    if (chat < 0) sendGroupText(-chat, text) else sendText(chat, text)
+                    Unit
+                }
+                refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "text send failed", e)
+                onFailed()
+                _sendErrors.update { it + (chat to e.userMessage()) }
             }
         }
     }
@@ -506,21 +530,30 @@ class MeshRepository(context: Context) : EventListener {
         _pendingChat.value = contact
     }
 
-    fun chatShown() {
-        _pendingChat.value = null
+    /** [contact] was opened, or can't be. A chat asked for since stays pending. */
+    fun chatShown(contact: Long) {
+        _pendingChat.compareAndSet(contact, null)
     }
 
     fun onNetworkChanged(kind: NetKind) {
         _net.value = kind
+        if (kind == NetKind.NONE) {
+            // Trying again now would fail, and make the next try wait longer.
+            scope.launch(Dispatchers.IO) { _connection.value = runCatching { client.connection() }.getOrNull() }
+        } else {
+            retryNow()
+        }
+    }
+
+    /** Try everything that waits again now. */
+    fun retryNow() {
         scope.launch(Dispatchers.IO) {
             runCatching { client.onNetworkChanged() }
             _connection.value = runCatching { client.connection() }.getOrNull()
         }
         // A start that failed for want of a network: try again now.
-        if (kind != NetKind.NONE) {
-            startBackoffMs = START_RETRY_MIN_MS
-            reconcile()
-        }
+        startBackoffMs = START_RETRY_MIN_MS
+        reconcile()
     }
 
     // ───── EventListener: background thread, never block ─────

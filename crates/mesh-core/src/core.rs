@@ -94,6 +94,48 @@ pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
 const DEVICE_ONION: &str = "device_onion";
 const ONION_GENERATION: &str = "onion_generation";
 
+/// Setting: we removed this contact once, and the IDs of the sessions we had
+/// with them. Kept when they are added again: they weren't told, and their app
+/// may go on sending on those sessions.
+fn removed_key(identity_key: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    identity_key.iter().fold("removed_contact.".to_owned(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The sessions from before we removed them; `None` if we never did.
+fn removed_sessions(db: &Db<'_>, identity_key: &[u8; 32]) -> Result<Option<Vec<String>>> {
+    let ids = db.setting(&removed_key(identity_key))?;
+    Ok(ids.map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect()))
+}
+
+/// Remember `sessions` for [`removed_sessions`], next to the earlier ones.
+fn note_removed_sessions(db: &Db<'_>, identity_key: &[u8; 32], sessions: Vec<String>) -> Result<()> {
+    const KEEP: usize = 100;
+    let mut ids = removed_sessions(db, identity_key)?.unwrap_or_default();
+    for s in sessions {
+        if !ids.contains(&s) {
+            ids.push(s);
+        }
+    }
+    let skip = ids.len().saturating_sub(KEEP);
+    db.set_setting(&removed_key(identity_key), Some(&ids[skip..].join(",")))?;
+    Ok(())
+}
+
+/// Send a contact our current card if we removed them before: they may only
+/// have the one from then, which no longer leads to us.
+fn send_card_after_removal(db: &Db<'_>, me: &mut Me, contact: ContactId) -> Result<()> {
+    let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+    if removed_sessions(db, &c.identity_key)?.is_none() || !has_address(db)? {
+        return Ok(());
+    }
+    let card = me.make_card(db, Some(contact))?;
+    enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+}
+
 /// The name our onion service is kept under ([`mesh_net::TorConfig::onion_name`]).
 /// A new one after each block, so a new address: the blocked contact knows
 /// the old one, as they know the old locator secret (§6.3).
@@ -284,6 +326,9 @@ pub(crate) struct Inner {
     stopping: AtomicBool,
     /// When [`Inner::housekeeping`] last ran (ms).
     last_housekeeping: AtomicU64,
+    /// Counts [`MeshCore::on_network_changed`]: a send that began before one
+    /// and fails after it is tried again soon, like everything else.
+    pub(crate) retry_round: AtomicU64,
 }
 
 /// One allowlist entry for a phone node (§7.6.4): an IK that may register,
@@ -397,6 +442,37 @@ fn take_node(db: &Db<'_>, contact: ContactId, addrs: &[String], availability: u3
         db.set_node_from(id, contact)?;
     }
     Ok(id)
+}
+
+/// Stop using the nodes we have from `contact`, who is about to be removed:
+/// their owner would go on seeing our address and when we are online. One that
+/// another contact offers too is from that contact now. Returns whether a node
+/// went.
+fn leave_nodes_of(db: &Db<'_>, contact: ContactId) -> Result<bool> {
+    let mut left = false;
+    for n in db.nodes()? {
+        if n.kind != NodeKind::Contact || db.node_from(n.id)? != Some(contact) {
+            continue;
+        }
+        let other = db.contacts()?.into_iter().find(|c| {
+            c.id != contact
+                && c.state == ContactState::Accepted
+                && card_of(c).is_ok_and(|card| offers(&card).iter().any(|(a, _)| same_node(&a[0], &n.addr)))
+        });
+        match other {
+            Some(c) => db.set_node_from(n.id, c.id)?,
+            None => {
+                db.remove_node(n.id)?;
+                left = true;
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Whether there is an address to put in our card.
+fn has_address(db: &Db<'_>) -> Result<bool> {
+    Ok(!pick_mailboxes(db.nodes()?).is_empty() || !device_addrs(db)?.is_empty())
 }
 
 /// `contact` sent a newer card: the nodes we have from them are where it says
@@ -571,7 +647,7 @@ impl Inner {
                     if ids.is_empty() {
                         break;
                     }
-                    if !matches!(c.state, ContactState::Accepted | ContactState::GroupPeer) {
+                    if c.state == ContactState::Blocked {
                         continue; // owed to someone since blocked: drop them
                     }
                     let kind = match kind {
@@ -592,8 +668,9 @@ impl Inner {
                                 Some(row) => row.group_id.to_vec(),
                                 None => continue,
                             },
-                            // Nothing 1:1 is owed to a group peer.
-                            None if c.state == ContactState::GroupPeer => continue,
+                            // Nothing 1:1 is owed to a group peer, nor to
+                            // someone whose request we haven't answered.
+                            None if c.state != ContactState::Accepted => continue,
                             None => Vec::new(),
                         };
                         let receipt = Receipt { kind: kind as i32, message_ids, group_id };
@@ -893,6 +970,10 @@ fn open_outbound(
         let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
         let env = seal(&mut s, me, card, payload(Body::Intro(intro), None))?;
         db.push_outbox_to(c.id, group, None, &env, now_ms())?;
+    } else if removed_sessions(db, &c.identity_key)?.is_some() {
+        // Their app may send its cards on this one too. That is no request:
+        // we opened it, for a group.
+        note_removed_sessions(db, &c.identity_key, vec![s.session_id()])?;
     }
     save_session(db, me, c.id, &s)?;
     Ok(s)
@@ -975,6 +1056,7 @@ impl MeshCore {
             events,
             stopping: AtomicBool::new(false),
             last_housekeeping: AtomicU64::new(0),
+            retry_round: AtomicU64::new(0),
         });
         let worker = tokio::spawn(crate::outbox::run(inner.clone()));
         let core = Self { inner, worker: Mutex::new(Some(worker)) };
@@ -1445,6 +1527,13 @@ impl MeshCore {
                 if card.issued_at > c.card_issued_at || c.state == ContactState::GroupPeer {
                     db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                     follow_nodes(db, me, c.id, &card)?;
+                    // One of us may have removed the other, who then lacks our
+                    // card or our session. What we send next opens a new
+                    // session with our card, which shows them that we want to
+                    // talk. Unless we have no address to put in a card.
+                    if c.state != ContactState::Request && has_address(db)? {
+                        db.retire_contact_sessions(c.id)?;
+                    }
                 }
                 // Scanning someone whose request is waiting accepts it: owe
                 // the delivery receipts held back until now, as
@@ -1455,6 +1544,9 @@ impl MeshCore {
                     }
                 }
                 db.set_contact_state(c.id, ContactState::Accepted)?;
+                if c.state == ContactState::Request {
+                    send_card_after_removal(db, me, c.id)?;
+                }
                 return Ok(c.id);
             }
             let id = db.insert_contact(&NewContact {
@@ -1484,7 +1576,10 @@ impl MeshCore {
     /// Accept a contact request: its messages may now be shown, and we send
     /// the delivery receipts we held back.
     pub fn accept_contact(&self, id: ContactId) -> Result<()> {
-        self.inner.lock().store.write(|db| {
+        let mut st = self.inner.lock();
+        let State { store, me, .. } = &mut *st;
+        let me = me.as_mut();
+        store.write(|db| {
             let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
             match c.state {
                 ContactState::Blocked => return Err(CoreError::ContactBlocked),
@@ -1496,8 +1591,14 @@ impl MeshCore {
             for m in db.incoming_ids(id)? {
                 db.add_pending_receipt(id, &m, ReceiptKind::Delivered)?;
             }
+            if c.state == ContactState::Request
+                && let Some(me) = me
+            {
+                send_card_after_removal(db, me, id)?;
+            }
             Ok(())
         })?;
+        drop(st);
         self.wake();
         Ok(())
     }
@@ -1536,6 +1637,60 @@ impl MeshCore {
             self.wake();
         }
         Ok(())
+    }
+
+    /// Remove a contact and our chat with them, on this phone only; they
+    /// aren't told. Like blocking, this rotates our locator secret and moves
+    /// our onion service (§6.3), so the card they keep no longer finds us.
+    /// Unlike blocking it doesn't shut them out for good: if they scan our
+    /// code again we get a request, and scanning theirs adds them again.
+    /// Whatever their app sends by itself is dropped. Groups we share go on,
+    /// with them as a group peer. A blocked contact has to be unblocked
+    /// first: removing them would quietly undo the block.
+    ///
+    /// We also stop using nodes we have from them, and our groups learn it.
+    /// Returns whether there were any: a running [`crate::Agent`] keeps to its
+    /// nodes until it restarts.
+    pub fn remove_contact(&self, id: ContactId) -> Result<bool> {
+        let mut events = Vec::new();
+        let left_node = {
+            let mut st = self.inner.lock();
+            let State { store, me, groups } = &mut *st;
+            let me_ref = me.as_mut();
+            let mut fresh: Option<Zeroizing<[u8; 32]>> = None;
+            let left_node = store.write(|db| {
+                let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+                match c.state {
+                    ContactState::Blocked => return Err(CoreError::ContactBlocked),
+                    ContactState::GroupPeer => return Err(CoreError::NoSuchContact),
+                    ContactState::Request | ContactState::Accepted => {}
+                }
+                let left_node = leave_nodes_of(db, id)?;
+                crate::groups::withdraw_invites(db, &c)?;
+                let sessions = db.sessions(id)?.into_iter().map(|s| s.session_id).collect();
+                note_removed_sessions(db, &c.identity_key, sessions)?;
+                db.remove_contact(id)?;
+                if let Some(me) = me_ref {
+                    if c.state == ContactState::Accepted {
+                        fresh = Some(rotate_locator_secret(db, me)?);
+                    }
+                    if left_node {
+                        // Members would go on leaving messages for us there.
+                        Cx::new(db, me, groups, &mut events).refresh_own_group_cards()?;
+                    }
+                }
+                Ok::<_, CoreError>(left_node)
+            })?;
+            // Only once the transaction committed does memory follow.
+            if let (Some(ls), Some(me)) = (fresh, me.as_mut()) {
+                me.locator_secret = ls;
+            }
+            self.emit_all(events);
+            left_node
+        };
+        self.inner.locator_wake.notify_one();
+        self.wake();
+        Ok(left_node)
     }
 
     /// Unblock a contact (P11-d, D19): back to Accepted, and they get our
@@ -1771,6 +1926,7 @@ impl MeshCore {
     pub fn on_network_changed(&self) -> Result<()> {
         {
             let st = self.inner.lock();
+            self.inner.retry_round.fetch_add(1, Ordering::Relaxed);
             st.store.db().outbox_retry_all_now(now_ms())?;
             // Interrupted transfers resume where they stopped (§8.3).
             st.store.db().media_retry_all_now()?;
@@ -2083,17 +2239,43 @@ fn receive_in_tx(
             db.mark_seen(hash, now)?;
             return Ok(Inbound::Dropped);
         }
-        Some(c) => {
-            let (s, pt, changed) = decrypt_known(db, me, &c, kind, ct)?;
-            (c, s, pt, changed)
-        }
+        Some(c) => match decrypt_known(db, me, &c, kind, ct) {
+            Ok((s, pt, changed)) => (c, s, pt, changed),
+            // On a session that went when we removed them. Refusing it would
+            // hold up everything they write after it for weeks.
+            Err(CoreError::Crypto(_)) if removed_sessions(db, &sender_ik)?.is_some() => {
+                db.mark_seen(hash, now)?;
+                return Ok(Inbound::Dropped);
+            }
+            Err(e) => return Err(e),
+        },
         None => {
+            let removed = removed_sessions(db, &sender_ik)?;
             // First contact: only a pre-key message carrying the sender's card (§4.2).
             if kind != MessageType::PreKey {
+                if removed.is_some() {
+                    // They don't know that we removed them: see above.
+                    db.mark_seen(hash, now)?;
+                    return Ok(Inbound::Dropped);
+                }
                 return Err(CoreError::Rejected("normal message from unknown sender"));
             }
             let info = prekey_info(ct)?;
-            let (session, pt) = me.olm.create_inbound(&info.sender_curve25519, ct)?;
+            if removed.as_ref().is_some_and(|ids| ids.contains(&info.session_id)) {
+                // A session from before: opened with our fallback key it would
+                // open again, and their app's next card pass for a request.
+                db.mark_seen(hash, now)?;
+                return Ok(Inbound::Dropped);
+            }
+            let (session, pt) = match me.olm.create_inbound(&info.sender_curve25519, ct) {
+                Ok(opened) => opened,
+                // For a key that is long gone.
+                Err(_) if removed.is_some() => {
+                    db.mark_seen(hash, now)?;
+                    return Ok(Inbound::Dropped);
+                }
+                Err(e) => return Err(e.into()),
+            };
             let p = unpad_payload(&pt)?;
             let Some(Body::Intro(ContactIntro { card: Some(signed) })) = &p.body else {
                 // Perhaps a group member added by a commit we haven't
@@ -2134,7 +2316,7 @@ fn receive_in_tx(
     let before = events.len();
     let handled = db.savepoint(|db| {
         let p = unpad_payload(&plaintext)?;
-        handle_payload(db, me, mem, &contact, p, now, auto_download, events)
+        handle_payload(db, me, mem, &contact, p, &session.session_id(), now, auto_download, events)
     });
     if let Err(e) = handled {
         events.truncate(before);
@@ -2151,6 +2333,7 @@ fn handle_payload(
     mem: &mut GroupMemory,
     c: &ContactRow,
     p: Payload,
+    session_id: &str,
     now: u64,
     auto_download: bool,
     events: &mut Vec<Event>,
@@ -2198,6 +2381,12 @@ fn handle_payload(
                 return Ok(());
             }
             if c.state == ContactState::GroupPeer {
+                // Someone we removed still has us as a contact, so their app
+                // sends us its new cards by itself. Only a session they opened
+                // since means that they scanned our code again.
+                if removed_sessions(db, &c.identity_key)?.is_some_and(|ids| ids.iter().any(|s| s == session_id)) {
+                    return Ok(());
+                }
                 // A group peer added us from our QR: now a contact request (§4.2).
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                 db.set_contact_state(c.id, ContactState::Request)?;

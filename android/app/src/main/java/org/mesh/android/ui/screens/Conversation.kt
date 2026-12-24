@@ -46,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.material3.CircularProgressIndicator
 import org.mesh.android.core.MediaKind
@@ -80,6 +82,9 @@ import org.mesh.ffi.ContactItem
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
+
+/** Say that messages are still waiting once the oldest did for this long. */
+private const val QUEUED_SLOW_MS = 30_000L
 
 /** Screens 3 and 11: a conversation, with the offline/queued banner. */
 @Composable
@@ -147,11 +152,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         val text = draft.trim()
         if (text.isEmpty()) return
         draft = ""
-        scope.launch {
-            runCatching { repo.io { sendText(contactId, text) } }
-                .onSuccess { repo.refresh() }
-                .onFailure { error = it.userMessage(); draft = text }
-        }
+        repo.sendTextInBackground(contactId, text) { draft = text }
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -184,8 +185,17 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         HorizontalDivider(color = Mesh.Line)
 
         val queued = list.count { it.outgoing && it.status == MessageStatus.QUEUED }
-        val offline = net == NetKind.NONE || connection?.online == false || connection?.nodesConnected == 0u
-        if (offline && queued > 0) {
+        val offline = net == NetKind.NONE || connection?.connected == false
+        // Connected, but it takes unusually long: they may be unreachable.
+        val queuedSince = list.filter { it.outgoing && it.status == MessageStatus.QUEUED }.minOfOrNull { it.sentAtMs.toLong() }
+        val slow by produceState(false, queuedSince) {
+            value = false
+            if (queuedSince != null) {
+                delay((queuedSince + QUEUED_SLOW_MS - System.currentTimeMillis()).coerceIn(0L, QUEUED_SLOW_MS))
+                value = true
+            }
+        }
+        if (queued > 0 && (offline || slow)) {
             Row(
                 Modifier.fillMaxWidth().background(Mesh.OfflineBar).padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -193,10 +203,14 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             ) {
                 Icon(Icons.Outlined.WifiOff, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                 Text(
-                    "You're offline · $queued message${if (queued == 1) "" else "s"} waiting to send",
+                    when {
+                        net == NetKind.NONE -> "You're offline · "
+                        offline -> "Not connected yet · "
+                        else -> ""
+                    } + "$queued message${if (queued == 1) "" else "s"} waiting to send",
                     color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { repo.onNetworkChanged(net) }) {
+                TextButton(onClick = { repo.retryNow() }) {
                     Text("Retry", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }

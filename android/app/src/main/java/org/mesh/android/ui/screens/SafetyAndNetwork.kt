@@ -60,6 +60,7 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NodeRole
 import org.mesh.android.core.NetKind
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
@@ -69,6 +70,7 @@ import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.HelperState
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.NodeKind
 import org.mesh.ffi.NodeStatus
@@ -178,6 +180,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
     // A node on this phone (helper or dedicated) runs a confirmed reachability
     // check; prefer it so this screen and Settings tell the same story.
     var localReach by remember { mutableStateOf<Reachability?>(null) }
+    val role by repo.settings.nodeRole.collectAsState()
+    val helperMobileData by repo.settings.helperMobileData.collectAsState()
     PollWhileVisible(periodMs = 3_000, wake = repo.version) {
         nodes = attempt { repo.io { nodeStatuses() } }.getOrNull() ?: nodes
         localReach = attempt { repo.io { localNode() } }.getOrNull()?.info?.reachability
@@ -211,16 +215,24 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 // not just that the networking engine is running.
                 Stat("Status", when {
                     !c.online -> "Offline"
-                    c.nodes == 0u && c.tor == null -> "No node yet"
                     net == NetKind.NONE -> "No internet"
-                    c.nodes == 0u -> torStatus(c.tor)
-                    c.nodesConnected == 0u -> "Connecting…"
-                    else -> "Online"
+                    c.connected -> "Online"
+                    c.nodes > 0u || c.tor == TorState.STARTING -> "Connecting…"
+                    c.tor == null && c.helper == null -> "No node yet"
+                    else -> "Not connected"
                 })
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Phone network", when (net) { NetKind.WIFI -> "Wi-Fi"; NetKind.MOBILE -> "Mobile data"; NetKind.OTHER -> "Connected"; NetKind.NONE -> "None" })
                 HorizontalDivider(color = Mesh.LineSoft)
-                Stat("Nodes connected", "${c.nodesConnected} of ${c.nodes}")
+                Stat("Nodes connected", if (c.nodes == 0u) "None yet" else "${c.nodesConnected} of ${c.nodes}")
+                c.helper?.let { h ->
+                    HorizontalDivider(color = Mesh.LineSoft)
+                    Stat("This phone's helper", when (h) {
+                        HelperState.OFF -> "Off"
+                        HelperState.RUNNING -> "On"
+                        HelperState.REACHABLE -> "On · reachable"
+                    })
+                }
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Relay reservations", "${c.relays}")
                 HorizontalDivider(color = Mesh.LineSoft)
@@ -254,7 +266,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
         var removing by remember { mutableStateOf<NodeStatus?>(null) }
         var managing by remember { mutableStateOf<NodeStatus?>(null) }
         list.forEach { n ->
-            NodeRow(n, online = connection?.online == true, onOpen = { if (n.kind == NodeKind.PAIRED) managing = n }) { removing = n }
+            val off = if (connection?.helper == HelperState.OFF) helperOffLine(role, helperMobileData) else null
+            NodeRow(n, online = connection?.online == true, helperOff = off, onOpen = { if (n.kind == NodeKind.PAIRED) managing = n }) { removing = n }
         }
         managing?.let { n -> PairedNodeDialog(repo, n) { managing = null } }
         removing?.let { n ->
@@ -339,11 +352,20 @@ private fun RuleRow(label: String, value: AutoDownload, onChange: (AutoDownload)
     }
 }
 
-/** One community node and what it is doing for us right now. */
+/** Why this phone's helper doesn't run, as under "Help the network" in Settings. */
+internal fun helperOffLine(role: NodeRole, mobileData: Boolean): String = when {
+    role != NodeRole.HELPER -> "Off · turn it on in Settings"
+    mobileData -> "Off · waiting for the charger and a connection"
+    else -> "Off · waiting for the charger and Wi-Fi"
+}
+
+/** One community node and what it is doing for us right now. [helperOff] says why our own helper isn't running, if so. */
 @Composable
-private fun NodeRow(n: NodeStatus, online: Boolean, onOpen: () -> Unit, onRemove: () -> Unit) {
+private fun NodeRow(n: NodeStatus, online: Boolean, helperOff: String?, onOpen: () -> Unit, onRemove: () -> Unit) {
     val (dot, state) = when {
         !online -> Mesh.Outline to "Offline"
+        n.kind == NodeKind.OWN && helperOff != null -> Mesh.Outline to helperOff
+        n.kind == NodeKind.OWN && n.connected -> Mesh.Teal to "Running"
         n.connected && n.relayed -> Mesh.Teal to "Connected through a relay"
         n.connected -> Mesh.Teal to "Connected"
         else -> Mesh.AmberInk to "Connecting…"
@@ -395,7 +417,7 @@ private fun Stat(label: String, value: String) {
 
 private fun torStatus(t: TorState?): String = when (t) {
     TorState.REACHABLE -> "Ready"
-    TorState.STARTING -> "Starting\u2026"
+    TorState.STARTING -> "Connecting\u2026"
     TorState.UNAVAILABLE -> "Blocked here"
     TorState.FAILED -> "Not working"
     null -> "Off"
@@ -405,18 +427,28 @@ private fun torStatus(t: TorState?): String = when (t) {
 internal fun reachLine(c: ConnectionInfo, net: NetKind, localReach: Reachability?): Pair<String, Boolean> = when {
     !c.online -> "Offline: messages wait on this phone until Mesh connects." to false
     net == NetKind.NONE -> "No internet: messages wait on this phone." to false
-    c.nodes == 0u -> when (c.tor) {
-        TorState.REACHABLE -> "Contacts you added reach this phone through Tor while Mesh is running. Nobody else can." to true
-        TorState.STARTING -> "Starting Tor, so your contacts can reach this phone\u2026" to false
-        TorState.UNAVAILABLE, TorState.FAILED ->
-            "Tor doesn't work here right now, so contacts reach you on the same Wi-Fi only. A node below would help." to false
-        null -> "No node yet, so contacts can't reach you. Scan a friend's code or add a node below." to false
-    }
-    c.nodesConnected == 0u -> "Connecting to your nodes\u2026" to false
     c.direct || localReach == Reachability.PUBLIC -> "Reachable directly: contacts connect straight to this phone." to true
     c.relays > 0u -> "Reachable through a relay: contacts connect through your node, and directly when the networks allow." to true
-    c.tor == TorState.REACHABLE -> "Reachable through Tor: contacts you added connect while Mesh is running. Otherwise messages wait on your node." to true
-    else -> "Reachable by mailbox only: messages wait on your node until this phone checks." to true
+    c.tor == TorState.REACHABLE -> when {
+        c.nodes == 0u -> "Contacts you added reach this phone through Tor while Mesh is running. Nobody else can."
+        c.nodesConnected == 0u ->
+            "Reachable through Tor: contacts you added connect while Mesh is running. Your nodes can't be reached right now."
+        else -> "Reachable through Tor: contacts you added connect while Mesh is running. Otherwise messages wait on your node."
+    } to true
+    c.nodesConnected > 0u -> "Reachable by mailbox only: messages wait on your node until this phone checks." to true
+    c.helper == HelperState.REACHABLE && c.tor != TorState.STARTING ->
+        "Contacts can leave messages on this phone's helper while it runs. A node elsewhere would keep them while this phone is off." to true
+    c.nodes > 0u -> "Connecting to your nodes\u2026" to false
+    c.tor == TorState.STARTING ->
+        "Connecting to Tor, so your contacts can reach this phone. On a slow network this can take several minutes." to false
+    c.tor == null && c.helper == HelperState.OFF ->
+        "This phone's helper is off and you have no other node, so contacts can't reach you. The list below says what it waits for." to false
+    c.tor != null || c.helper != null -> {
+        val who = if (c.tor != null) "Tor doesn't work here right now, so contacts" else "Contacts"
+        val where = if (net == NetKind.WIFI) "reach you on the same Wi-Fi only" else "can't reach you on this network"
+        "$who $where. A node below would help." to false
+    }
+    else -> "No node yet, so contacts can't reach you. Scan a friend's code or add a node below." to false
 }
 
 @Composable

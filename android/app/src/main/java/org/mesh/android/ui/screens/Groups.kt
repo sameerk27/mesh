@@ -369,11 +369,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         val text = draft.trim()
         if (text.isEmpty()) return
         draft = ""
-        scope.launch {
-            runCatching { repo.io { sendGroupText(groupId, text) } }
-                .onSuccess { repo.refresh() }
-                .onFailure { error = it.userMessage(); draft = text }
-        }
+        repo.sendTextInBackground(groupKey(groupId), text) { draft = text }
     }
 
     fun sendMedia(p: PendingMedia, original: Boolean) {

@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mesh_store::{ContactId, DeliveryStatus, OutboxRow, TransferState};
@@ -58,7 +59,11 @@ pub(crate) async fn run(inner: Arc<Inner>) {
             let inner = inner.clone();
             tasks.spawn(async move {
                 let contact = head.contact_id;
+                let round = inner.retry_round.load(Ordering::Relaxed);
                 let result = inner.transport.send(route, head.envelope.clone()).await;
+                // The network changed meanwhile: failing on the old one is no
+                // reason to wait long.
+                let cap = if inner.retry_round.load(Ordering::Relaxed) == round { cap } else { inner.config.retry_base };
                 inner.on_send_result(&head, result, cap);
                 contact
             });

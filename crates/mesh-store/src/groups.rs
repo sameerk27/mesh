@@ -85,6 +85,12 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Someone invited us (again): they get our answer.
+    pub fn set_group_invited_by(&self, id: GroupRef, contact: ContactId) -> Result<()> {
+        self.conn.execute("UPDATE groups SET invited_by = ?2 WHERE id = ?1", params![id, contact])?;
+        Ok(())
+    }
+
     pub fn set_group_state(&self, id: GroupRef, state: GroupState) -> Result<()> {
         self.conn.execute("UPDATE groups SET state = ?2 WHERE id = ?1", params![id, state.code()])?;
         Ok(())

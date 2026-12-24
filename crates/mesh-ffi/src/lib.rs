@@ -94,6 +94,9 @@ struct Shared {
     /// The node on this phone (§7.6), and the task that keeps a helper
     /// node's allowlist in step with our contacts.
     node: tokio::sync::Mutex<Option<PhoneNode>>,
+    /// Whether that is a helper node: the agent leaves its mailbox alone
+    /// while it doesn't run.
+    helper_runs: Arc<AtomicBool>,
     /// Use Tor when nothing else works: to reach contacts, and for them to
     /// reach us.
     tor_dialing: AtomicBool,
@@ -249,6 +252,7 @@ impl Shared {
         let has_identity = store.db().identity().map_err(CoreError::from)?.is_some();
         if online && has_identity {
             let mut cfg = agent_config();
+            cfg.own_node_runs = self.helper_runs.clone();
             if self.uses_tor() {
                 // For contacts no direct address reaches, and for them to
                 // reach us: the agent lets nobody else in (docs/TOR_PLAN.md
@@ -397,6 +401,19 @@ impl Shared {
             Err(CoreError::NoIdentity) => {}
             Err(e) => tracing::warn!(error = %e, "cannot read contacts for the helper node"),
         }
+    }
+
+    /// How the helper node on this phone is doing. Waits only briefly for
+    /// whoever else asks the node something.
+    async fn helper_state(&self) -> HelperState {
+        if !self.helper_runs.load(Ordering::Relaxed) {
+            return HelperState::Off;
+        }
+        let Ok(slot) = tokio::time::timeout(Duration::from_millis(500), self.node.lock()).await else {
+            return HelperState::Running;
+        };
+        let Some((NodeMode::Helper { .. }, node, _)) = slot.as_ref() else { return HelperState::Off };
+        if node.reachable_from_outside().await { HelperState::Reachable } else { HelperState::Running }
     }
 
     /// List the helper in our cards (§7.6.1) at the addresses contacts can use
@@ -569,6 +586,7 @@ impl MeshClient {
             transition: tokio::sync::Mutex::new(()),
             forwarder: Mutex::new(None),
             node: tokio::sync::Mutex::new(None),
+            helper_runs: Arc::new(AtomicBool::new(false)),
             tor_dialing: AtomicBool::new(true),
         });
         {
@@ -669,12 +687,16 @@ impl MeshClient {
         self.run(|s| async move {
             let session = s.session()?;
             let core = session.core();
-            let nodes: Vec<_> = core.nodes()?.into_iter().filter(|n| n.enabled).collect();
+            // Our own helper is not a node we connect to: see `helper`.
+            let (own, nodes): (Vec<_>, Vec<_>) =
+                core.nodes()?.into_iter().filter(|n| n.enabled).partition(|n| n.kind == mesh_core::NodeKind::Own);
+            let helper = if own.is_empty() { None } else { Some(s.helper_state().await) };
             let outbox = core.outbox_len()?;
             let mut info = ConnectionInfo {
                 online: false,
                 nodes: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
                 nodes_connected: 0,
+                helper,
                 relays: 0,
                 direct: false,
                 tor: None,
@@ -794,6 +816,7 @@ impl MeshClient {
                 return local_node_info(mode, node).await;
             }
             if let Some((_, old, task)) = slot.take() {
+                s.helper_runs.store(false, Ordering::Relaxed);
                 if let Some(t) = task {
                     t.abort();
                 }
@@ -849,6 +872,15 @@ impl MeshClient {
                 s.refresh_own_node(&node).await;
             }
             *slot = Some((mode, node, task));
+            if helper {
+                s.helper_runs.store(true, Ordering::Relaxed);
+                // Our mailbox on it may need registering, and may hold mail.
+                if let Ok(session) = s.session()
+                    && let Session::Online(a) = session.as_ref()
+                {
+                    a.sync_soon();
+                }
+            }
             info
         })
         .await
@@ -859,6 +891,7 @@ impl MeshClient {
     pub async fn stop_node(&self) -> Result<()> {
         self.run(|s| async move {
             if let Some((_, node, task)) = s.node.lock().await.take() {
+                s.helper_runs.store(false, Ordering::Relaxed);
                 if let Some(t) = task {
                     t.abort();
                 }
@@ -1127,6 +1160,20 @@ impl MeshClient {
         if self.shared.uses_tor() {
             // Moves our onion service, and drops their open connection.
             self.reconnect("blocking a contact");
+        }
+        Ok(())
+    }
+
+    /// Remove a contact and our chat with them (screen 12), on this phone
+    /// only. As with blocking, they can no longer find or reach this phone,
+    /// but they may ask to be added again. We stop using their nodes.
+    pub fn remove_contact(&self, id: i64) -> Result<()> {
+        let left_node = self.core(|c| c.remove_contact(id))?;
+        self.allowlist_changed();
+        if left_node || self.shared.uses_tor() {
+            // Moves our onion service, and drops the connections to them and
+            // to their node.
+            self.reconnect("removing a contact");
         }
         Ok(())
     }
@@ -1581,7 +1628,7 @@ mod tests {
         assert_eq!(me.display_name, "Alex");
         assert!(matches!(block(client.my_card()), Err(MeshError::NoNode { .. })));
         let info = block(client.connection()).unwrap();
-        assert_eq!(info.nodes, 0);
+        assert_eq!((info.nodes, info.helper), (0, None));
         assert!(rec.log.lock().unwrap().contains(&"resync".to_string()));
         block(client.stop()).unwrap();
         drop(client);
@@ -1622,6 +1669,32 @@ mod tests {
         assert!(matches!(block(c.pair_node("MESH1:x".into())), Err(MeshError::InvalidInput { .. })));
         block(c.stop_node()).unwrap();
         assert_eq!(block(c.local_node()).unwrap(), None);
+        block(c.stop_node()).unwrap();
+    }
+
+    /// The helper on this very phone is no proof of a connection: it is
+    /// reported apart from the nodes elsewhere, running or not.
+    #[test]
+    fn our_own_helper_is_not_a_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = MeshClient::open(dir.path().display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+        c.core(|core| core.create_identity("Alex")).unwrap();
+        c.core(|core| core.set_own_node(&["/ip4/127.0.0.1/tcp/9/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"]))
+            .unwrap();
+        let now = || {
+            let info = block(c.connection()).unwrap();
+            (info.nodes, info.nodes_connected, info.helper)
+        };
+        assert_eq!(now(), (0, 0, Some(HelperState::Off)));
+        block(c.start_node(NodeMode::Helper { tor: false })).unwrap();
+        let (nodes, connected, helper) = now();
+        assert_eq!((nodes, connected), (0, 0));
+        assert_ne!(helper, Some(HelperState::Off));
+        block(c.stop_node()).unwrap();
+        assert_eq!(now(), (0, 0, Some(HelperState::Off)));
+        // A node for others is no helper of ours.
+        block(c.start_node(NodeMode::Dedicated { storage_mib: 1024 })).unwrap();
+        assert_eq!(now(), (0, 0, Some(HelperState::Off)));
         block(c.stop_node()).unwrap();
     }
 
@@ -1717,6 +1790,10 @@ mod tests {
         a.block_contact(bob.id).unwrap();
         assert_eq!(a.contact(bob.id).unwrap().status, ContactStatus::Blocked);
         assert!(a.chats().unwrap().is_empty());
+        a.unblock_contact(bob.id).unwrap();
+        a.remove_contact(bob.id).unwrap();
+        assert!(a.contacts().unwrap().is_empty() && a.chats().unwrap().is_empty());
+        assert!(matches!(a.contact(bob.id), Err(MeshError::NotFound { .. })));
     }
 
     /// Verifying a contact by scanning their code: their own code marks them

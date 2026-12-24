@@ -11,6 +11,8 @@ use crate::{Result, StoreError};
 /// phone that tried an experimental build out of every older one.
 const NODE_MORE_ADDRS: &str = "node_more_addrs.";
 const NODE_FROM: &str = "node_from.";
+/// Setting: the highest contact id a removed contact had.
+const LAST_CONTACT_ID: &str = "last_contact_id";
 
 /// A node's addresses, given its row's and its [`NODE_MORE_ADDRS`].
 fn more_addrs(setting: Option<String>) -> Vec<String> {
@@ -243,11 +245,16 @@ impl<'c> Db<'c> {
 
     // ───────────── contacts ─────────────
 
+    /// Never gives out a removed contact's id again: work still under way for
+    /// it (a video being prepared, say) must not reach whoever is added next.
     pub fn insert_contact(&self, c: &NewContact) -> Result<ContactId> {
         self.conn.execute(
-            "INSERT INTO contacts (identity_key, display_name, card, card_issued_at, state, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![c.identity_key, c.display_name, c.card, c.card_issued_at, c.state.code(), c.added_at],
+            "INSERT INTO contacts (id, identity_key, display_name, card, card_issued_at, state, added_at)
+             VALUES (1 + max(
+                 coalesce((SELECT max(id) FROM contacts), 0),
+                 coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?7), 0)
+             ), ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![c.identity_key, c.display_name, c.card, c.card_issued_at, c.state.code(), c.added_at, LAST_CONTACT_ID],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -286,6 +293,56 @@ impl<'c> Db<'c> {
     pub fn set_contact_verified(&self, id: ContactId, verified: bool) -> Result<()> {
         self.conn.execute("UPDATE contacts SET verified = ?2 WHERE id = ?1", params![id, verified])?;
         Ok(())
+    }
+
+    /// Remove a contact: their 1:1 chat, sessions and inboxes, and whatever
+    /// waits for them. Someone a group still needs, because they are in it,
+    /// wrote in it or are still to hear about a change in it, stays as a group
+    /// peer (deleting the row would take their group messages along) with the
+    /// card that group has of them.
+    pub fn remove_contact(&self, id: ContactId) -> Result<()> {
+        let Some(c) = self.contact(id)? else { return Ok(()) };
+        self.delete_conversation(id)?;
+        // Whoever removes them also decides about the nodes we have from them;
+        // any left is nobody's.
+        self.conn.execute(
+            "DELETE FROM settings WHERE substr(key, 1, length(?1)) = ?1 AND value = ?2",
+            params![NODE_FROM, id.to_string()],
+        )?;
+        let mut groups = self.groups_with_member(&c.identity_key)?;
+        // Not those we left or declined.
+        let gone: Vec<GroupRef> = self
+            .groups()?
+            .into_iter()
+            .filter(|g| matches!(g.state, GroupState::Left | GroupState::Declined))
+            .map(|g| g.id)
+            .collect();
+        groups.retain(|g| !gone.contains(g));
+        let needed: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE contact_id = ?1 AND group_ref IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM outbox WHERE contact_id = ?1 AND group_ref IS NOT NULL)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if groups.is_empty() && !needed {
+            // Before the row goes: that unbinds the inboxes.
+            self.retire_contact_inboxes(id)?;
+            self.conn.execute("DELETE FROM contacts WHERE id = ?1", [id])?;
+            let last = self.setting(LAST_CONTACT_ID)?.and_then(|v| v.parse::<ContactId>().ok()).unwrap_or(0);
+            return self.set_setting(LAST_CONTACT_ID, Some(&last.max(id).to_string()));
+        }
+        self.conn.execute(
+            "UPDATE inboxes SET sync_state = ?2 WHERE contact_id = ?1 AND group_ref IS NULL",
+            params![id, InboxSync::DeletePending.code()],
+        )?;
+        self.conn.execute("DELETE FROM outbox WHERE contact_id = ?1 AND group_ref IS NULL", [id])?;
+        if let Some(&g) = groups.first()
+            && let Some(m) = self.group_member(g, &c.identity_key)?
+        {
+            self.conn.execute("UPDATE contacts SET card = ?2 WHERE id = ?1", params![id, m.card])?;
+        }
+        self.set_contact_verified(id, false)?;
+        self.set_contact_state(id, ContactState::GroupPeer)
     }
 
     /// Replace the stored card (a newer one arrived).
@@ -422,6 +479,13 @@ impl<'c> Db<'c> {
     /// would reuse message keys. Returns how many sessions were retired.
     pub fn retire_sessions_for_sending(&self) -> Result<usize> {
         Ok(self.conn.execute("UPDATE sessions SET receive_only = 1 WHERE receive_only = 0", [])?)
+    }
+
+    /// The same for one contact: what we send next opens a new session, with
+    /// our card in it. Late messages on the old ones can still be read.
+    pub fn retire_contact_sessions(&self, contact: ContactId) -> Result<()> {
+        self.conn.execute("UPDATE sessions SET receive_only = 1 WHERE contact_id = ?1", [contact])?;
+        Ok(())
     }
 
     pub fn upsert_session(&self, s: &SessionRow) -> Result<()> {
@@ -1420,6 +1484,33 @@ mod tests {
         db.release_envelope(&[10; 32]).unwrap();
         assert_eq!(db.held_envelopes(0).unwrap().len(), 2);
         assert!(db.anything_held().unwrap());
+    }
+
+    #[test]
+    fn a_removed_contact_leaves_nothing_behind() {
+        let s = store();
+        let db = s.db();
+        let (a, b) = (contact(&db, 1), contact(&db, 2));
+        for (id, c) in [(1, a), (2, b)] {
+            db.insert_message(&msg(id, c, true, 10)).unwrap();
+            db.push_outbox(c, Some(&[id; 16]), b"env", 0).unwrap();
+        }
+        let node = db.add_node("/ip4/1.2.3.4/tcp/1/p2p/x", 0).unwrap();
+        db.set_node_from(node, a).unwrap();
+        db.add_inbox(&[9; 32], node, 0).unwrap();
+        assert!(db.bind_inbox(&[9; 32], a).unwrap());
+
+        db.remove_contact(a).unwrap();
+        assert!(db.contact(a).unwrap().is_none());
+        assert!(db.message(&[1; 16]).unwrap().is_none());
+        assert_eq!(db.outbox_heads().unwrap().iter().map(|r| r.contact_id).collect::<Vec<_>>(), [b]);
+        assert_eq!(db.node_from(node).unwrap(), None);
+        assert_eq!(db.inboxes_in_state(node, InboxSync::DeletePending).unwrap(), [[9; 32]], "the node is told to drop it");
+        assert!(db.message(&[2; 16]).unwrap().is_some(), "the others stay");
+
+        db.remove_contact(b).unwrap();
+        let c = contact(&db, 3);
+        assert!(c > a && c > b, "nobody gets a removed contact's id");
     }
 
     #[test]
