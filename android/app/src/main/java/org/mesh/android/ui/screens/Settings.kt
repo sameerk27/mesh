@@ -61,6 +61,7 @@ import org.mesh.android.ui.components.timeLabel
 import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.MeshClient
 import org.mesh.ffi.torSupported
 
 /**
@@ -227,10 +228,38 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
 
         // ───── Screen 14: privacy and backup (P7) ─────
         Heading("PRIVACY")
-        Card { AppLockSettings(repo) }
+        Card {
+            MessagePrivacy(repo)
+            HorizontalDivider(color = Mesh.LineSoft)
+            AppLockSettings(repo)
+        }
         Heading("BACKUP")
         Card { BackupSettings(repo) }
     }
+}
+
+/** What people learn while you read and write. Kept in the core, and in backups. */
+@Composable
+private fun MessagePrivacy(repo: MeshRepository) {
+    val scope = rememberCoroutineScope()
+    val read by rememberLoad(repo) { readReceipts() }
+    val typing by rememberLoad(repo) { typingNotices() }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun change(set: suspend MeshClient.() -> Unit) {
+        scope.launch { runCatching { repo.io(set) }.onSuccess { error = null }.onFailure { error = it.userMessage() }; repo.refresh() }
+    }
+    Toggle(
+        "Read receipts",
+        "People can see when you've read their messages, in chats and groups. They always see that a message arrived.",
+        read?.getOrNull() ?: true,
+    ) { on -> change { setReadReceipts(on) } }
+    HorizontalDivider(color = Mesh.LineSoft)
+    Toggle(
+        "Typing indicator",
+        "While you're connected, a contact can see that you're typing, and you see when they are. Turn it off and neither shows. Never in groups.",
+        typing?.getOrNull() ?: true,
+    ) { on -> change { setTypingNotices(on) } }
+    error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
 }
 
 /** Rotate the device key after a confirmation; networking reconnects. */

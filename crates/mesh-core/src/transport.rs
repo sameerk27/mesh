@@ -10,6 +10,11 @@ use mesh_proto::MailboxRef;
 /// A boxed, sendable future.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
+/// Makes the envelope for [`Transport::send_live`]. Called only once there is
+/// a connection to send it on: each envelope made and not sent leaves a gap
+/// in the ratchet. `None` if there turns out to be nothing to send.
+pub type SealFn = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
 /// Everything the transport needs to reach a contact, taken from their card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
@@ -58,6 +63,13 @@ pub enum TransportError {
 pub trait Transport: Send + Sync + 'static {
     /// Try every path once (§6.4 steps 1–3). Return `Ok` only on an ACK.
     fn send(&self, route: Route, envelope: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>>;
+
+    /// Send something that is only worth anything now (typing) if we are
+    /// connected to the contact's phone already: no dialling, no mailbox and
+    /// no second try. Returns whether they took it.
+    fn send_live(&self, _: Route, _: SealFn) -> BoxFuture<bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// A transport with no network: everything stays queued. For commands that

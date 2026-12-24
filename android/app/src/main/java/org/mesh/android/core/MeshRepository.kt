@@ -3,6 +3,7 @@ package org.mesh.android.core
 import android.content.Context
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +32,7 @@ import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 import org.mesh.ffi.MyIdentity
+import org.mesh.ffi.OutgoingMedia
 import org.mesh.ffi.TransferStatus
 
 /** Bytes moved so far for one media message. */
@@ -154,12 +156,12 @@ class MeshRepository(context: Context) : EventListener {
      * group) in the app's scope, not the screen's: converting a video takes
      * a while, and leaving the chat must not cancel a send the user confirmed.
      */
-    fun sendMediaInBackground(chat: Long, uri: Uri, kind: MediaKind, original: Boolean) {
+    fun sendMediaInBackground(chat: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?) {
         _preparing.update { it + (chat to kind) }
         _sendErrors.update { it - chat }
         scope.launch {
             try {
-                if (chat < 0) sendGroupMedia(-chat, uri, kind, original) else sendMedia(chat, uri, kind, original)
+                if (chat < 0) sendGroupMedia(-chat, uri, kind, original, replyTo) else sendMedia(chat, uri, kind, original, replyTo)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -179,6 +181,7 @@ class MeshRepository(context: Context) : EventListener {
      */
     fun sendTextInBackground(chat: Long, text: String, replyTo: String?, onFailed: (String) -> Unit) {
         _sendErrors.update { it - chat }
+        typingTold = null // the message says so, and what follows is new
         scope.launch {
             try {
                 io {
@@ -245,19 +248,57 @@ class MeshRepository(context: Context) : EventListener {
         _mutedContacts.update { if (muted) it + contact else it - contact }
     }
 
+    private fun PreparedMedia.outgoing(replyTo: String?) = OutgoingMedia(
+        path = file.absolutePath,
+        mime = mime,
+        width = width.toUInt(),
+        height = height.toUInt(),
+        durationMs = durationMs.toUInt(),
+        thumbnail = thumbnail,
+        fileName = name,
+        replyTo = replyTo,
+    )
+
+    private val _typing = MutableStateFlow<Set<Long>>(emptySet())
+    /** Contacts who are typing to us right now. */
+    val typing: StateFlow<Set<Long>> = _typing.asStateFlow()
+    private val typingEnds = ConcurrentHashMap<Long, Job>()
+
+    override fun onTyping(contact: Long, active: Boolean) = guard("onTyping") {
+        // They say it again while they go on; nothing says so when they vanish.
+        val end = if (active) scope.launch { delay(TYPING_SHOWN_MS); _typing.update { it - contact } } else null
+        (if (end != null) typingEnds.put(contact, end) else typingEnds.remove(contact))?.cancel()
+        _typing.update { if (active) it + contact else it - contact }
+    }
+
+    /** Whom we last told that we're typing, and when; UI thread only. */
+    private var typingTold: Pair<Long, Long>? = null
+
+    /**
+     * The user changed the text for [contact]: tell them we're typing, at
+     * most every [TYPING_REPEAT_MS]. The core leaves it unless we're
+     * connected to their phone and the user allows it.
+     */
+    fun typed(contact: Long, text: String) {
+        val now = SystemClock.elapsedRealtime()
+        val told = typingTold?.takeIf { (to, at) -> to == contact && now - at < TYPING_SHOWN_MS }
+        val active = text.isNotBlank()
+        if (active && told != null && now - told.second < TYPING_REPEAT_MS) return
+        if (!active && told == null) return // they don't think we are
+        typingTold = if (active) contact to now else null
+        scope.launch(Dispatchers.IO) { runCatching { client.sendTyping(contact, active) } }
+    }
+
     fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
 
     /**
      * Prepare (§8.1) and send a picked photo, video or file. The prepared
      * copy is deleted once the core has encrypted it into its store.
      */
-    suspend fun sendMedia(contact: Long, uri: Uri, kind: MediaKind, original: Boolean): MessageItem {
+    suspend fun sendMedia(contact: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?): MessageItem {
         val p = MediaPrep.prepare(app, uri, kind, original)
         try {
-            return client.sendMedia(
-                contact, p.file.absolutePath, p.mime,
-                p.width.toUInt(), p.height.toUInt(), p.durationMs.toUInt(), p.thumbnail,
-            ).also { refresh() }
+            return client.sendMedia(contact, p.outgoing(replyTo)).also { refresh() }
         } finally {
             p.file.delete()
         }
@@ -636,6 +677,7 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onMessage(message: MessageItem) = guard("onMessage") {
         if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
+        if (message.group == null && !message.outgoing) onTyping(message.contact, false)
         val group = message.group
         if (group != null) {
             // Groups share the per-chat notifications under a negative key.
@@ -655,13 +697,10 @@ class MeshRepository(context: Context) : EventListener {
     }
 
     /** Like [sendMedia], to everyone in a group. */
-    suspend fun sendGroupMedia(group: Long, uri: Uri, kind: MediaKind, original: Boolean): MessageItem {
+    suspend fun sendGroupMedia(group: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?): MessageItem {
         val p = MediaPrep.prepare(app, uri, kind, original)
         try {
-            return client.sendGroupMedia(
-                group, p.file.absolutePath, p.mime,
-                p.width.toUInt(), p.height.toUInt(), p.durationMs.toUInt(), p.thumbnail,
-            ).also { refresh() }
+            return client.sendGroupMedia(group, p.outgoing(replyTo)).also { refresh() }
         } finally {
             p.file.delete()
         }
@@ -717,6 +756,9 @@ class MeshRepository(context: Context) : EventListener {
 
         private const val TAG = "Mesh"
         private const val DRAFT_SAVE_MS = 500L
+        private const val TYPING_REPEAT_MS = 4_000L
+        /** Longer than the repeat, for a slow connection. */
+        private const val TYPING_SHOWN_MS = 8_000L
         private const val STARTING_WAIT_MS = 15_000L
         private const val START_RETRY_MIN_MS = 5_000L
         private const val START_RETRY_MAX_MS = 5 * 60_000L
@@ -736,7 +778,7 @@ fun messagePreview(m: MessageItem): String {
     return when {
         mime.startsWith("image/") -> "Photo"
         mime.startsWith("video/") -> "Video"
-        else -> "File"
+        else -> m.media?.fileName ?: "File"
     }
 }
 

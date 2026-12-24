@@ -3,13 +3,16 @@ package org.mesh.android.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mesh.android.core.messagePreview
 import org.mesh.android.core.restoredDraft
 import org.mesh.android.ui.screens.MISSING_QUOTE
 import org.mesh.android.ui.screens.Quote
 import org.mesh.android.ui.screens.findLinks
 import org.mesh.android.ui.screens.quoteFor
+import org.mesh.ffi.MediaItem
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
+import org.mesh.ffi.TransferStatus
 
 /** Links, quotes and drafts in a chat: the parts that need no screen. */
 class ChatBasicsTest {
@@ -56,6 +59,20 @@ class ChatBasicsTest {
         assertEquals(MISSING_QUOTE, quoteFor(reply, message("o", contact = 2), "Bob"))
         assertEquals(MISSING_QUOTE, quoteFor(reply, message("o", contact = 1, group = 5), "Bob"))
         assertEquals(MISSING_QUOTE, quoteFor(message("r", contact = 1, group = 6), message("o", contact = 1, group = 5), ""))
+    }
+
+    @Test
+    fun aFileIsPreviewedByItsName() {
+        fun media(mime: String, name: String?) = message("m", contact = 1).copy(
+            text = null,
+            media = MediaItem(
+                mime = mime, size = 1u, width = 0u, height = 0u, durationMs = 0u, fileName = name, hasThumbnail = false,
+                download = TransferStatus.DONE, upload = TransferStatus.IDLE, haveBytes = 1u, uploadedBytes = 0u,
+            ),
+        )
+        assertEquals("Notes.pdf", messagePreview(media("application/pdf", "Notes.pdf")))
+        assertEquals("from an older app", "File", messagePreview(media("application/pdf", null)))
+        assertEquals("Photo", messagePreview(media("image/webp", null)))
     }
 
     @Test

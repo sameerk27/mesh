@@ -109,4 +109,8 @@ pub enum Event {
     /// A contact sent a newer card (a new name, mailbox or device key):
     /// re-read it, and update phone-node allowlists (they list device keys).
     ContactChanged { contact: ContactId },
+    /// A contact is typing to us, or stopped. Nothing says so when their
+    /// connection drops, so forget it after a few seconds, and when a message
+    /// from them arrives.
+    Typing { contact: ContactId, active: bool },
 }

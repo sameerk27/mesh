@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-use crate::transport::{BoxFuture, Delivery, Route, Transport, TransportError};
+use crate::transport::{BoxFuture, Delivery, Route, SealFn, Transport, TransportError};
 
 /// Fault probabilities, each in `0.0..=1.0`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -251,6 +251,18 @@ impl Transport for FakeTransport {
                 return Err(TransportError::Unreachable("injected lost ACK".into()));
             }
             Ok(delivery)
+        })
+    }
+
+    fn send_live(&self, route: Route, seal: SealFn) -> BoxFuture<bool> {
+        let net = self.net.clone();
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            let ik = route.identity_key;
+            // The seal takes the core's lock, so not while holding this one.
+            let online = net.lock().peers.get(&ik).is_some_and(|p| p.online && !p.inbox.is_closed());
+            let Some(envelope) = online.then(seal).flatten() else { return false };
+            net.lock().peers.get(&ik).is_some_and(|p| p.inbox.send(envelope).is_ok())
         })
     }
 }

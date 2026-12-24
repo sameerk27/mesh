@@ -1618,9 +1618,10 @@ impl MeshCore {
     pub fn mark_group_read(&self, group: GroupRef, up_to: MessageId) -> Result<()> {
         self.inner.lock().store.write(|db| {
             db.group(group)?.ok_or(CoreError::NoSuchGroup)?;
+            let tell = crate::core::sends_read_receipts(db)?;
             for (id, author) in db.unread_group_incoming_up_to(group, &up_to)? {
                 db.advance_status(&id, author, DeliveryStatus::Read)?;
-                if db.contact(author)?.is_some_and(|c| matches!(c.state, ContactState::Accepted | ContactState::GroupPeer)) {
+                if tell && db.contact(author)?.is_some_and(|c| matches!(c.state, ContactState::Accepted | ContactState::GroupPeer)) {
                     db.add_pending_receipt(author, &id, ReceiptKind::Read)?;
                 }
             }

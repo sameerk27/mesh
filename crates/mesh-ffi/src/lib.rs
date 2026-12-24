@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::FutureExt;
-use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, MessageBody, Offline, Store};
+use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MeshCore, MessageBody, Offline, Store};
 use mesh_net::{Multiaddr, peer_of};
 use mesh_node::{NodeConfig, PhoneMode, RunningNode};
 use tokio::runtime::Runtime;
@@ -56,6 +56,9 @@ pub trait EventListener: Send + Sync {
     fn on_group_changed(&self, group: i64);
     /// A contact sent a newer card (name, mailboxes, device key): reload it.
     fn on_contact_changed(&self, contact: i64);
+    /// A contact is typing to us, or stopped. Forget it after a few seconds,
+    /// and when a message from them arrives.
+    fn on_typing(&self, contact: i64, active: bool);
 }
 
 enum Session {
@@ -323,6 +326,7 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::GroupInvite { group, name, invited_by } => l.on_group_invite(group, name, invited_by),
         Event::GroupChanged { group } => l.on_group_changed(group),
         Event::ContactChanged { contact } => l.on_contact_changed(contact),
+        Event::Typing { contact, active } => l.on_typing(contact, active),
     }
 }
 
@@ -1341,26 +1345,15 @@ impl MeshClient {
 
     /// Send a prepared photo, video or file (§8.1 is done in Kotlin: EXIF
     /// stripped, scaled and re-encoded). The file is encrypted into the store
-    /// right away, so the caller may delete it afterwards. `thumbnail` is a
-    /// ≤ 8 KiB WebP shown before the download finishes.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_media(
-        &self,
-        contact: i64,
-        path: String,
-        mime: String,
-        width: u32,
-        height: u32,
-        duration_ms: u32,
-        thumbnail: Vec<u8>,
-    ) -> Result<MessageItem> {
+    /// right away, so the caller may delete it afterwards.
+    pub async fn send_media(&self, contact: i64, media: OutgoingMedia) -> Result<MessageItem> {
         self.run(move |s| async move {
+            let meta = media.meta()?;
             let session = s.session()?;
             // Encrypting 50 MB is CPU work: keep it off the async workers.
             tokio::task::spawn_blocking(move || {
                 let core = session.core();
-                let meta = MediaMeta { width, height, duration_ms, thumbnail };
-                let id = core.send_media(contact, std::path::Path::new(&path), &mime, meta)?;
+                let id = core.send_media(contact, std::path::Path::new(&media.path), &media.mime, meta)?;
                 let m = core.message(&id)?.ok_or(CoreError::Rejected("message vanished"))?;
                 Ok(MessageItem::from(&m))
             })
@@ -1389,7 +1382,37 @@ impl MeshClient {
         .await
     }
 
-    /// Mark every incoming message in the conversation read and send a read receipt.
+    /// Whether people learn that we read their messages, in chats and groups.
+    pub fn read_receipts(&self) -> Result<bool> {
+        self.core(|c| c.read_receipts())
+    }
+
+    pub fn set_read_receipts(&self, on: bool) -> Result<()> {
+        self.core(|c| c.set_read_receipts(on))
+    }
+
+    /// Whether contacts see us typing, and we them.
+    pub fn typing_notices(&self) -> Result<bool> {
+        self.core(|c| c.typing_notices())
+    }
+
+    pub fn set_typing_notices(&self, on: bool) -> Result<()> {
+        self.core(|c| c.set_typing_notices(on))
+    }
+
+    /// Tell a contact that we are typing, or stopped; only if we are
+    /// connected to them right now. Returns whether they got it.
+    pub async fn send_typing(&self, contact: i64, active: bool) -> Result<bool> {
+        self.run(move |s| async move {
+            // Don't hold the session while it is on its way.
+            let sending = s.session()?.core().send_typing(contact, active)?;
+            Ok(sending.await)
+        })
+        .await
+    }
+
+    /// Mark every incoming message in the conversation read and send a read
+    /// receipt, unless those are turned off.
     pub fn mark_read(&self, contact: i64) -> Result<()> {
         // Any unread incoming message, not just the newest: messages sort by
         // the sender's clock, so one that arrives late lands above a newer,
@@ -1511,23 +1534,13 @@ impl MeshClient {
     }
 
     /// Like `send_media`, to everyone in a group.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_group_media(
-        &self,
-        group: i64,
-        path: String,
-        mime: String,
-        width: u32,
-        height: u32,
-        duration_ms: u32,
-        thumbnail: Vec<u8>,
-    ) -> Result<MessageItem> {
+    pub async fn send_group_media(&self, group: i64, media: OutgoingMedia) -> Result<MessageItem> {
         self.run(move |s| async move {
+            let meta = media.meta()?;
             let session = s.session()?;
             tokio::task::spawn_blocking(move || {
                 let core = session.core();
-                let meta = MediaMeta { width, height, duration_ms, thumbnail };
-                let id = core.send_group_media(group, std::path::Path::new(&path), &mime, meta)?;
+                let id = core.send_group_media(group, std::path::Path::new(&media.path), &media.mime, meta)?;
                 let m = core.message(&id)?.ok_or(CoreError::Rejected("message vanished"))?;
                 Ok(MessageItem::from(&m))
             })
@@ -1570,6 +1583,19 @@ impl MeshClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn webp(path: String) -> OutgoingMedia {
+        OutgoingMedia {
+            path,
+            mime: "image/webp".into(),
+            width: 4,
+            height: 3,
+            duration_ms: 0,
+            thumbnail: vec![1, 2],
+            file_name: None,
+            reply_to: None,
+        }
+    }
     use std::sync::Mutex as StdMutex;
 
     #[derive(Default)]
@@ -1598,6 +1624,9 @@ mod tests {
         }
         fn on_contact_changed(&self, contact: i64) {
             self.log.lock().unwrap().push(format!("contact changed {contact}"));
+        }
+        fn on_typing(&self, contact: i64, active: bool) {
+            self.log.lock().unwrap().push(format!("typing {contact} {active}"));
         }
         fn on_resync(&self) {
             self.log.lock().unwrap().push("resync".into());
@@ -1781,7 +1810,7 @@ mod tests {
         // Media: encrypted into the store at once, so the source can go.
         let src = da.path().join("pic.webp");
         std::fs::write(&src, vec![7u8; 100_000]).unwrap();
-        let pic = block(a.send_media(bob.id, src.display().to_string(), "image/webp".into(), 4, 3, 0, vec![1, 2])).unwrap();
+        let pic = block(a.send_media(bob.id, webp(src.display().to_string()))).unwrap();
         std::fs::remove_file(&src).unwrap();
         let m = pic.media.clone().unwrap();
         assert!(pic.is_media && pic.text.is_none());
@@ -1794,6 +1823,23 @@ mod tests {
         assert_eq!(answer.reply_to, Some(pic.id.clone()));
         assert_eq!(a.message(answer.id.clone()).unwrap().reply_to, Some(pic.id.clone()));
         assert!(a.send_text(bob.id, "x".into(), Some("zz".into())).is_err());
+        let notes = da.path().join("tmp-1234");
+        std::fs::write(&notes, b"notes").unwrap();
+        let named = OutgoingMedia {
+            mime: "text/plain".into(),
+            file_name: Some("dir/Notes.txt".into()),
+            reply_to: Some(answer.id.clone()),
+            ..webp(notes.display().to_string())
+        };
+        let file = block(a.send_media(bob.id, named)).unwrap();
+        assert_eq!(file.media.unwrap().file_name.as_deref(), Some("Notes.txt"));
+        assert_eq!(file.reply_to, Some(answer.id));
+        assert_eq!(pic.media.as_ref().unwrap().file_name, None);
+        assert!(a.read_receipts().unwrap() && a.typing_notices().unwrap());
+        a.set_read_receipts(false).unwrap();
+        a.set_typing_notices(false).unwrap();
+        assert!(!a.read_receipts().unwrap() && !a.typing_notices().unwrap());
+        assert!(!block(a.send_typing(bob.id, true)).unwrap(), "off, and offline");
         a.set_contact_muted(bob.id, true).unwrap();
         assert_eq!(a.muted_contacts().unwrap(), [bob.id]);
         a.set_draft(bob.id, "later".into()).unwrap();
@@ -1815,7 +1861,7 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 100_000]);
         assert!(a.download_media(pic.id.clone()).is_ok(), "outgoing: nothing to do");
         assert!(matches!(a.download_media("00".repeat(16)), Err(MeshError::NotFound { .. })));
-        let missing = block(a.send_media(bob.id, "/no/such/file".into(), "image/webp".into(), 0, 0, 0, vec![]));
+        let missing = block(a.send_media(bob.id, webp("/no/such/file".into())));
         assert!(matches!(missing, Err(MeshError::Storage { .. })));
         assert_eq!(a.safety_number(bob.id).unwrap().len(), 60 + 11);
         assert_eq!(a.last_path(bob.id).unwrap(), None);

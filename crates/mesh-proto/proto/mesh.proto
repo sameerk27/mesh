@@ -146,6 +146,7 @@ message MediaManifest {
   uint32 height = 9;
   uint32 duration_ms = 10;
   repeated MailboxChunkRef sources = 11;
+  string file_name = 12;              // files only; never a path (§8.1)
 }
 
 // Where chunks were uploaded when the sender was offline (§8.3).

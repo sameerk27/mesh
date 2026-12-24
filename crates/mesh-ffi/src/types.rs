@@ -1,7 +1,7 @@
 //! Records and enums that cross the FFI boundary, and their conversions.
 
 use mesh_core::{
-    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaStatus,
+    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaMeta, MediaStatus,
     MessageBody, MessageId, MessageView, Path, TransferState,
 };
 use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
@@ -197,6 +197,36 @@ impl From<TransferState> for TransferStatus {
     }
 }
 
+/// A prepared photo, video or file to send (§8.1 is done in Kotlin).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutgoingMedia {
+    pub path: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u32,
+    /// ≤ 8 KiB WebP, shown before the download finishes; empty for none.
+    pub thumbnail: Vec<u8>,
+    /// For files. Photos and videos go without: their names say when they
+    /// were taken.
+    pub file_name: Option<String>,
+    /// The message this one answers, if any.
+    pub reply_to: Option<String>,
+}
+
+impl OutgoingMedia {
+    pub(crate) fn meta(&self) -> Result<MediaMeta> {
+        Ok(MediaMeta {
+            width: self.width,
+            height: self.height,
+            duration_ms: self.duration_ms,
+            thumbnail: self.thumbnail.clone(),
+            file_name: self.file_name.clone().unwrap_or_default(),
+            reply_to: self.reply_to.as_deref().map(parse_message_id).transpose()?,
+        })
+    }
+}
+
 /// A photo, video or file message (screens 3, 10).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MediaItem {
@@ -205,6 +235,8 @@ pub struct MediaItem {
     pub width: u32,
     pub height: u32,
     pub duration_ms: u32,
+    /// What the file is called, made safe to show and to save under.
+    pub file_name: Option<String>,
     /// A ≤ 8 KiB WebP preview exists; fetch it with `MeshClient::thumbnail`
     /// (P11-a: lists don't carry the bytes, so a reload stays cheap).
     pub has_thumbnail: bool,
@@ -262,6 +294,7 @@ impl From<&MessageView> for MessageItem {
                     width: x.width,
                     height: x.height,
                     duration_ms: x.duration_ms,
+                    file_name: mesh_core::clean_file_name(&x.file_name),
                     has_thumbnail: !x.thumbnail.is_empty(),
                     download: st.download.into(),
                     upload: st.upload.into(),

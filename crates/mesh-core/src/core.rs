@@ -18,7 +18,7 @@ use mesh_crypto::{
 };
 use mesh_proto::{
     AdminRequest, ContactCard, ContactIntro, Envelope, FriendProof, KeyUpdate, Locator, MailboxRef, Message,
-    PROTOCOL_VERSION, Payload, Receipt, SignedContactCard, SignedGroupCard, SignedOneTimeKey, Text, admin_request,
+    PROTOCOL_VERSION, Payload, Receipt, SignedContactCard, SignedGroupCard, SignedOneTimeKey, Text, Typing, admin_request,
     availability, card_features, payload::Body, receipt::Kind,
 };
 use mesh_store::{
@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::event::{Event, MessageView};
 use crate::groups::{Cx, GroupMemory};
-use crate::transport::{Route, Transport};
+use crate::transport::{BoxFuture, Route, Transport};
 use crate::{CoreError, Result};
 
 /// Tunables. Defaults follow PROTOCOL.md.
@@ -89,6 +89,9 @@ pub enum Inbound {
 
 /// Settings key for the UnifiedPush endpoint.
 pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
+/// Settings keys, set while the user has these turned off.
+const READ_RECEIPTS_OFF: &str = "read_receipts_off";
+const TYPING_OFF: &str = "typing_off";
 /// Settings keys: this phone's own onion address, without `/p2p/`, and how
 /// often blocking someone replaced it.
 const DEVICE_ONION: &str = "device_onion";
@@ -631,6 +634,30 @@ impl Inner {
         route_of(&c).ok()
     }
 
+    /// Seal "typing" for a contact, unless something is still queued for
+    /// them: that was sealed earlier and has to arrive first, or its key
+    /// would be one of the few the receiver keeps for latecomers.
+    fn seal_typing(&self, contact: ContactId, active: bool) -> Option<Vec<u8>> {
+        let mut st = self.lock();
+        let State { store, me, .. } = &mut *st;
+        let me = me.as_ref()?;
+        let sealed = store.write(|db| {
+            let Some(c) = db.contact(contact)? else { return Ok(None) };
+            let Some(row) = db.sending_session(contact)? else { return Ok(None) };
+            if c.state != ContactState::Accepted || db.outbox_heads()?.iter().any(|h| h.contact_id == contact) {
+                return Ok(None);
+            }
+            let mut session = OlmSession::from_pickle(&row.pickle, &me.pickle_key)?;
+            let env = seal(&mut session, me, &card_of(&c)?, payload(Body::Typing(Typing { active }), None))?;
+            save_session(db, me, contact, &session)?;
+            Ok::<_, CoreError>(Some(env))
+        });
+        sealed.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not seal a typing notice");
+            None
+        })
+    }
+
     /// Turn owed receipts into sealed `Receipt` payloads in the outbox.
     /// Receipts for group messages go to their author only, carry the
     /// `group_id` and travel by the group route (§5.5.7).
@@ -902,6 +929,11 @@ fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>
     me.locator_secret = old;
     sent?;
     Ok(fresh)
+}
+
+/// Whether we tell people that we read their messages (D14).
+pub(crate) fn sends_read_receipts(db: &Db<'_>) -> Result<bool> {
+    Ok(db.setting(READ_RECEIPTS_OFF)?.is_none())
 }
 
 pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
@@ -1893,13 +1925,59 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().muted_contacts()?)
     }
 
-    /// Mark incoming messages up to `up_to` read and send a read receipt.
+    /// Whether people learn that we read their messages, in 1:1 chats and
+    /// groups (D14). They always learn that a message arrived.
+    pub fn read_receipts(&self) -> Result<bool> {
+        sends_read_receipts(&self.inner.lock().store.db())
+    }
+
+    /// What was read while this was off is never reported later.
+    pub fn set_read_receipts(&self, on: bool) -> Result<()> {
+        self.inner.lock().store.write(|db| {
+            db.set_setting(READ_RECEIPTS_OFF, (!on).then_some("1"))?;
+            if !on {
+                db.drop_pending_receipts(ReceiptKind::Read)?;
+            }
+            Ok::<_, CoreError>(())
+        })
+    }
+
+    /// Whether we tell contacts when we type, and hear when they do.
+    pub fn typing_notices(&self) -> Result<bool> {
+        Ok(self.inner.lock().store.db().setting(TYPING_OFF)?.is_none())
+    }
+
+    pub fn set_typing_notices(&self, on: bool) -> Result<()> {
+        self.inner.lock().store.write(|db| Ok::<_, CoreError>(db.set_setting(TYPING_OFF, (!on).then_some("1"))?))
+    }
+
+    /// Tell a contact that we are typing, or stopped. It goes out only if we
+    /// are connected to their phone right now, and is never queued; the
+    /// future says whether it did.
+    pub fn send_typing(&self, contact: ContactId, active: bool) -> Result<BoxFuture<bool>> {
+        let route = {
+            let st = self.inner.lock();
+            let db = st.store.db();
+            let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+            check_direct(&c)?;
+            if db.setting(TYPING_OFF)?.is_some() {
+                return Ok(Box::pin(async { false }));
+            }
+            route_of(&c)?
+        };
+        let inner = self.inner.clone();
+        Ok(self.inner.transport.send_live(route, Box::new(move || inner.seal_typing(contact, active))))
+    }
+
+    /// Mark incoming messages up to `up_to` read and send a read receipt,
+    /// unless [`MeshCore::set_read_receipts`] turned those off.
     pub fn mark_read(&self, contact: ContactId, up_to: MessageId) -> Result<()> {
         self.inner.lock().store.write(|db| {
             let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
+            let tell = c.state == ContactState::Accepted && sends_read_receipts(db)?;
             for id in db.unread_incoming_up_to(contact, &up_to)? {
                 db.advance_status(&id, contact, DeliveryStatus::Read)?;
-                if c.state == ContactState::Accepted {
+                if tell {
                     db.add_pending_receipt(contact, &id, ReceiptKind::Read)?;
                 }
             }
@@ -2451,8 +2529,14 @@ fn handle_payload(
             }
             return Ok(());
         }
-        // Profile, device, key and mailbox updates arrive in later phases;
-        // typing is never stored.
+        Some(Body::Typing(t)) => {
+            // Never stored. Nor shown before we accepted them.
+            if c.state == ContactState::Accepted && db.setting(TYPING_OFF)?.is_none() {
+                events.push(Event::Typing { contact: c.id, active: t.active });
+            }
+            return Ok(());
+        }
+        // Profile, device, key and mailbox updates arrive in later phases.
         _ => return Ok(()),
     };
     let id = id16(&p.message_id, "message_id")?;

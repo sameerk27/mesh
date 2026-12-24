@@ -421,8 +421,8 @@ message GroupSync {
 
 - **Fan-out.** Sending to a group of N writes N−1 outbox rows, one per other member, with the same `message_id`. Each goes through §6.4 and the P8 rules (§7.6.9) unchanged, except that the deposit goes to that member's **group inbox** for this group, picked from their group card (a new `outbox.group_id` column says which). Pairwise group control traffic goes the same way.
 - **Status.** An outgoing group message shows the lowest status across members ("sent" once every member's copy has an ACK or a deposit), and its info sheet lists each member's status.
-- **Receipts** go **only to the author**, pairwise over Olm, as a `Receipt` with `group_id` set, not to the whole group. That's N−1 receipts per message instead of (N−1)². Whether read receipts are sent in groups is D14.
-- **Typing** isn't sent in groups in P9.
+- **Receipts** go **only to the author**, pairwise over Olm, as a `Receipt` with `group_id` set, not to the whole group. That's N−1 receipts per message instead of (N−1)². Read receipts are sent in groups too (D14), unless the user turned them off; that switch covers 1:1 chats as well, and `DELIVERED` receipts are always sent.
+- **Typing** isn't sent in groups in P9. In a 1:1 chat it goes only over a connection that is already open, only when nothing else is queued for that contact, and is never queued, deposited or stored. The user can turn it off, which also hides what others send. A receiver forgets it after a few seconds or when a message arrives.
 - **Blocking** a group peer drops their group messages and stops our fan-out to them, but doesn't remove them from the roster; only an admin can do that.
 - **Muting** a group is local (no notifications); leaving is the only way to stop the traffic.
 
@@ -807,8 +807,11 @@ message MediaManifest {
   bytes  thumbnail = 7;            // ≤ 8 KiB WebP, shown before download
   uint32 width = 8; uint32 height = 9; uint32 duration_ms = 10;
   repeated MailboxChunkRef sources = 11;  // where to fetch chunks if the sender is offline
+  string file_name = 12;           // files only: photos and videos are sent without one
 }
 ```
+
+`file_name` is a suggestion from the sender. The receiver uses only its last path component, without control or text-direction characters, shortened to 200 bytes. An older app ignores the field.
 
 A random key per file means the same photo sent twice produces different chunk IDs. Nobody can confirm "Alice sent this known file" by comparing hashes.
 

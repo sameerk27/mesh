@@ -175,7 +175,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
 
     fun sendMedia(p: PendingMedia, original: Boolean) {
         pending = null
-        repo.sendMediaInBackground(contactId, p.uri, p.kind, original)
+        repo.sendMediaInBackground(contactId, p.uri, p.kind, original, answering?.id)
+        answering = null
     }
 
     fun edit(text: String) {
@@ -221,7 +222,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(c?.displayName ?: "", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Subtitle(c, path?.getOrNull())
+                Subtitle(c, path?.getOrNull(), contactId in repo.typing.collectAsState().value)
             }
             Box {
                 IconButton(onClick = { menu = true }) {
@@ -392,11 +393,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val blocked = c?.status == org.mesh.ffi.ContactStatus.BLOCKED
-            // A photo can't answer a message yet, so don't look as if it would.
-            AttachButton(enabled = !blocked && preparing == null && answering == null) { pending = it; error = null }
+            AttachButton(enabled = !blocked && preparing == null) { pending = it; error = null }
             TextField(
                 value = if (blocked) "" else draft,
-                onValueChange = { edit(it); error = null },
+                onValueChange = { edit(it); repo.typed(contactId, it); error = null },
                 enabled = !blocked,
                 placeholder = { Text(if (blocked) "You blocked this contact" else if (offline) "Message (sends when online)" else "Message") },
                 modifier = Modifier.weight(1f).focusRequester(focus).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
@@ -418,8 +418,12 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
 }
 
 @Composable
-private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
+private fun Subtitle(c: ContactItem?, path: DeliveryPath?, typing: Boolean) {
     if (c == null) return
+    if (typing) {
+        Text("typing…", fontSize = 12.sp, color = Mesh.TealDark)
+        return
+    }
     val route = when (path) {
         DeliveryPath.DIRECT -> "direct connection"
         DeliveryPath.TOR -> "through Tor"

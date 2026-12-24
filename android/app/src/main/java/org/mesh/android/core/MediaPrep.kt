@@ -48,6 +48,8 @@ class PreparedMedia(
     val height: Int,
     val durationMs: Int,
     val thumbnail: ByteArray,
+    /** For files. Photos and videos go without: their names say when they were taken. */
+    val name: String? = null,
 )
 
 class MediaTooLargeException(msg: String) : Exception(msg)
@@ -289,8 +291,15 @@ object MediaPrep {
             }
         }
         val mime = cr.getType(uri) ?: "application/octet-stream"
-        return PreparedMedia(out, mime, 0, 0, 0, ByteArray(0))
+        return PreparedMedia(out, mime, 0, 0, 0, ByteArray(0), fileName(context, uri))
     }
+
+    /** What the picked file is called, if its app says so. */
+    fun fileName(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+        }
+    }.getOrNull()?.takeIf { it.isNotBlank() }
 
     /** Remove prepared files left behind by a crash. */
     fun cleanUp(context: Context) {

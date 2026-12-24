@@ -144,7 +144,7 @@ async fn media_direct_mailbox_and_resume() {
     let (bob_id, alice_id) = introduce(&alice, &bob).await;
     let (file, data) = test_file(dir.path(), "direct.mp4", 3 * 1024 * 1024 + 123, 1);
     let mut bob_rx = bob.core().subscribe();
-    let meta = MediaMeta { width: 1280, height: 720, duration_ms: 4000, thumbnail: vec![9; 64] };
+    let meta = MediaMeta { width: 1280, height: 720, duration_ms: 4000, thumbnail: vec![9; 64], ..MediaMeta::default() };
     let id = alice.core().send_media(bob_id, &file, "video/mp4", meta).unwrap();
     wait_downloaded(&bob, &id, 90).await;
     assert_file(&bob, &id, dir.path(), &data);

@@ -45,6 +45,7 @@ import androidx.navigation.NavHostController
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
 import org.mesh.android.core.groupKey
+import org.mesh.android.core.messagePreview
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.go
 import org.mesh.android.ui.components.Avatar
@@ -68,6 +69,7 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     val net by repo.net.collectAsState()
     val drafts by repo.drafts.collectAsState()
     val muted by repo.mutedContacts.collectAsState()
+    val typing by repo.typing.collectAsState()
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -112,7 +114,7 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                 LazyColumn(Modifier.weight(1f)) {
                     items(list, key = { it.key }) { e ->
                         when (e) {
-                            is ChatEntry.Direct -> ChatRow(e.s, drafts[e.s.contact.id], e.s.contact.id in muted) { nav.navigate(Routes.chat(e.s.contact.id)) }
+                            is ChatEntry.Direct -> ChatRow(e.s, drafts[e.s.contact.id], e.s.contact.id in muted, e.s.contact.id in typing) { nav.navigate(Routes.chat(e.s.contact.id)) }
                             is ChatEntry.Group -> GroupChatRow(e.g, drafts[groupKey(e.g.id)].takeIf { _ -> e.g.status == GroupStatus.JOINED }) {
                                 nav.navigate(if (e.g.status == GroupStatus.INVITED) Routes.groupInvite(e.g.id) else Routes.group(e.g.id))
                             }
@@ -191,7 +193,7 @@ fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ChatRow(s: ChatSummary, draft: String?, muted: Boolean, onClick: () -> Unit) {
+private fun ChatRow(s: ChatSummary, draft: String?, muted: Boolean, typing: Boolean, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -205,21 +207,15 @@ private fun ChatRow(s: ChatSummary, draft: String?, muted: Boolean, onClick: () 
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val preview = s.last?.let { m ->
-                    val body = m.text ?: m.media?.mime.let { mime ->
-                        when {
-                            mime == null -> "Media"
-                            mime.startsWith("image/") -> "Photo"
-                            mime.startsWith("video/") -> "Video"
-                            else -> "File"
-                        }
-                    }
+                    val body = messagePreview(m)
                     when {
                         !m.outgoing -> body
                         m.status == org.mesh.ffi.MessageStatus.MAILBOX -> "You: waiting in their mailbox"
                         else -> "You: $body"
                     }
                 } ?: if (s.contact.verified) "Verified · say hello" else "Say hello"
-                ChatPreview(draft, preview, Modifier.weight(1f))
+                if (typing) Text("typing…", fontSize = 14.sp, color = Mesh.TealDark, modifier = Modifier.weight(1f))
+                else ChatPreview(draft, preview, Modifier.weight(1f))
                 ChatBadges(s.unread, muted)
             }
         }
@@ -284,14 +280,7 @@ private fun GroupChatRow(g: GroupItem, draft: String?, onClick: () -> Unit) {
                     GroupStatus.REMOVED -> "You were removed from this group"
                     GroupStatus.LEFT -> "You left this group"
                     else -> g.last?.let { m ->
-                        val body = m.text ?: m.media?.mime.let { mime ->
-                            when {
-                                mime == null -> "Media"
-                                mime.startsWith("image/") -> "Photo"
-                                mime.startsWith("video/") -> "Video"
-                                else -> "File"
-                            }
-                        }
+                        val body = messagePreview(m)
                         when {
                             m.isSystem -> body
                             m.outgoing -> "You: $body"

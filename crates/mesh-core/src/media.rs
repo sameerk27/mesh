@@ -35,6 +35,41 @@ pub struct MediaMeta {
     pub duration_ms: u32,
     /// ≤ 8 KiB WebP, shown before the download finishes.
     pub thumbnail: Vec<u8>,
+    /// What a file is called; empty for photos and videos, whose names give
+    /// away when they were taken.
+    pub file_name: String,
+    /// The message this one answers.
+    pub reply_to: Option<MessageId>,
+}
+
+/// Longest file name kept, in bytes. File systems stop at 255.
+const MAX_FILE_NAME: usize = 200;
+
+/// A file name as it may be shown and offered for saving. The sender chose
+/// it, so: no path, nothing invisible that makes it read as another name
+/// (`gpj.exe` drawn right to left), not hidden, and not endless. `None` if
+/// nothing is left.
+pub fn clean_file_name(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let misleading = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    let shown: String = base.chars().filter(|&c| !misleading(c)).collect();
+    let shown = shown.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if shown.is_empty() {
+        return None;
+    }
+    // Shorten the name, not the ending that says what it is.
+    let (stem, ending) = match shown.rfind('.') {
+        Some(dot) if shown.len() - dot <= 16 => shown.split_at(dot),
+        _ => (shown, ""),
+    };
+    let mut end = stem.len().min(MAX_FILE_NAME - ending.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{ending}", &stem[..end]))
 }
 
 /// Validate an incoming manifest and return its chunk IDs.
@@ -124,9 +159,10 @@ impl MeshCore {
         manifest.height = meta.height;
         manifest.duration_ms = meta.duration_ms;
         manifest.thumbnail = meta.thumbnail;
+        manifest.file_name = clean_file_name(&meta.file_name).unwrap_or_default();
         manifest.sources = sources;
 
-        let p = payload(Body::Media(manifest.clone()), None);
+        let p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let id = id16(&p.message_id, "message_id")?;
         {
             let mut st = self.inner.lock();
@@ -141,7 +177,7 @@ impl MeshCore {
                     outgoing: true,
                     kind: MessageKind::Media,
                     body: manifest.encode_to_vec(),
-                    reply_to: None,
+                    reply_to: meta.reply_to,
                     sent_at_ms: p.sent_at_ms,
                     received_at_ms: None,
                     status: DeliveryStatus::Queued,
@@ -200,9 +236,10 @@ impl MeshCore {
         manifest.height = meta.height;
         manifest.duration_ms = meta.duration_ms;
         manifest.thumbnail = meta.thumbnail;
+        manifest.file_name = clean_file_name(&meta.file_name).unwrap_or_default();
         manifest.sources = sources;
 
-        let p = payload(Body::Media(manifest.clone()), None);
+        let p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let mut events = Vec::new();
         let id = {
             let mut st = self.inner.lock();
@@ -376,6 +413,25 @@ impl MeshCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_are_cleaned() {
+        let clean = clean_file_name;
+        assert_eq!(clean("Report 2026.pdf").as_deref(), Some("Report 2026.pdf"));
+        assert_eq!(clean("été – 夏.txt").as_deref(), Some("été – 夏.txt"));
+        assert_eq!(clean("../../etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(clean("C:\\Users\\me\\a.doc").as_deref(), Some("a.doc"));
+        assert_eq!(clean("photo\u{202E}gpj.exe").as_deref(), Some("photogpj.exe"));
+        assert_eq!(clean("a\nb\0.txt").as_deref(), Some("ab.txt"));
+        assert_eq!(clean(" .hidden ").as_deref(), Some("hidden"));
+        for nothing in ["", "/", "..", " . ", "dir/", "\u{200B}"] {
+            assert_eq!(clean(nothing), None, "{nothing:?}");
+        }
+        // Too long: the ending stays, and no character is cut in half.
+        let long = clean(&format!("{}.pdf", "é".repeat(5_000))).unwrap();
+        assert!(long.len() <= MAX_FILE_NAME && long.ends_with("é.pdf"), "{long}");
+        assert!(clean(&"é".repeat(5_000)).unwrap().len() <= MAX_FILE_NAME);
+    }
 
     #[test]
     fn manifest_checks() {

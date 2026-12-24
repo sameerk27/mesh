@@ -68,6 +68,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -199,7 +201,10 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
                 }
             }
             Column(Modifier.weight(1f)) {
-                Text(media.mime.substringAfter('/').uppercase(), color = fg, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(
+                    media.fileName ?: media.mime.substringAfter('/').uppercase(), color = fg, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
                 Text(statusLine(m, media, have), color = fg.copy(alpha = 0.75f), fontSize = 12.sp)
             }
         }
@@ -329,6 +334,9 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
         MediaKind.VIDEO -> "video"
         MediaKind.FILE -> "file"
     }
+    val fileName by androidx.compose.runtime.produceState<String?>(null, pending) {
+        value = if (pending.kind == MediaKind.FILE) withContext(Dispatchers.IO) { MediaPrep.fileName(context, pending.uri) } else null
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Send $what to $name?") },
@@ -338,11 +346,12 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
                     Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)))
                 }
+                fileName?.let { Text(it, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 Text(
                     when (pending.kind) {
                         MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
                         MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
-                        MediaKind.FILE -> "Files are sent as they are, up to 25 MB."
+                        MediaKind.FILE -> "Files are sent as they are, with their name, up to 25 MB."
                     },
                     fontSize = 14.sp, color = Mesh.Ink2,
                 )
@@ -410,6 +419,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             media?.mime?.startsWith("video/") == true -> VideoPlayer(f, paused = locked)
             else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
+                media?.fileName?.let { Text(it, color = Color.White, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 24.dp)) }
                 Text("${media?.mime} · ${sizeLabel(media?.size?.toLong() ?: 0)}", color = Color.White)
                 Text("Save it to open it with another app.", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
             }
@@ -423,7 +433,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             if (file != null && media != null) {
                 IconButton(onClick = {
                     repo.lock.leavingOnPurpose()
-                    save.launch("mesh-${messageId.take(8)}.${extensionFor(media.mime)}")
+                    save.launch(media.fileName ?: "mesh-${messageId.take(8)}.${extensionFor(media.mime)}")
                 }) {
                     Icon(Icons.Outlined.SaveAlt, contentDescription = "Save a copy", tint = Color.White)
                 }

@@ -915,6 +915,11 @@ impl<'c> Db<'c> {
         Ok(ids)
     }
 
+    /// Drop every receipt of one kind that wasn't sent yet.
+    pub fn drop_pending_receipts(&self, kind: ReceiptKind) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM pending_receipts WHERE kind = ?1", [kind.code()])?)
+    }
+
     // ───────────── seen envelopes ─────────────
 
     /// Record an envelope hash. Returns `false` if it was already seen.
@@ -1900,6 +1905,10 @@ mod tests {
         assert_eq!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().len(), 2);
         assert!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().is_empty());
         assert_eq!(db.take_pending_receipts(a, ReceiptKind::Read, 3).unwrap(), vec![[9; 16]]);
+        db.add_pending_receipt(a, &[8; 16], ReceiptKind::Read).unwrap();
+        db.add_pending_receipt(a, &[8; 16], ReceiptKind::Delivered).unwrap();
+        assert_eq!(db.drop_pending_receipts(ReceiptKind::Read).unwrap(), 1);
+        assert_eq!(db.pending_receipt_groups().unwrap(), vec![(a, ReceiptKind::Delivered)]);
         assert!(db.pending_receipt_groups().unwrap().is_empty());
     }
 

@@ -401,7 +401,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
 
     fun sendMedia(p: PendingMedia, original: Boolean) {
         pending = null
-        repo.sendMediaInBackground(groupKey(groupId), p.uri, p.kind, original)
+        repo.sendMediaInBackground(groupKey(groupId), p.uri, p.kind, original, answering?.id)
+        answering = null
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -513,8 +514,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // A photo can't answer a message yet, so don't look as if it would.
-            AttachButton(enabled = canSend && preparing == null && answering == null) { pending = it; error = null }
+            AttachButton(enabled = canSend && preparing == null) { pending = it; error = null }
             TextField(
                 value = if (g != null && !canSend) "" else draft,
                 onValueChange = { edit(it); error = null },

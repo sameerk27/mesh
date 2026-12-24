@@ -61,6 +61,7 @@ class MessagesAndRulesTest {
         width = 0u,
         height = 0u,
         durationMs = 0u,
+        fileName = null,
         hasThumbnail = false,
         download = TransferStatus.IDLE,
         upload = TransferStatus.IDLE,
