@@ -49,9 +49,9 @@ If battery is far worse, "Always connected" can't be suggested to everyone, and 
 
 ### P13-b · Tor in the main build (J2) · M
 
-**Status (2026-12-25):** on `tor-spike`, not in `master` yet. Done: Tor in
+**Status (2026-12-25):** in `master`. Done: Tor in
 every Android build, the handshake cap, the wording, and what waiting
-messages say. Open: the merge, one shared Tor client (after P13-a: moving a
+messages say. Open: one shared Tor client (after P13-a: moving a
 key wrongly would change a phone's address), and the "Always
 connected" offer, which waits for the battery cost from P13-a. Delivery
 between two phones is still untested. CI builds arm64 only, so Tor on
@@ -98,7 +98,7 @@ Google requires signed pushes (VAPID), so each contact would need a key that can
 
 ### P13-d · Friends' phones hold mail (never online together) · M
 
-**Status (2026-12-25):** reading the code showed that rows 1 and 4 already work (`take_node`, `follow_nodes`; `Outcome::Held` in `outbox.rs`). Rows 2 and 3 are written: a button after scanning, and the one-time suggestion now says what helper mode does. Open: someone who turns on helper mode *after* being added is offered only on their contact info, with no prompt.
+**Status (2026-12-25):** reading the code showed that rows 1 and 4 already work (`take_node`, `follow_nodes`; `Outcome::Held` in `outbox.rs`). Rows 2 and 3 are written: a button after scanning, the same offer in the chat for someone who turns on helper mode later, and a one-time suggestion that says what helper mode does. Not yet run on phones.
 
 Helper mode already stores encrypted mail for contacts while the phone charges on Wi-Fi, and can be reached through Tor. What was missing:
 

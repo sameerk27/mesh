@@ -80,6 +80,7 @@ import org.mesh.android.ui.rememberChatWindow
 import org.mesh.android.ui.rememberUserCanSee
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
+import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
@@ -109,6 +110,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         from = { fromId, limit -> messagesFrom(contactId, fromId, limit) },
     )
     val path by rememberLoad(repo, contactId) { lastPath(contactId) }
+    // They may have turned on helper mode long after we added them (P13-d).
+    val offered by rememberLoad(repo, contactId) { offeredNodes(contactId) }
+    var offerAnswered by remember(contactId) { mutableStateOf(repo.settings.holdOfferAnswered(contactId)) }
+    var takingOffer by remember { mutableStateOf(false) }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
     var draft by remember { mutableStateOf("") }
@@ -194,6 +199,32 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             }
         }
         HorizontalDivider(color = Mesh.Line)
+
+        val offers = offered?.getOrNull().orEmpty()
+        if (!offerAnswered && c?.status == ContactStatus.ACCEPTED && offers.isNotEmpty() && offers.all { it.nodeId == null }) {
+            Column(Modifier.fillMaxWidth().background(Mesh.TealTint).padding(start = 14.dp, end = 14.dp, top = 10.dp)) {
+                Text(holdOfferText(c.displayName), color = Mesh.TealDark, fontSize = 13.sp, lineHeight = 18.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(enabled = !takingOffer, onClick = {
+                        repo.settings.setHoldOfferAnswered(contactId)
+                        offerAnswered = true
+                    }) { Text("Not now", color = Mesh.Muted) }
+                    TextButton(enabled = !takingOffer, onClick = {
+                        takingOffer = true
+                        scope.launch {
+                            runCatching { offers.forEach { o -> repo.io { useOfferedNode(contactId, o.addr) } } }
+                                .onSuccess {
+                                    repo.settings.setHoldOfferAnswered(contactId)
+                                    offerAnswered = true
+                                    repo.refresh()
+                                }
+                                .onFailure { error = it.userMessage() }
+                            takingOffer = false
+                        }
+                    }) { Text("Allow", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+        }
 
         val queued = list.count { it.outgoing && it.status == MessageStatus.QUEUED }
         val offline = net == NetKind.NONE || connection?.connected == false

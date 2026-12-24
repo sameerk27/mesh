@@ -335,7 +335,13 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             offered?.getOrNull()?.takeIf { it.isNotEmpty() }?.let { nodes ->
                 OfferedNodes(c.displayName, nodes, enabled = !working && c.status == ContactStatus.ACCEPTED,
                     onUse = { addr -> act { repo.io { useOfferedNode(id, addr) }; repo.refresh() } },
-                    onStop = { nodeId -> act { repo.io { removeNode(nodeId) }; repo.refresh() } },
+                    onStop = { nodeId ->
+                        act {
+                            repo.io { removeNode(nodeId) }
+                            repo.settings.setHoldOfferAnswered(id) // or the chat would offer it right back
+                            repo.refresh()
+                        }
+                    },
                 )
             }
             if (c.status != ContactStatus.BLOCKED) {
