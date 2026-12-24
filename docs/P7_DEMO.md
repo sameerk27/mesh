@@ -60,7 +60,7 @@ Build and install as in docs/P4_DEMO.md.
 1. Settings → Backup → **Create backup**. Enter a passphrase of 12 or more characters twice; optionally include photos and videos. Choose where to save (Downloads, a USB stick, a cloud folder). The line under the button confirms.
 2. On a second phone, or after uninstalling and reinstalling, open Mesh. On the first screen tap **Restore from backup**, pick the file and enter the passphrase. A wrong passphrase says so and changes nothing. Mesh opens with the same identity, contacts and messages, and goes online.
 3. Push wake-ups need setting up again on the new phone (Settings → Push wake-ups); the old phone's endpoint is not carried over.
-4. Stop using the old phone for this identity. After a restore, the first message you send to a contact may not decrypt for them until they write to you (PROTOCOL.md §11, weakness 6).
+4. Stop using the old phone for this identity. Once online, the restored phone renews its sessions with everyone by itself; what people wrote between the backup and then may not be readable (PROTOCOL.md §11, weakness 6).
 
 **Network screen (6).** Each node shows a status dot and its host, plus whether the connection is direct or relayed, whether the mailbox is registered, whether it pushes, and how many of your inboxes it holds. The list refreshes every few seconds. The summary card adds the phone's network type. Removing a node asks first and says how many contacts reach you through it. **Scan a node's QR code** adds a node from the `MESHNODE1:` QR that `mesh-node` prints.
 

@@ -199,8 +199,8 @@ fun StatusIcon(status: MessageStatus, tint: Color, readTint: Color) {
         MessageStatus.FAILED -> Icons.Filled.ErrorOutline to "Failed"
     }
     val color = when (status) {
-        MessageStatus.READ -> readTint
-        MessageStatus.FAILED -> Mesh.Red
+        // Red would hardly show on the bubble; the line under it is red.
+        MessageStatus.READ, MessageStatus.FAILED -> readTint
         else -> tint
     }
     Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(15.dp))
