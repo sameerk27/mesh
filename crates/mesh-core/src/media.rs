@@ -18,7 +18,8 @@ use mesh_store::{
 
 use crate::core::{State, card_of, check_direct, enqueue, id16, now_ms, payload};
 use crate::groups::Cx;
-use crate::event::{Event, MediaStatus, MessageView};
+use crate::changes;
+use crate::event::{Event, MediaStatus, MessageView, ReactionView};
 use crate::{CoreError, MeshCore, Result};
 
 /// Largest file the core sends or accepts. §8.1 caps video at 50 MB; the
@@ -38,6 +39,9 @@ pub struct MediaMeta {
     /// What a file is called; empty for photos and videos, whose names give
     /// away when they were taken.
     pub file_name: String,
+    /// What the user wrote under it. Goes as a message of its own to an app
+    /// that doesn't know captions (§5.6).
+    pub caption: String,
     /// The message this one answers.
     pub reply_to: Option<MessageId>,
 }
@@ -106,6 +110,10 @@ pub(crate) fn view(db: &Db<'_>, row: MessageRow) -> Result<MessageView> {
     if let Some(c) = author {
         v.sender_name = db.contact(c)?.map(|c| c.display_name);
     }
+    for r in db.reactions(&id)? {
+        let name = if r.contact == mesh_store::US { None } else { db.contact(r.contact)?.map(|c| c.display_name) };
+        v.reactions.push(ReactionView { contact: r.contact, name: name.unwrap_or_default(), emoji: r.emoji });
+    }
     if let crate::MessageBody::Media(m) = &v.body
         && let Some(x) = db.media(&id)?
     {
@@ -143,7 +151,9 @@ impl MeshCore {
             return Err(CoreError::MediaTooLarge);
         }
         // Sources: the recipient's own mailboxes, where we upload if needed.
-        let sources: Vec<MailboxChunkRef> = card_of(&self.contact(contact)?)?
+        let to = self.contact(contact)?;
+        let captions = changes::supports_changes(&to);
+        let sources: Vec<MailboxChunkRef> = card_of(&to)?
             .mailboxes
             .into_iter()
             .map(|m| MailboxChunkRef { node_addrs: m.node_addrs, inbox_id: m.inbox_id })
@@ -161,8 +171,11 @@ impl MeshCore {
         manifest.thumbnail = meta.thumbnail;
         manifest.file_name = clean_file_name(&meta.file_name).unwrap_or_default();
         manifest.sources = sources;
+        if captions {
+            manifest.caption.clone_from(&meta.caption);
+        }
 
-        let p = payload(Body::Media(manifest.clone()), meta.reply_to);
+        let mut p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let id = id16(&p.message_id, "message_id")?;
         {
             let mut st = self.inner.lock();
@@ -171,6 +184,7 @@ impl MeshCore {
             store.write(|db| {
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
                 check_direct(&c)?;
+                p.expire_after_s = changes::lasting(db, contact)?;
                 db.insert_message(&MessageRow {
                     id,
                     contact_id: Some(contact),
@@ -182,6 +196,8 @@ impl MeshCore {
                     received_at_ms: None,
                     status: DeliveryStatus::Queued,
                     group: None,
+                    edited_at_ms: None,
+                    expires_at_ms: changes::expiry(p.expire_after_s, p.sent_at_ms),
                 })?;
                 db.put_chunks(&id, &chunks)?;
                 db.insert_media(&id, TransferState::Done)?;
@@ -191,6 +207,9 @@ impl MeshCore {
             self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         }
         self.wake();
+        if !captions && !meta.caption.is_empty() {
+            self.send_text(contact, &meta.caption, None)?;
+        }
         Ok(id)
     }
 
@@ -208,6 +227,7 @@ impl MeshCore {
         if size > MAX_MEDIA_BYTES {
             return Err(CoreError::MediaTooLarge);
         }
+        let captions = self.group(group)?.supports_changes;
         let sources = {
             let st = self.inner.lock();
             let db = st.store.db();
@@ -238,6 +258,9 @@ impl MeshCore {
         manifest.thumbnail = meta.thumbnail;
         manifest.file_name = clean_file_name(&meta.file_name).unwrap_or_default();
         manifest.sources = sources;
+        if captions {
+            manifest.caption.clone_from(&meta.caption);
+        }
 
         let p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let mut events = Vec::new();
@@ -262,6 +285,9 @@ impl MeshCore {
         };
         let (id, media) = id;
         self.wake_after(media);
+        if !captions && !meta.caption.is_empty() {
+            self.send_group_text(group, &meta.caption, None)?;
+        }
         Ok(id)
     }
 

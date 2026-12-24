@@ -34,6 +34,9 @@ pub mod availability {
 pub mod card_features {
     /// The app understands group chats (§5.5).
     pub const GROUPS: u32 = 1;
+    /// The app understands what comes after a message (§5.6): reactions,
+    /// edits, deleting for everyone, timers; and captions and photos.
+    pub const CHANGES: u32 = 2;
 }
 
 /// `MailboxResponse.features` bits a node announces on Register.

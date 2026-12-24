@@ -337,6 +337,40 @@ pub(crate) const MIGRATIONS: &[&str] = &[
             REFERENCES megolm_inbound(group_ref, sender_ik, session_id) ON DELETE CASCADE
     ) WITHOUT ROWID;
     "#,
+    // v10: what changes about a message after it was sent (§5.6), and photos.
+    r#"
+    ALTER TABLE messages ADD COLUMN edited_at_ms INTEGER;
+    ALTER TABLE messages ADD COLUMN expires_at_ms INTEGER;
+    CREATE INDEX messages_by_expiry ON messages(expires_at_ms) WHERE expires_at_ms IS NOT NULL;
+    -- Search goes through every chat, newest first.
+    CREATE INDEX messages_by_time ON messages(sent_at_ms);
+
+    CREATE TABLE reactions (
+        message_id      BLOB    NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        contact_id      INTEGER NOT NULL,          -- 0 = us
+        emoji           TEXT    NOT NULL,          -- '' = taken back
+        at_ms           INTEGER NOT NULL,          -- by the clock of who reacted
+        PRIMARY KEY (message_id, contact_id)
+    ) WITHOUT ROWID;
+
+    -- Changes that overtook the message they are about.
+    CREATE TABLE held_changes (
+        message_id      BLOB    NOT NULL,
+        contact_id      INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+        kind            INTEGER NOT NULL,          -- field number in Payload
+        group_ref       INTEGER REFERENCES groups(id) ON DELETE CASCADE,
+        sent_at_ms      INTEGER NOT NULL,
+        since_ms        INTEGER NOT NULL,
+        payload         BLOB    NOT NULL,          -- serialized Payload
+        PRIMARY KEY (message_id, contact_id, kind)
+    ) WITHOUT ROWID;
+    CREATE INDEX held_changes_by_contact ON held_changes(contact_id, since_ms);
+
+    CREATE TABLE photos (
+        contact_id      INTEGER PRIMARY KEY,       -- 0 = us
+        image           BLOB    NOT NULL
+    );
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

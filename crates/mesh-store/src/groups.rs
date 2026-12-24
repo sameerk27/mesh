@@ -108,7 +108,7 @@ impl Db<'_> {
 
     /// Forget a group entirely (a declined invite): roster, sessions, messages.
     pub fn delete_group(&self, id: GroupRef) -> Result<()> {
-        self.set_draft(-id, None)?; // the number may be used again
+        self.forget_chat(-id)?; // the number may be used again
         self.conn.execute("DELETE FROM groups WHERE id = ?1", [id])?;
         Ok(())
     }
@@ -632,6 +632,8 @@ mod tests {
             received_at_ms: None,
             status: if outgoing { DeliveryStatus::Queued } else { DeliveryStatus::Delivered },
             group,
+            edited_at_ms: None,
+            expires_at_ms: None,
         }
     }
 

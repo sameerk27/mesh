@@ -18,7 +18,7 @@ use mesh_crypto::{
 };
 use mesh_proto::{
     AdminRequest, ContactCard, ContactIntro, Envelope, FriendProof, KeyUpdate, Locator, MailboxRef, Message,
-    PROTOCOL_VERSION, Payload, Receipt, SignedContactCard, SignedGroupCard, SignedOneTimeKey, Text, Typing, admin_request,
+    PROTOCOL_VERSION, Payload, ProfileUpdate, Receipt, SignedContactCard, SignedGroupCard, SignedOneTimeKey, Text, Typing, admin_request,
     availability, card_features, payload::Body, receipt::Kind,
 };
 use mesh_store::{
@@ -30,6 +30,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use crate::changes;
 use crate::event::{Event, MessageView};
 use crate::groups::{Cx, GroupMemory};
 use crate::transport::{BoxFuture, Route, Transport};
@@ -86,6 +87,11 @@ pub enum Inbound {
     /// roster changes. Safe to ACK.
     Held,
 }
+
+/// What this app understands, for the `features` of our cards.
+const FEATURES: u32 = card_features::GROUPS | card_features::CHANGES;
+/// Settings key: the `features` in the cards that people have from us.
+const FEATURES_SENT: &str = "features_sent";
 
 /// Settings key for the UnifiedPush endpoint.
 pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
@@ -240,7 +246,7 @@ impl Me {
             locator_secret: self.locator_secret.to_vec(),
             mailboxes,
             issued_at: now,
-            features: card_features::GROUPS,
+            features: FEATURES,
             device_addrs,
         };
         Ok(sign_card(&self.ik, &card)?)
@@ -299,7 +305,7 @@ impl Me {
             locator_secret: Vec::new(),
             mailboxes,
             issued_at: now,
-            features: card_features::GROUPS,
+            features: FEATURES,
             // For contacts only, which not every member is.
             device_addrs: Vec::new(),
         };
@@ -727,13 +733,15 @@ impl Inner {
             db.prune_group_pending(now.saturating_sub(crate::groups::PENDING_KEEP_MS))?;
             Ok(())
         });
+        self.tidy_changes(now);
         if let Err(e) = self.rotate_fallback_key(false) {
             tracing::warn!(error = %e, "fallback key rotation failed; will retry");
         }
     }
 
     /// §5.2: rotate our fallback key once it is a week old (or now, with
-    /// `force`), and hand the new one to everyone who holds the old:
+    /// `force`, or when an update taught the app something its cards don't
+    /// say yet), and hand the new one to everyone who holds the old:
     /// contacts get our card again, each group an `update_card` commit, and
     /// the mailbox nodes get it with the next key upload (§7.4). vodozemac
     /// keeps the previous key, so a card stays usable for one more week.
@@ -746,6 +754,7 @@ impl Inner {
             let Some(me) = me.as_mut() else { return Ok(false) };
             let now = now_ms();
             let due = store.write(|db| {
+                let force = force || db.setting(FEATURES_SENT)?.is_none_or(|f| f != FEATURES.to_string());
                 match db.setting(FALLBACK_ROTATED_AT)?.and_then(|v| v.parse::<u64>().ok()) {
                     Some(at) => Ok::<_, CoreError>(force || now.saturating_sub(at) >= FALLBACK_ROTATE_MS),
                     // Start the clock on identities made before rotation existed.
@@ -764,6 +773,7 @@ impl Inner {
                 db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
                 db.set_fallback_key(&me.fallback_key)?;
                 db.set_setting(FALLBACK_ROTATED_AT, Some(&now.to_string()))?;
+                db.set_setting(FEATURES_SENT, Some(&FEATURES.to_string()))?;
                 send_card_to_contacts(db, me)?;
                 Cx::new(db, me, groups, &mut events).refresh_own_group_cards()
             });
@@ -942,6 +952,7 @@ pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
         sent_at_ms: now_ms(),
         reply_to: reply_to.map(|r| r.to_vec()),
         group: None,
+        expire_after_s: 0,
         body: Some(body),
         padding: Vec::new(),
     }
@@ -1157,6 +1168,7 @@ impl MeshCore {
         };
         st.store.write(|db| {
             db.insert_identity(&row)?;
+            db.set_setting(FEATURES_SENT, Some(&FEATURES.to_string()))?;
             db.set_setting(FALLBACK_ROTATED_AT, Some(&(row.created_at * 1000).to_string()))
         })?;
         st.me = Some(Me::from_row(&row)?);
@@ -1794,7 +1806,7 @@ impl MeshCore {
 
     /// Queue a text message. Returns its ID; status starts at `Queued`.
     pub fn send_text(&self, contact: ContactId, text: &str, reply_to: Option<MessageId>) -> Result<MessageId> {
-        let p = payload(Body::Text(Text { body: text.to_owned() }), reply_to);
+        let mut p = payload(Body::Text(Text { body: text.to_owned() }), reply_to);
         let id = id16(&p.message_id, "message_id")?;
         {
             let mut st = self.inner.lock();
@@ -1803,6 +1815,7 @@ impl MeshCore {
             store.write(|db| {
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
                 check_direct(&c)?;
+                p.expire_after_s = changes::lasting(db, contact)?;
                 db.insert_message(&MessageRow {
                     id,
                     contact_id: Some(contact),
@@ -1814,6 +1827,8 @@ impl MeshCore {
                     received_at_ms: None,
                     status: DeliveryStatus::Queued,
                     group: None,
+                    edited_at_ms: None,
+                    expires_at_ms: changes::expiry(p.expire_after_s, p.sent_at_ms),
                 })?;
                 enqueue(db, me, &c, p, Some(&id))
             })?;
@@ -1851,18 +1866,21 @@ impl MeshCore {
                 let contact = m.contact_id.ok_or(CoreError::NoSuchContact)?;
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
                 check_direct(&c)?;
+                let expire_after_s = changes::lasted(&m);
                 let body = match m.kind {
                     MessageKind::Text => Body::Text(Text {
                         body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))?,
                     }),
                     MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
                     MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
+                    MessageKind::Deleted => return Err(CoreError::CannotRetry("this message was deleted")),
                 };
                 let p = Payload {
                     message_id: id.to_vec(),
                     sent_at_ms: m.sent_at_ms,
                     reply_to: m.reply_to.map(|r| r.to_vec()),
                     group: None,
+                    expire_after_s,
                     body: Some(body),
                     padding: Vec::new(),
                 };
@@ -2416,6 +2434,9 @@ fn receive_in_tx(
     save_session(db, me, contact.id, &session)?;
     if account_changed {
         db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
+        // They started a new session: perhaps they removed us once and lost
+        // our photo, so they get it again.
+        db.set_photo_sent(contact.id, None)?;
     }
     db.mark_seen(hash, now)?;
     // The ratchet has moved on and is saved. A payload we can't use (bad
@@ -2449,19 +2470,25 @@ fn handle_payload(
     let reply_to = p.reply_to.as_deref().map(|r| id16(r, "reply_to")).transpose()?;
     // A group peer isn't a contact: nothing 1:1 from them is shown (§5.5.2).
     let direct = c.state != ContactState::GroupPeer;
+    if direct && changes::take_in(db, c, None, &p, now, events)? {
+        return Ok(());
+    }
+    let expires_at_ms = changes::expiry(p.expire_after_s, now);
     let (kind, body) = match p.body {
         Some(Body::Text(t)) if direct => (MessageKind::Text, t.body.into_bytes()),
         Some(Body::Media(m)) if direct => {
             let ids = crate::media::check_manifest(&m)?;
             let id = id16(&p.message_id, "message_id")?;
-            let row = incoming(c, id, MessageKind::Media, m.encode_to_vec(), reply_to, p.sent_at_ms, now);
+            let mut row = incoming(c, id, MessageKind::Media, m.encode_to_vec(), reply_to, p.sent_at_ms, now);
+            row.expires_at_ms = expires_at_ms;
             // Chunk rows first, so the event already carries the transfer state.
             if db.message(&id)?.is_none() {
                 db.insert_message(&row)?;
                 db.put_chunk_ids(&id, &ids)?;
                 let wanted = auto_download && c.state == ContactState::Accepted;
                 db.insert_media(&id, if wanted { TransferState::Pending } else { TransferState::Idle })?;
-                announce_incoming(db, c, &row, events)?;
+                changes::learn_timer(db, c.id, p.expire_after_s, now)?;
+                announce_incoming(db, c, &id, events)?;
             }
             return Ok(());
         }
@@ -2536,12 +2563,23 @@ fn handle_payload(
             }
             return Ok(());
         }
-        // Profile, device, key and mailbox updates arrive in later phases.
+        Some(Body::Timer(t)) if direct => return changes::on_timer(db, c, t.seconds, p.sent_at_ms, now, events),
+        Some(Body::Profile(ProfileUpdate { photo: Some(photo), .. })) if direct => {
+            if changes::take_photo(db, c.id, &photo)? && c.state == ContactState::Accepted {
+                events.push(Event::ContactChanged { contact: c.id });
+            }
+            return Ok(());
+        }
+        // Device, key and mailbox updates arrive in later phases.
         _ => return Ok(()),
     };
     let id = id16(&p.message_id, "message_id")?;
-    let row = incoming(c, id, kind, body, reply_to, p.sent_at_ms, now);
-    store_incoming(db, c, &row, events)?;
+    let mut row = incoming(c, id, kind, body, reply_to, p.sent_at_ms, now);
+    row.expires_at_ms = expires_at_ms;
+    if db.insert_message(&row)? {
+        changes::learn_timer(db, c.id, p.expire_after_s, now)?;
+        announce_incoming(db, c, &id, events)?;
+    }
     Ok(())
 }
 
@@ -2565,24 +2603,19 @@ fn incoming(
         received_at_ms: Some(now),
         status: DeliveryStatus::Delivered,
         group: None,
+        edited_at_ms: None,
+        expires_at_ms: None,
     }
-}
-
-/// Store a displayable message once; returns whether it was new.
-fn store_incoming(db: &Db<'_>, c: &ContactRow, row: &MessageRow, events: &mut Vec<Event>) -> Result<bool> {
-    if !db.insert_message(row)? {
-        return Ok(false);
-    }
-    announce_incoming(db, c, row, events)?;
-    Ok(true)
 }
 
 /// Owe a delivery receipt and tell the UI. Requests stay invisible and
 /// unacknowledged until accepted (§4.2).
-fn announce_incoming(db: &Db<'_>, c: &ContactRow, row: &MessageRow, events: &mut Vec<Event>) -> Result<()> {
+fn announce_incoming(db: &Db<'_>, c: &ContactRow, id: &MessageId, events: &mut Vec<Event>) -> Result<()> {
+    changes::catch_up(db, id)?;
     if c.state == ContactState::Accepted {
-        db.add_pending_receipt(c.id, &row.id, ReceiptKind::Delivered)?;
-        events.push(Event::Message(Box::new(crate::media::view(db, row.clone())?)));
+        db.add_pending_receipt(c.id, id, ReceiptKind::Delivered)?;
+        let row = db.message(id)?.ok_or(CoreError::NoSuchMessage)?;
+        events.push(Event::Message(Box::new(crate::media::view(db, row)?)));
     }
     Ok(())
 }

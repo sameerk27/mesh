@@ -91,7 +91,7 @@ fn texts(core: &MeshCore, contact: ContactId, outgoing: bool) -> Vec<String> {
         .filter(|m| m.outgoing == outgoing)
         .map(|m| match m.body {
             MessageBody::Text(t) => t,
-            MessageBody::Media(_) | MessageBody::System(_) => panic!("unexpected media"),
+            MessageBody::Media(_) | MessageBody::System(_) | MessageBody::Deleted => panic!("unexpected media"),
         })
         .collect()
 }

@@ -737,3 +737,47 @@ async fn a_failed_group_message_goes_again_to_whoever_missed_it() {
         p.stop().await;
     }
 }
+
+/// §5.6 in a group: everyone may react, only the author changes a message,
+/// only an admin sets the timer, and whoever was away catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changes_reach_the_whole_group() {
+    let net = FakeNet::new(33, Faults::default());
+    let (alice, bob, carol) = (Peer::new(&net, "Alice"), Peer::new(&net, "Bob"), Peer::new(&net, "Carol"));
+    let (gid, refs) = form_group(&alice, &[&bob, &carol], "trip").await;
+    let all = [&alice, &bob, &carol];
+    until("settled", 30, || settled(&net, &all, &gid, 3)).await;
+    assert!(all.iter().all(|p| p.group(&gid).unwrap().supports_changes));
+
+    let id = alice.core.send_group_text(refs[0], "meet at 8", None).unwrap();
+    until("everyone has it", 10, || bob.core.message(&id).unwrap().is_some() && carol.core.message(&id).unwrap().is_some()).await;
+    net.set_online(&carol.ik, false);
+    bob.core.react(&id, "👍").unwrap();
+    assert!(matches!(bob.core.edit(&id, "meet at 9"), Err(CoreError::CannotChange(_))));
+    alice.core.edit(&id, "meet at 9").unwrap();
+    net.set_online(&carol.ik, true);
+    let body = |p: &Peer, id: &MessageId| p.core.message(id).unwrap().unwrap().body;
+    for p in &all {
+        until("edited, with the reaction", 20, || {
+            let m = p.core.message(&id).unwrap().unwrap();
+            m.edited && m.body == MessageBody::Text("meet at 9".into()) && m.reactions.len() == 1
+        })
+        .await;
+    }
+    let seen = carol.core.message(&id).unwrap().unwrap().reactions;
+    assert_eq!((seen[0].name.as_str(), seen[0].emoji.as_str()), ("Bob", "👍"));
+
+    assert!(matches!(bob.core.set_timer(-refs[1], 3600), Err(CoreError::NotGroupAdmin)));
+    alice.core.set_timer(-refs[0], 3600).unwrap();
+    until("the timer is set", 10, || bob.core.timer(-refs[1]).unwrap() == 3600 && carol.core.timer(-refs[2]).unwrap() == 3600).await;
+    let brief = bob.core.send_group_text(refs[1], "soon gone", None).unwrap();
+    until("it has a time", 10, || carol.core.message(&brief).unwrap().is_some_and(|m| m.expires_at_ms.is_some())).await;
+
+    alice.core.delete_for_everyone(&id).unwrap();
+    for p in &all {
+        until("deleted", 10, || body(p, &id) == MessageBody::Deleted).await;
+    }
+    for p in [alice, bob, carol] {
+        p.stop().await;
+    }
+}

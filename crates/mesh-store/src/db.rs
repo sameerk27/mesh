@@ -60,7 +60,7 @@ fn finish_contact((mut c, state): (ContactRow, i64)) -> Result<ContactRow> {
 const CONTACT_COLS: &str =
     "id, identity_key, display_name, card, card_issued_at, state, verified, added_at";
 
-fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
+pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
     Ok((
         MessageRow {
             id: r.get(0)?,
@@ -73,13 +73,15 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
             received_at_ms: r.get(7)?,
             status: DeliveryStatus::Queued, // fixed up by `finish_message`
             group: r.get(9)?,
+            edited_at_ms: r.get(10)?,
+            expires_at_ms: r.get(11)?,
         },
         r.get(3)?,
         r.get(8)?,
     ))
 }
 
-fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRow> {
+pub(crate) fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRow> {
     m.kind = MessageKind::from_code(kind).ok_or(StoreError::Corrupt("message kind"))?;
     m.status = status(st)?;
     Ok(m)
@@ -92,8 +94,8 @@ enum Conversation {
     Group(GroupRef),
 }
 
-const MESSAGE_COLS: &str =
-    "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status, group_ref";
+pub(crate) const MESSAGE_COLS: &str = "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, \
+     status, group_ref, edited_at_ms, expires_at_ms";
 
 fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -308,6 +310,9 @@ impl<'c> Db<'c> {
         let Some(c) = self.contact(id)? else { return Ok(()) };
         self.delete_conversation(id)?;
         self.set_contact_muted(id, false)?;
+        self.forget_chat(id)?;
+        self.set_photo(id, None)?;
+        self.set_photo_sent(id, None)?;
         // Whoever removes them also decides about the nodes we have from them;
         // any left is nobody's.
         self.conn.execute(
@@ -507,7 +512,7 @@ impl<'c> Db<'c> {
     /// Insert a message; returns `false` (and changes nothing) if its ID exists.
     pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
         let n = self.conn.execute(
-            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
             params![
                 m.id,
                 m.contact_id,
@@ -518,7 +523,9 @@ impl<'c> Db<'c> {
                 m.sent_at_ms,
                 m.received_at_ms,
                 m.status.code(),
-                m.group
+                m.group,
+                m.edited_at_ms,
+                m.expires_at_ms
             ],
         )?;
         Ok(n == 1)
@@ -616,10 +623,10 @@ impl<'c> Db<'c> {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 AND group_ref IS NULL AND outgoing = 0
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 AND group_ref IS NULL AND outgoing = 0 AND kind != ?2
                      ORDER BY sent_at_ms, id LIMIT 1"
                 ),
-                [contact],
+                params![contact, MessageKind::System.code()],
                 message_row,
             )
             .optional()?
@@ -1340,7 +1347,7 @@ impl<'c> Db<'c> {
     }
 
     /// The settings named `prefix` and a chat's number.
-    fn settings_by_chat(&self, prefix: &str) -> Result<Vec<(i64, String)>> {
+    pub(crate) fn settings_by_chat(&self, prefix: &str) -> Result<Vec<(i64, String)>> {
         let mut st = self.conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
         let rows = st.query_map([prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
@@ -1446,6 +1453,8 @@ mod tests {
             received_at_ms: (!outgoing).then_some(sent_at_ms + 1),
             status: if outgoing { DeliveryStatus::Queued } else { DeliveryStatus::Delivered },
             group: None,
+            edited_at_ms: None,
+            expires_at_ms: None,
         }
     }
 

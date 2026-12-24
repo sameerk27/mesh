@@ -59,6 +59,11 @@ pub trait EventListener: Send + Sync {
     /// A contact is typing to us, or stopped. Forget it after a few seconds,
     /// and when a message from them arrives.
     fn on_typing(&self, contact: i64, active: bool);
+    /// Something in a chat other than a new message changed (§5.6): a
+    /// message was edited, deleted, reacted to or disappeared, or the timer
+    /// was set. Reload the chat; `contact` is 0 for a group. `message` is
+    /// the one it was about, if it was about one.
+    fn on_chat_changed(&self, contact: i64, group: Option<i64>, message: Option<String>);
 }
 
 enum Session {
@@ -327,6 +332,7 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::GroupChanged { group } => l.on_group_changed(group),
         Event::ContactChanged { contact } => l.on_contact_changed(contact),
         Event::Typing { contact, active } => l.on_typing(contact, active),
+        Event::ChatChanged { contact, group, message } => l.on_chat_changed(contact, group, message.map(|m| hex(&m))),
     }
 }
 
@@ -1231,6 +1237,82 @@ impl MeshClient {
         self.core(|c| c.muted_contacts())
     }
 
+    /// Keep a chat (a contact, or a group's id negated) at the top of the
+    /// list; on this phone only.
+    pub fn set_pinned(&self, chat: i64, pinned: bool) -> Result<()> {
+        self.core(|c| c.set_pinned(chat, pinned))
+    }
+
+    /// The pinned chats, the last one pinned first.
+    pub fn pinned_chats(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.pinned())
+    }
+
+    /// Put a chat in the archive, or take it out. That also unpins it.
+    pub fn set_archived(&self, chat: i64, archived: bool) -> Result<()> {
+        self.core(|c| c.set_archived(chat, archived))
+    }
+
+    pub fn archived_chats(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.archived())
+    }
+
+    /// Messages with these words in any chat, newest first; captions and file
+    /// names count too. Goes through the whole store: not on the UI thread.
+    pub fn search(&self, words: String, limit: u32) -> Result<Vec<MessageItem>> {
+        self.core(|c| c.search(&words, page_limit(limit) as usize)).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    // ───────────── after a message was sent (§5.6) ─────────────
+
+    /// React to a message with one emoji, in place of our last one; an empty
+    /// one takes it back.
+    pub fn react(&self, message_id: String, emoji: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.react(&id, &emoji))
+    }
+
+    /// Change our message's text, or a photo's caption, for everyone. Within
+    /// two days of sending it.
+    pub fn edit_message(&self, message_id: String, text: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.edit(&id, text.trim()))
+    }
+
+    /// Delete our message for everyone, within two days of sending it.
+    pub fn delete_for_everyone(&self, message_id: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.delete_for_everyone(&id))
+    }
+
+    /// How long messages last in a chat (a contact, or a group's id negated),
+    /// in seconds; 0 for good.
+    pub fn chat_timer(&self, chat: i64) -> Result<u32> {
+        self.core(|c| c.timer(chat))
+    }
+
+    /// Let messages sent from now on disappear, for everyone in the chat. In
+    /// a group only admins may.
+    pub fn set_chat_timer(&self, chat: i64, seconds: u32) -> Result<()> {
+        self.core(|c| c.set_timer(chat, seconds))
+    }
+
+    /// A contact's photo, or ours for 0: a small WebP or JPEG.
+    pub fn photo(&self, contact: i64) -> Result<Option<Vec<u8>>> {
+        self.core(|c| c.photo(contact))
+    }
+
+    /// Who has a photo; 0 is us.
+    pub fn with_photo(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.with_photo())
+    }
+
+    /// Set our photo (WebP or JPEG, at most 32 KiB), or remove it. Every
+    /// contact we accepted gets it.
+    pub fn set_my_photo(&self, photo: Option<Vec<u8>>) -> Result<()> {
+        self.core(|c| c.set_my_photo(photo.as_deref()))
+    }
+
     pub fn set_verified(&self, id: i64, verified: bool) -> Result<()> {
         self.core(|c| c.set_verified(id, verified))
     }
@@ -1269,16 +1351,8 @@ impl MeshClient {
         self.core(|core| {
             let mut out = Vec::new();
             for c in core.contacts()?.iter().filter(|c| c.state == mesh_core::ContactState::Accepted) {
-                let msgs = core.messages(c.id)?;
-                let unread = msgs
-                    .iter()
-                    .filter(|m| !m.outgoing && m.status != mesh_core::DeliveryStatus::Read)
-                    .count();
-                out.push(ChatSummary {
-                    contact: ContactItem::from(c),
-                    last: msgs.last().map(MessageItem::from),
-                    unread: u32::try_from(unread).unwrap_or(u32::MAX),
-                });
+                let (last, unread) = core.chat_state(c.id)?;
+                out.push(ChatSummary { contact: ContactItem::from(c), last: last.as_ref().map(MessageItem::from), unread });
             }
             out.sort_by_key(|s| std::cmp::Reverse(s.last.as_ref().map_or(s.contact.added_at * 1000, |m| m.sent_at_ms)));
             Ok(out)
@@ -1594,6 +1668,7 @@ mod tests {
             thumbnail: vec![1, 2],
             file_name: None,
             reply_to: None,
+            caption: None,
         }
     }
     use std::sync::Mutex as StdMutex;
@@ -1627,6 +1702,9 @@ mod tests {
         }
         fn on_typing(&self, contact: i64, active: bool) {
             self.log.lock().unwrap().push(format!("typing {contact} {active}"));
+        }
+        fn on_chat_changed(&self, contact: i64, group: Option<i64>, message: Option<String>) {
+            self.log.lock().unwrap().push(format!("chat changed {contact} {group:?} {}", message.is_some()));
         }
         fn on_resync(&self) {
             self.log.lock().unwrap().push("resync".into());
@@ -1844,6 +1922,36 @@ mod tests {
         assert_eq!(a.muted_contacts().unwrap(), [bob.id]);
         a.set_draft(bob.id, "later".into()).unwrap();
         assert_eq!(a.drafts().unwrap(), [DraftItem { chat: bob.id, text: "later".into() }]);
+
+        // After a message was sent (§5.6).
+        assert!(bob.supports_changes);
+        let captioned = OutgoingMedia { caption: Some(" The Alps ".into()), ..webp(notes.display().to_string()) };
+        let alps = block(a.send_media(bob.id, captioned)).unwrap();
+        assert_eq!(alps.media.unwrap().caption.as_deref(), Some("The Alps"));
+        let found = a.search("alps".into(), 10).unwrap();
+        assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [alps.id.as_str()]);
+        let typo = a.send_text(bob.id, "helo".into(), None).unwrap();
+        a.edit_message(typo.id.clone(), "hello".into()).unwrap();
+        a.react(typo.id.clone(), "👋".into()).unwrap();
+        let m2 = a.message(typo.id.clone()).unwrap();
+        assert_eq!((m2.text.as_deref(), m2.edited, m2.reactions.len()), (Some("hello"), true, 1));
+        assert_eq!((m2.reactions[0].contact, m2.reactions[0].emoji.as_str()), (0, "👋"));
+        assert!(matches!(a.edit_message(typo.id.clone(), "  ".into()), Err(MeshError::InvalidInput { .. })));
+        a.delete_for_everyone(typo.id.clone()).unwrap();
+        let gone = a.message(typo.id).unwrap();
+        assert!(gone.is_deleted && gone.text.is_none() && gone.reactions.is_empty());
+        assert!(a.chats().unwrap()[0].last.as_ref().unwrap().is_deleted);
+        a.set_chat_timer(bob.id, 3600).unwrap();
+        assert_eq!(a.chat_timer(bob.id).unwrap(), 3600);
+        assert!(a.send_text(bob.id, "soon gone".into(), None).unwrap().expires_at_ms.is_some());
+        a.set_chat_timer(bob.id, 0).unwrap();
+        a.set_pinned(bob.id, true).unwrap();
+        assert_eq!(a.pinned_chats().unwrap(), [bob.id]);
+        a.set_archived(bob.id, true).unwrap();
+        assert_eq!((a.pinned_chats().unwrap(), a.archived_chats().unwrap()), (vec![], vec![bob.id]));
+        assert!(matches!(a.set_pinned(bob.id + 1000, true), Err(MeshError::NotFound { .. })));
+        a.set_my_photo(Some(vec![0xFF, 0xD8, 0xFF, 0xE0])).unwrap();
+        assert_eq!((a.with_photo().unwrap(), a.photo(bob.id).unwrap()), (vec![0], None));
 
         // Pages (P11-a) join up with the whole chat, and a cursor from
         // another chat is refused.

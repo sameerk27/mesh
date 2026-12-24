@@ -5,6 +5,7 @@
 //! passphrase KDF. All queries live on [`Db`], which works both on the plain
 //! connection ([`Store::db`]) and inside a transaction ([`Store::write`]).
 
+mod changes;
 mod db;
 mod groups;
 mod migrate;
@@ -15,6 +16,7 @@ use std::path::Path;
 use rusqlite::{Connection, ErrorCode};
 use zeroize::Zeroizing;
 
+pub use changes::US;
 pub use db::Db;
 pub use migrate::SCHEMA_VERSION;
 pub use types::*;

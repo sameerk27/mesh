@@ -38,7 +38,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
         inner.flush_receipts();
         inner.housekeeping();
         let now = now_ms();
-        let mut next_due: Option<u64> = None;
+        let mut next_due = inner.expire();
         for head in inner.outbox_heads() {
             if in_flight.contains(&head.contact_id) {
                 continue;

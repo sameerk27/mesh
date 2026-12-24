@@ -408,6 +408,9 @@ class MeshRepository(context: Context) : EventListener {
         _typing.update { if (active) it + contact else it - contact }
     }
 
+    /** A message was edited, deleted, reacted to or disappeared, or the chat's timer was set. */
+    override fun onChatChanged(contact: Long, group: Long?, message: String?) = guard("onChatChanged") { refresh() }
+
     /** Whom we last told that we're typing, and when. */
     @Volatile private var typingTold: Pair<Long, Long>? = null
 
