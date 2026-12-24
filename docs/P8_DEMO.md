@@ -123,7 +123,7 @@ Run each phone through the three modes, 30 minutes each, screen off.
 **Question.** Can two phones write to each other over the internet with nothing but the app, and what does it cost? The numbers decide whether Tor stays (T0 in docs/TOR_PLAN.md).
 
 **You need:**
-- Two phones, Alice and Bob, both with the APK from the CI job `android-tor` (artifact `mesh-debug-apk-tor`, branch `tor-spike`), built with T7.
+- Two phones, Alice and Bob, both with the APK from the CI job `android` (artifact `mesh-debug-apk`, branch `tor-spike`).
 - Wi-Fi for Alice and mobile data for Bob.
 - USB debugging on both phones for the times, and a third phone for step 7 of the first test.
 

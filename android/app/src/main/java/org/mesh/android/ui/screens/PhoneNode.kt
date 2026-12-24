@@ -470,13 +470,13 @@ fun HelperOfferDialog(repo: MeshRepository) {
     }
     AlertDialog(
         onDismissRequest = ::done,
-        title = { Text("Help the network?") },
-        text = { Text("$HELPER_TEXT\n\n$HOME_IP_NOTE You can change this in Settings.") },
+        title = { Text("Hold messages for friends?") },
+        text = { Text("$HELPER_TEXT\n\n$HOME_IP_NOTE People who have your code can also tell when it is running. You can change this in Settings.") },
         confirmButton = {
             TextButton(onClick = {
                 done()
                 turnOn()
-            }) { Text("Help", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+            }) { Text("Turn on", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = { TextButton(onClick = ::done) { Text("Not now", color = Mesh.Muted) } },
     )

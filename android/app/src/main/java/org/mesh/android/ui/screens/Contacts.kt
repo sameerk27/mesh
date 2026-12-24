@@ -477,12 +477,12 @@ private fun OfferedNodes(
     ) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                if (nodes.size == 1) "$name offers a node" else "$name offers ${nodes.size} nodes",
+                "$name can hold messages for you",
                 fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(
-                "Use one to keep a mailbox there: messages wait on it while your phone is off. " +
-                    "$name's node sees your internet address, never what you send.",
+                "Messages wait there while your phone is off. " +
+                    "$name's device may see your internet address, never what you send.",
                 fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
             )
         }

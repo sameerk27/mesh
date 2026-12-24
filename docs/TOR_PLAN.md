@@ -244,7 +244,7 @@ run on a phone or against the real Tor network yet.
 |---|---|
 | `mesh-node --tor` (built with `--features tor`) | Hosts an onion service on `--port`. Its key is kept in `<data-dir>/tor`. |
 | `mesh-cli --tor` | Dials `/onion3` node addresses. |
-| APK from CI job `android-tor` (branch `tor-spike`) | The helper hosts an onion service. Its address is logged under tag `mesh` ("listening on our onion service"). |
+| APK from CI job `android` (then `android-tor`, branch `tor-spike`) | The helper hosts an onion service. Its address is logged under tag `mesh` ("listening on our onion service"). |
 
 **Known gaps:**
 
@@ -327,8 +327,9 @@ What differs from the T2 plan above, and why:
 
 **Still open:**
 
-- A contact who keeps their own mailbox on our helper still stores only its
-  direct address, so their own sync and cards don't get the onion one.
+- ~~A contact who keeps their own mailbox on our helper still stores only
+  its direct address.~~ Closed with T6: `take_node` keeps every address, and
+  `follow_nodes` keeps them current.
 - The media fallback from one address to the next has no test.
 - A card with the onion address is about 130 bytes longer, so its QR code
   is denser. Check that it still scans well in the phone test.
@@ -362,6 +363,9 @@ How it works, and what differs from the T3 plan above:
 
 - A phone that is also a helper runs two Tor clients, each with its own
   copy of the network directory. Sharing one would save data and memory.
+  Not before two phones can test it: each client's directory holds the key
+  of its own onion address, and losing one in the move cuts off everyone who
+  has that address.
 - Only the order, the timeouts and the pause have tests. The way from a
   failed direct dial to a delivery through Tor needs the phone test.
 

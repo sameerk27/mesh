@@ -25,7 +25,7 @@ Tor's volunteer relays replace our **relay**: they connect two phones on any net
 | # | Gap | Evidence |
 |---|---|---|
 | J1 | Tor delivery has never run on a phone | Every result in P8_DEMO.md §5 is [TBC] |
-| J2 | Tor is only in the `tor-spike` build | `tor` feature; CI job `android-tor` |
+| J2 | Tor is only in the `tor-spike` build | `tor` feature; CI job `android-tor` (now part of `android`) |
 | J3 | A closed app is mostly unreachable | PROTOCOL §6.6, "Limits" |
 | J4 | Only mailbox nodes send push wake-ups | `mesh-node/src/push.rs`; with no node there is no push |
 | J5 | Groups need a mailbox | PROTOCOL §6.6; group cards never carry the phone's onion address |
@@ -51,7 +51,8 @@ If battery is far worse, "Always connected" can't be suggested to everyone, and 
 
 **Status (2026-12-25):** on `tor-spike`, not in `master` yet. Done: Tor in
 every Android build, the handshake cap, the wording, and what waiting
-messages say. Open: the merge, one shared Tor client, and the "Always
+messages say. Open: the merge, one shared Tor client (after P13-a: moving a
+key wrongly would change a phone's address), and the "Always
 connected" offer, which waits for the battery cost from P13-a. Delivery
 between two phones is still untested. CI builds arm64 only, so Tor on
 armeabi-v7a and x86_64 has never been built.
@@ -97,7 +98,9 @@ Google requires signed pushes (VAPID), so each contact would need a key that can
 
 ### P13-d · Friends' phones hold mail (never online together) · M
 
-Helper mode already stores encrypted mail for contacts while the phone charges on Wi-Fi, and can be reached through Tor. What's missing:
+**Status (2026-12-25):** reading the code showed that rows 1 and 4 already work (`take_node`, `follow_nodes`; `Outcome::Held` in `outbox.rs`). Rows 2 and 3 are written: a button after scanning, and the one-time suggestion now says what helper mode does. Open: someone who turns on helper mode *after* being added is offered only on their contact info, with no prompt.
+
+Helper mode already stores encrypted mail for contacts while the phone charges on Wi-Fi, and can be reached through Tor. What was missing:
 
 | Task | Area | Size |
 |---|---|---|
