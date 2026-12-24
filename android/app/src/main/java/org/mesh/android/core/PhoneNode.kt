@@ -34,13 +34,12 @@ import kotlinx.coroutines.withContext
 import org.mesh.android.MainActivity
 import org.mesh.android.MeshApp
 import org.mesh.android.R
-import org.mesh.ffi.NodeMode
 
 /** What this phone does for the network (PROTOCOL.md §7.6.1). */
 enum class NodeRole {
     /** A plain client. */
     OFF,
-    /** Everyday phone: a mailbox for our contacts while plugged in on Wi-Fi. */
+    /** Everyday phone: a mailbox for our contacts while plugged in on Wi-Fi (or mobile data, if allowed). */
     HELPER,
     /** A spare phone that is only a node, all the time. */
     DEDICATED,
@@ -200,13 +199,14 @@ class NodeService : Service() {
 
 /**
  * Helper mode (§7.6.1): the everyday phone serves our contacts only while it
- * is plugged in on unmetered Wi-Fi.
+ * is plugged in on unmetered Wi-Fi, or on any network if the owner allowed
+ * mobile data ([AppSettings.helperMobileData]).
  *
  * "Plugged in", not "charging": many phones stop charging at a limit (80%,
  * say) while still on the charger, and Android then reports them as not
  * charging. WorkManager's charging constraint would stop the node there for
  * as long as the phone sits on its charger. So WorkManager only waits for
- * unmetered Wi-Fi, and [HelperNodeWorker] checks the power itself: it runs
+ * the network, and [HelperNodeWorker] checks the power itself: it runs
  * the node while the phone is plugged in, and when it isn't, comes back
  * after [RECHECK_MINUTES] (sooner if [MeshApp] sees the charger connected).
  */
@@ -216,8 +216,10 @@ object Helper {
     private const val LEGACY_WORK = "helper-node"
     const val RECHECK_MINUTES = 15L
 
-    private val conditions = Constraints.Builder()
-        .setRequiredNetworkType(NetworkType.UNMETERED)
+    private fun conditions(context: Context) = Constraints.Builder()
+        .setRequiredNetworkType(
+            if (AppSettings(context).helperMobileData.value) NetworkType.CONNECTED else NetworkType.UNMETERED,
+        )
         .build()
 
     /** Run now if nothing is queued (app start, switched on). */
@@ -225,6 +227,12 @@ object Helper {
         WorkManager.getInstance(context).cancelUniqueWork(LEGACY_WORK)
         enqueue(context, ExistingWorkPolicy.KEEP, 0)
     }
+
+    /** Mobile data was allowed or not: queue again with the new network rule. */
+    fun networkRuleChanged(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
+
+    /** Tor was switched on or off for the helper: run it again that way. */
+    fun torChanged(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
 
     /** The charger was just connected: check now, replacing a delayed recheck. */
     fun powerConnected(context: Context) = enqueue(context, ExistingWorkPolicy.REPLACE, 0)
@@ -234,7 +242,7 @@ object Helper {
 
     private fun enqueue(context: Context, policy: ExistingWorkPolicy, delayMinutes: Long) {
         val req = OneTimeWorkRequestBuilder<HelperNodeWorker>()
-            .setConstraints(conditions)
+            .setConstraints(conditions(context))
             .setInitialDelay(delayMinutes, java.util.concurrent.TimeUnit.MINUTES)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(WORK, policy, req)
@@ -268,14 +276,14 @@ class HelperNodeWorker(context: Context, params: WorkerParameters) : CoroutineWo
         val locks = Locks(applicationContext, "helper")
         locks.acquire()
         return try {
-            repo.startNode(NodeMode.Helper, owner = this@HelperNodeWorker)
-            // Run until unplugged (Wi-Fi ending cancels us instead), then
+            repo.startNode(repo.helperMode(), owner = this@HelperNodeWorker)
+            // Run until unplugged (losing the allowed network cancels us instead), then
             // queue the next check before stopping.
             while (Helper.pluggedIn(applicationContext)) delay(UNPLUG_POLL_MS)
             Helper.recheckLater(applicationContext)
             Result.success()
         } catch (e: CancellationException) {
-            throw e // Wi-Fi ended: WorkManager runs us again when it is back
+            throw e // the network went: WorkManager runs us again when it is back
         } catch (e: Exception) {
             // Failing would end the unique work for good; try again later.
             Log.w(TAG, "helper node failed", e)

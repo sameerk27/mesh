@@ -74,6 +74,8 @@ import org.mesh.ffi.NodeKind
 import org.mesh.ffi.NodeStatus
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.Reachability
+import org.mesh.ffi.TorState
+import org.mesh.ffi.torSupported
 
 /** Screen 5: safety number (§4.3). */
 @Composable
@@ -142,6 +144,9 @@ fun SafetyNumberScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 Text("HOW MESSAGES REACH ${c.displayName.uppercase()}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp)
                 val p = path?.getOrNull()
                 Route("Direct connection", p == DeliveryPath.DIRECT, if (p == DeliveryPath.DIRECT) "Last used" else "When both phones can reach each other")
+                if (remember { torSupported() }) {
+                    Route("Through Tor", p == DeliveryPath.TOR, if (p == DeliveryPath.TOR) "Last used" else "When no direct connection works")
+                }
                 Route("Through a relay node", p == DeliveryPath.RELAY, if (p == DeliveryPath.RELAY) "Last used" else "If a direct connection fails")
                 Route("Their mailbox", p == DeliveryPath.MAILBOX, if (p == DeliveryPath.MAILBOX) "Last used" else "While their phone is offline")
                 if (connection?.online != true) Text("You're offline right now.", fontSize = 13.sp, color = Mesh.Muted)
@@ -206,8 +211,9 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 // not just that the networking engine is running.
                 Stat("Status", when {
                     !c.online -> "Offline"
-                    c.nodes == 0u -> "No node yet"
+                    c.nodes == 0u && c.tor == null -> "No node yet"
                     net == NetKind.NONE -> "No internet"
+                    c.nodes == 0u -> torStatus(c.tor)
                     c.nodesConnected == 0u -> "Connecting…"
                     else -> "Online"
                 })
@@ -224,6 +230,10 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                     Reachability.UNKNOWN -> "Checking…"
                     null -> if (c.direct) "Yes" else "Not confirmed"
                 })
+                if (c.tor != null) {
+                    HorizontalDivider(color = Mesh.LineSoft)
+                    Stat("Contacts through Tor", torStatus(c.tor))
+                }
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Waiting to send", "${c.outbox}")
             }
@@ -236,7 +246,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
         val list = nodes.orEmpty().sortedBy { it.kind == NodeKind.DEFAULT }
         if (list.isEmpty()) {
             Text(
-                "Mesh needs at least one community node. It holds your mailbox while your phone is off, and helps phones find each other. It only ever sees scrambled data.",
+                "A community node holds your mailbox while your phone is off, and helps phones find each other. It only ever sees scrambled data." +
+                    if (torSupported()) " Without one, messages go from phone to phone while Mesh runs on both." else " Mesh needs at least one.",
                 fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 20.dp),
             )
         }
@@ -382,11 +393,25 @@ private fun Stat(label: String, value: String) {
     }
 }
 
+private fun torStatus(t: TorState?): String = when (t) {
+    TorState.REACHABLE -> "Ready"
+    TorState.STARTING -> "Starting\u2026"
+    TorState.UNAVAILABLE -> "Blocked here"
+    TorState.FAILED -> "Not working"
+    null -> "Off"
+}
+
 /** How contacts can reach this phone right now, in one line (P12-e). Good news or not. */
 internal fun reachLine(c: ConnectionInfo, net: NetKind, localReach: Reachability?): Pair<String, Boolean> = when {
     !c.online -> "Offline: messages wait on this phone until Mesh connects." to false
     net == NetKind.NONE -> "No internet: messages wait on this phone." to false
-    c.nodes == 0u -> "No node yet, so contacts can't reach you. Scan a friend's code or add a node below." to false
+    c.nodes == 0u -> when (c.tor) {
+        TorState.REACHABLE -> "Contacts you added reach this phone through Tor while Mesh is running. Nobody else can." to true
+        TorState.STARTING -> "Starting Tor, so your contacts can reach this phone\u2026" to false
+        TorState.UNAVAILABLE, TorState.FAILED ->
+            "Tor doesn't work here right now, so contacts reach you on the same Wi-Fi only. A node below would help." to false
+        null -> "No node yet, so contacts can't reach you. Scan a friend's code or add a node below." to false
+    }
     c.nodesConnected == 0u -> "Connecting to your nodes\u2026" to false
     c.direct || localReach == Reachability.PUBLIC -> "Reachable directly: contacts connect straight to this phone." to true
     c.relays > 0u -> "Reachable through a relay: contacts connect through your node, and directly when the networks allow." to true

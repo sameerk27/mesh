@@ -14,9 +14,20 @@ futures.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 thiserror.workspace = true
 tracing.workspace = true
+arti-client = { workspace = true, optional = true }
+tor-rtcompat = { workspace = true, optional = true }
+tor-hsservice = { workspace = true, optional = true }
+tor-cell = { workspace = true, optional = true }
+safelog = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+
+[features]
+# Dial and host Tor onion services (docs/TOR_PLAN.md). Off by default: it
+# adds Arti, roughly 10-15 MB to the Android library.
+tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:tor-hsservice", "dep:tor-cell", "dep:safelog", "dep:async-trait"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

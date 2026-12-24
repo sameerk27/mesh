@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
-use mesh_net::{Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, ip_of, peer_of};
+use mesh_net::{Addresses, Caller, Multiaddr, NetConfig, NetError, NetEvent, NetHandle, PeerId, Reachability, RelayGate, TorStatus, peer_of};
 use mesh_proto::{ChunkResponse, MbxStatus, MsgAck, NodePairing, NodeScope, NodeStats};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -138,6 +138,40 @@ fn is_unspecified(m: &Multiaddr) -> bool {
     })
 }
 
+/// The address a helper lists in our cards, best first:
+/// 1. a confirmed public address;
+/// 2. a relay circuit (how an unreachable node serves mail, §7.6.3), which
+///    works even when a home router blocks incoming connections;
+/// 3. a public address it listens on directly, such as the global IPv6
+///    address a phone gets on mobile data, before AutoNAT confirms it: with
+///    no server there may be no peer to confirm it, and contacts on other
+///    networks can still try it;
+/// 4. a LAN address, for contacts on the same network.
+///
+/// Never loopback, unspecified, or Android's 464XLAT shim, which no other
+/// device can dial.
+fn pick_card_addr(external: &[Multiaddr], relayed: &[Multiaddr], listen: &[Multiaddr]) -> Option<Multiaddr> {
+    external
+        .iter()
+        .find(|m| mesh_net::is_public_addr(m))
+        .or_else(|| relayed.first())
+        .or_else(|| listen.iter().find(|m| mesh_net::is_public_addr(m)))
+        .or_else(|| listen.iter().find(|m| mesh_net::is_lan_dialable(m) && !is_unspecified(m)))
+        .cloned()
+}
+
+/// What a helper lists in our cards (§7.6.1): its best direct address, then
+/// its onion service, which contacts dial only when the direct one fails
+/// (docs/TOR_PLAN.md).
+///
+/// Nothing without a direct address, onion service or not: the phone is
+/// offline then. On any network it has one, even behind carrier NAT, and our
+/// own app reaches the helper on it.
+fn card_addrs(a: &Addresses) -> Vec<Multiaddr> {
+    let Some(direct) = pick_card_addr(&a.external, &a.relayed, &a.listen) else { return Vec::new() };
+    std::iter::once(direct).chain(a.onion.clone()).collect()
+}
+
 /// The same addresses with every TCP/UDP port set to 0 (any free port).
 fn any_port(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
     addrs
@@ -213,22 +247,19 @@ impl RunningNode {
         Vec::new()
     }
 
-    /// The one address to put in our contact cards for a helper node
-    /// (§7.6.1, §7.6.9): a confirmed public address if there is one, else a
-    /// relay circuit (how an unreachable node serves mail, §7.6.3), else a
-    /// LAN address for contacts on the same network. Never loopback or
-    /// Android's 464XLAT shim, which no other device can dial. `None` until
+    /// The addresses to put in our contact cards for a helper node, in the
+    /// order to try them (§7.6.1, §7.6.9); see [`card_addrs`]. Empty until
     /// the node listens on something usable.
-    pub async fn card_addr(&self) -> Option<Multiaddr> {
-        let a = self.net.addresses().await.ok()?;
+    pub async fn card_addrs(&self) -> Vec<Multiaddr> {
+        let Ok(a) = self.net.addresses().await else { return Vec::new() };
         let with_peer = |m: Multiaddr| if peer_of(&m).is_some() { m } else { m.with(Protocol::P2p(self.peer_id)) };
-        a.external
-            .iter()
-            .find(|m| mesh_net::is_public_addr(m))
-            .or_else(|| a.relayed.first())
-            .or_else(|| a.listen.iter().find(|m| mesh_net::is_lan_dialable(m) && !is_unspecified(m)))
-            .cloned()
-            .map(with_peer)
+        card_addrs(&a).into_iter().map(with_peer).collect()
+    }
+
+    /// How this node's onion service is doing; `None` if it wasn't asked to
+    /// host one.
+    pub async fn tor(&self) -> Option<TorStatus> {
+        self.net.addresses().await.ok()?.tor
     }
 
     /// Whether others can dial this node (§7.6.3).
@@ -370,7 +401,7 @@ async fn event_loop(
                             let _permit = permit;
                             let (r, wakes) = {
                                 let mut s = shared.service();
-                                let r = s.mailbox(request, remote.as_ref().and_then(ip_of), now());
+                                let r = s.mailbox(request, remote.as_ref().and_then(Caller::of), now());
                                 (r, s.take_wakes())
                             };
                             reply.send(r);
@@ -386,7 +417,7 @@ async fn event_loop(
                         let shared = shared.clone();
                         tokio::task::spawn_blocking(move || {
                             let _permit = permit;
-                            let r = shared.service().keys(request, remote.as_ref().and_then(ip_of), now());
+                            let r = shared.service().keys(request, remote.as_ref().and_then(Caller::of), now());
                             reply.send(r);
                         });
                     }
@@ -525,6 +556,45 @@ mod tests {
         assert_eq!(r.status(), MbxStatus::MbxBadRequest, "no op");
         holder.join().unwrap();
         node.stop().await;
+    }
+
+    #[test]
+    fn card_addr_prefers_public_ipv6_over_lan() {
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let lan = m("/ip4/192.168.31.45/udp/4001/quic-v1");
+        let shim = m("/ip4/192.0.0.8/tcp/4001");
+        let v6 = m("/ip6/2409:40c1:5463:6d49:b0f5:5bff:fe26:c9a7/udp/4001/quic-v1");
+        let relay = m("/ip4/203.0.113.9/tcp/4001/p2p/12D3KooWHKQdssMksNUVLEYeuEJhppu1sAs3RWikM2tebWLtJAef/p2p-circuit");
+        let confirmed = m("/ip4/8.8.4.4/tcp/4001");
+
+        // On mobile data with no server: the public IPv6 listen address, never the shim.
+        let listen = [shim.clone(), v6.clone()];
+        assert_eq!(pick_card_addr(&[], &[], &listen), Some(v6.clone()));
+        // A relay beats an address nobody has confirmed is reachable.
+        assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), &listen), Some(relay.clone()));
+        // On Wi-Fi with public IPv6 too: never the home LAN address first.
+        let listen = [lan.clone(), v6.clone()];
+        assert_eq!(pick_card_addr(&[], &[], &listen), Some(v6.clone()));
+        // A confirmed address still wins.
+        assert_eq!(pick_card_addr(std::slice::from_ref(&confirmed), &[], &listen), Some(confirmed));
+        // No public address: relay, then LAN; never the 464XLAT shim.
+        assert_eq!(pick_card_addr(&[], std::slice::from_ref(&relay), std::slice::from_ref(&lan)), Some(relay));
+        assert_eq!(pick_card_addr(&[], &[], &[shim.clone(), lan.clone()]), Some(lan));
+        assert_eq!(pick_card_addr(&[], &[], &[shim]), None);
+    }
+
+    /// docs/TOR_PLAN.md T2: contacts try the direct address first.
+    #[test]
+    fn card_lists_the_onion_address_after_the_direct_one() {
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let lan = m("/ip4/192.168.31.45/udp/4001/quic-v1");
+        let onion = m("/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001");
+        let mut a = Addresses { listen: vec![lan.clone()], ..Default::default() };
+        assert_eq!(card_addrs(&a), std::slice::from_ref(&lan));
+        a.onion = Some(onion.clone());
+        assert_eq!(card_addrs(&a), [lan, onion]);
+        a.listen.clear();
+        assert!(card_addrs(&a).is_empty(), "offline: no news for contacts");
     }
 
     #[test]

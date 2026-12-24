@@ -14,7 +14,7 @@ pub enum CoreError {
     ContactBlocked,
     #[error("that is your own card")]
     OwnCard,
-    #[error("add a community node first; a contact card needs a mailbox")]
+    #[error("add a community node first; contacts have no way to reach this phone yet")]
     NoMailboxNode,
     #[error("display name is longer than 64 bytes")]
     NameTooLong,

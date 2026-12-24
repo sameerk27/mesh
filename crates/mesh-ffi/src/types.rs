@@ -122,6 +122,8 @@ impl From<ContactState> for ContactStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DeliveryPath {
     Direct,
+    /// Straight to their phone, through Tor.
+    Tor,
     Relay,
     Mailbox,
 }
@@ -130,6 +132,7 @@ impl From<Path> for DeliveryPath {
     fn from(p: Path) -> Self {
         match p {
             Path::Direct => Self::Direct,
+            Path::Tor => Self::Tor,
             Path::Relay => Self::Relay,
             Path::Mailbox => Self::Mailbox,
         }
@@ -473,7 +476,8 @@ impl From<&mesh_core::NodeRow> for NodeItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeMode {
     /// Everyday phone, only while charging on unmetered Wi-Fi; serves our contacts.
-    Helper,
+    /// `tor`: contacts can also reach it through Tor, if the app supports it.
+    Helper { tor: bool },
     /// A spare phone that is only a node, with this much storage for others.
     Dedicated { storage_mib: u64 },
 }
@@ -557,12 +561,47 @@ impl From<mesh_proto::NodeStats> for NodeInfo {
     }
 }
 
+/// Whether contacts can reach the helper, or our own phone, through Tor
+/// (docs/TOR_PLAN.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TorState {
+    /// Connecting to the Tor network, or publishing our address there.
+    Starting,
+    Reachable,
+    /// Tor gets nowhere: the network most likely blocks it.
+    Unavailable,
+    /// Tor could not start on this phone.
+    Failed,
+}
+
+/// The helper's side of Tor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct TorInfo {
+    pub state: TorState,
+    /// Sent and received since the node started, Tor's own upkeep included.
+    pub bytes: u64,
+}
+
+impl From<mesh_net::TorStatus> for TorInfo {
+    fn from(s: mesh_net::TorStatus) -> Self {
+        let state = match s.state {
+            mesh_net::TorState::Starting => TorState::Starting,
+            mesh_net::TorState::Reachable => TorState::Reachable,
+            mesh_net::TorState::Unavailable => TorState::Unavailable,
+            mesh_net::TorState::Failed => TorState::Failed,
+        };
+        Self { state, bytes: s.bytes }
+    }
+}
+
 /// The node running on this phone, if any.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct LocalNode {
     pub mode: NodeMode,
     pub peer_id: String,
     pub info: NodeInfo,
+    /// `None` unless it runs as a helper with Tor on.
+    pub tor: Option<TorInfo>,
     /// `MESHNODE2:` pairing QR while nobody manages the node (dedicated mode).
     pub pairing_code: Option<String>,
     /// `MESHNODE1:` code, for apps that can't pair: adds it in `open` scope.
@@ -607,6 +646,9 @@ pub struct ConnectionInfo {
     pub relays: u32,
     /// AutoNAT confirmed a public address: direct connections can work.
     pub direct: bool,
+    /// Whether our contacts can reach this phone through Tor, with no node
+    /// in between. `None` while that is off.
+    pub tor: Option<TorState>,
     /// Envelopes waiting to leave.
     pub outbox: u64,
 }

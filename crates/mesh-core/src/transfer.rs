@@ -9,7 +9,9 @@
 //!   relay): `PutChunk` every chunk into the recipient's mailbox, authorised
 //!   by its deposit token.
 //!
-//! Up to 8 chunk requests are in flight per transfer. Every chunk is checked
+//! Onion addresses are tried after every direct one (docs/TOR_PLAN.md).
+//!
+//! Up to 8 chunk requests are in flight per transfer, fewer through Tor. Every chunk is checked
 //! against the manifest (BLAKE3 ID and AEAD tag) before it is stored, and the
 //! store records which chunks are done, so an interrupted transfer (app
 //! closed, network switched) resumes where it stopped. Failed attempts back
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use mesh_crypto::{MailboxKey, chunk_deposit_token, chunk_read_token, decrypt_chunk};
 use mesh_net::mailbox::signed_mailbox_request;
-use mesh_net::{Multiaddr, PeerId, peer_of};
+use mesh_net::{Multiaddr, is_onion};
 use mesh_proto::{ChunkRequest, MailboxRequest, MbxDeleteChunks, MbxGetChunk, MbxPutChunk, MbxStatus, mailbox_request};
 use mesh_store::{ContactId, MessageId, TransferState};
 use tokio::task::JoinSet;
@@ -32,9 +34,13 @@ use crate::agent::Shared;
 use crate::core::now_ms;
 use crate::media::Job;
 use crate::outbox::backoff;
+use crate::wire::{ONION_REQUEST, Path, dial_order, request_timeout};
 
 /// Chunk requests in flight per transfer (§8.3).
 pub const IN_FLIGHT: usize = 8;
+/// The same through Tor. Every request has the same 20 s (libp2p), and more
+/// of them would share a slow circuit and all run out of it.
+const IN_FLIGHT_TOR: usize = 2;
 /// Transfers running at once.
 const MAX_JOBS: usize = 3;
 const REQUEST: Duration = Duration::from_secs(30);
@@ -165,9 +171,13 @@ impl Progress<'_> {
     }
 }
 
-/// Run `f` over `items` with up to [`IN_FLIGHT`] at once, handing each result
-/// to `on`. When `on` returns false, no new requests start; those in flight finish.
-async fn pump<T, F, Fut>(items: Vec<(u32, [u8; 32])>, f: F, mut on: impl FnMut(u32, T) -> bool)
+fn in_flight(addr: &Multiaddr) -> usize {
+    if is_onion(addr) { IN_FLIGHT_TOR } else { IN_FLIGHT }
+}
+
+/// Run `f` over `items` with up to `at_once` running, handing each result to
+/// `on`. When `on` returns false, no new requests start; those in flight finish.
+async fn pump<T, F, Fut>(items: Vec<(u32, [u8; 32])>, at_once: usize, f: F, mut on: impl FnMut(u32, T) -> bool)
 where
     T: Send + 'static,
     F: Fn(u32, [u8; 32]) -> Fut,
@@ -177,7 +187,7 @@ where
     let mut set = JoinSet::new();
     let mut go = true;
     loop {
-        while go && set.len() < IN_FLIGHT {
+        while go && set.len() < at_once {
             let Some((idx, cid)) = queue.next() else { break };
             let fut = f(idx, cid);
             set.spawn(async move { (idx, fut.await) });
@@ -205,6 +215,7 @@ async fn fetch_from<F, Fut>(
     job: &Job,
     progress: &mut Progress<'_>,
     missing: Vec<(u32, [u8; 32])>,
+    at_once: usize,
     fetch: F,
 ) -> Option<String>
 where
@@ -214,7 +225,7 @@ where
     let id = job.row.message_id;
     let mut errors = 0;
     let mut last_error = None;
-    pump(missing, |_, cid| fetch(cid), |idx, got| {
+    pump(missing, at_once, |_, cid| fetch(cid), |idx, got| {
         match got {
             Got::Data(data) => match decrypt_chunk(&job.manifest, u64::from(idx), &data) {
                 Ok(pt) => {
@@ -244,11 +255,6 @@ where
     last_error
 }
 
-fn node_of(addr: &str) -> Option<(PeerId, Multiaddr)> {
-    let a: Multiaddr = addr.parse().ok()?;
-    Some((peer_of(&a)?, a))
-}
-
 async fn download(s: &Shared, job: &Job) -> Outcome {
     let id = job.row.message_id;
     let m = &job.manifest;
@@ -272,18 +278,21 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
 
     // 1. Direct from the sender's device.
     if !missing.is_empty() {
-        // A group peer has no locator secret: only an open connection works (D10).
+        // A group peer has no locator secret: that takes an open connection,
+        // or being on the same network (D10).
         let peer = match job.row.contact_id.map(|c| s.core.contact_route(c)) {
             Some(Ok(route)) => s.transport.connect(&route).await,
             _ => None,
         };
-        if let Some((peer, _relayed)) = peer {
+        if let Some((peer, path)) = peer {
+            let (at_once, patience) =
+                if path == Path::Tor { (IN_FLIGHT_TOR, ONION_REQUEST) } else { (IN_FLIGHT, REQUEST) };
             let net = s.net.clone();
             let fetch = move |cid: [u8; 32]| {
                 let net = net.clone();
                 async move {
                     let req = ChunkRequest { chunk_id: cid.to_vec() };
-                    match timeout(REQUEST, net.fetch_chunk(peer, Vec::new(), req)).await {
+                    match timeout(patience, net.fetch_chunk(peer, Vec::new(), req)).await {
                         Ok(Ok(r)) if r.found => Got::Data(r.data),
                         Ok(Ok(_)) => Got::Missing,
                         Ok(Err(e)) => Got::Error(format!("direct: {e}")),
@@ -291,7 +300,7 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
                     }
                 }
             };
-            if let Some(e) = fetch_from(s, job, &mut progress, missing, fetch).await {
+            if let Some(e) = fetch_from(s, job, &mut progress, missing, at_once, fetch).await {
                 errors.push(e);
             }
             missing = s.core.missing_chunks(&id).unwrap_or_default();
@@ -303,26 +312,28 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
     // 2. The mailbox chunk stores the sender uploaded to: our own inboxes
     // (1:1), read with our mailbox key, or the sender's own inboxes for a
     // group, read with a token (§5.5.8).
+    let mut stores = Vec::new();
     for src in &m.sources {
+        match s.core.account_for_inbox(&src.inbox_id) {
+            Ok(Some((addrs, mok))) => {
+                stores.push((src, addrs, Some(Arc::new(MailboxKey::from_secret_bytes(&mok)))));
+            }
+            Ok(None) => stores.push((src, src.node_addrs.clone(), None)),
+            Err(_) => {}
+        }
+    }
+    let mut answered = HashSet::new();
+    for (i, node, addr) in dial_order(stores.iter().map(|(_, addrs, _)| addrs), s.transport.tor()) {
         if missing.is_empty() {
             break;
         }
-        let ours = match s.core.account_for_inbox(&src.inbox_id) {
-            Ok(Some((addr, mok))) => Some((addr, Arc::new(MailboxKey::from_secret_bytes(&mok)))),
-            Ok(None) => None,
-            Err(_) => continue,
-        };
-        let addr = match &ours {
-            Some((addr, _)) => addr.clone(),
-            None => match src.node_addrs.first() {
-                Some(a) => a.clone(),
-                None => continue,
-            },
-        };
-        let Some((node, addr)) = node_of(&addr) else { continue };
-        let mok = ours.map(|(_, k)| k);
-        let inbox = src.inbox_id.clone();
-        let net = s.net.clone();
+        // Its other addresses lead to the same node.
+        if answered.contains(&i) {
+            continue;
+        }
+        let (src, _, mok) = &stores[i];
+        let (patience, at_once) = (request_timeout(&addr, REQUEST), in_flight(&addr));
+        let (net, mok, inbox) = (s.net.clone(), mok.clone(), src.inbox_id.clone());
         let fetch = move |cid: [u8; 32]| {
             let (net, mok, addr, inbox) = (net.clone(), mok.clone(), addr.clone(), inbox.clone());
             async move {
@@ -343,7 +354,7 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
                         })),
                     },
                 };
-                match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
+                match timeout(patience, net.mailbox(node, vec![addr], req)).await {
                     Ok(Ok(r)) if r.status() == MbxStatus::MbxOk && !r.chunk.is_empty() => Got::Data(r.chunk),
                     Ok(Ok(r)) if r.status() == MbxStatus::MbxOk => Got::Missing,
                     Ok(Ok(r)) => Got::Error(format!("mailbox: {:?} {}", r.status(), r.error)),
@@ -352,10 +363,15 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
                 }
             }
         };
-        if let Some(e) = fetch_from(s, job, &mut progress, missing, fetch).await {
-            errors.push(e);
-        }
+        let failed = fetch_from(s, job, &mut progress, missing, at_once, fetch).await;
         missing = s.core.missing_chunks(&id).unwrap_or_default();
+        match failed {
+            Some(e) => errors.push(e),
+            // No error: the node answered for every chunk.
+            None => {
+                answered.insert(i);
+            }
+        }
     }
 
     if missing.is_empty() {
@@ -372,8 +388,16 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
 /// the node's TTL removes anything left, §7.3).
 async fn delete_from_mailboxes(s: &Shared, job: &Job) {
     for src in &job.manifest.sources {
-        let Ok(Some((addr, mok))) = s.core.account_for_inbox(&src.inbox_id) else { continue };
-        let Some((node, addr)) = node_of(&addr) else { continue };
+        let Ok(Some((addrs, mok))) = s.core.account_for_inbox(&src.inbox_id) else { continue };
+        // Not worth starting Tor for: only where we are connected already.
+        let mut at = None;
+        for (_, node, addr) in dial_order([&addrs], s.transport.tor()) {
+            if !is_onion(&addr) || s.net.connections(node).await.is_ok_and(|c| !c.is_empty()) {
+                at = Some((node, addr));
+                break;
+            }
+        }
+        let Some((node, addr)) = at else { continue };
         let mok = MailboxKey::from_secret_bytes(&mok);
         for ids in job.manifest.chunk_ids.chunks(400) {
             let op = mailbox_request::Op::DeleteChunks(MbxDeleteChunks { chunk_ids: ids.to_vec() });
@@ -418,11 +442,17 @@ async fn upload(s: &Shared, job: &Job) -> Outcome {
     let mut todo = todo;
     let mut transient = Vec::new();
     let mut refused = Vec::new();
-    for src in &m.sources {
+    let mut answered = HashSet::new();
+    for (i, node, addr) in dial_order(m.sources.iter().map(|src| &src.node_addrs), s.transport.tor()) {
         if todo.is_empty() {
             break;
         }
-        let Some((node, addr)) = src.node_addrs.iter().find_map(|a| node_of(a)) else { continue };
+        // Its other addresses lead to the same node.
+        if answered.contains(&i) {
+            continue;
+        }
+        let src = &m.sources[i];
+        let (patience, at_once) = (request_timeout(&addr, REQUEST), in_flight(&addr));
         let inbox = src.inbox_id.clone();
         let (net, core) = (s.net.clone(), &s.core);
         let put = |idx: u32, cid: [u8; 32]| {
@@ -437,7 +467,7 @@ async fn upload(s: &Shared, job: &Job) -> Outcome {
                     data,
                 });
                 let req = MailboxRequest { auth: None, op: Some(op) };
-                match timeout(REQUEST, net.mailbox(node, vec![addr], req)).await {
+                match timeout(patience, net.mailbox(node, vec![addr], req)).await {
                     Ok(Ok(r)) => match r.status() {
                         MbxStatus::MbxOk => Put::Stored,
                         MbxStatus::MbxRateLimited | MbxStatus::MbxInternal => {
@@ -452,7 +482,7 @@ async fn upload(s: &Shared, job: &Job) -> Outcome {
         };
         let mut errors = 0;
         let mut this_refused = None;
-        pump(todo, put, |idx, r| match r {
+        pump(todo, at_once, put, |idx, r| match r {
             Put::Stored => {
                 if let Err(e) = s.core.mark_uploaded(&id, idx) {
                     tracing::warn!(error = %e, "recording an uploaded chunk failed");
@@ -462,7 +492,7 @@ async fn upload(s: &Shared, job: &Job) -> Outcome {
             }
             Put::Transient(e) => {
                 errors += 1;
-                transient.push(e);
+                transient.push((i, e));
                 errors < MAX_ERRORS
             }
             Put::Refused(e) => {
@@ -471,14 +501,20 @@ async fn upload(s: &Shared, job: &Job) -> Outcome {
             }
         })
         .await;
-        if let Some(e) = this_refused {
-            refused.push(e);
+        if errors == 0 {
+            // Taken or refused here: what failed at its other addresses is moot.
+            transient.retain(|(j, _)| *j != i);
         }
+        if errors == 0 || this_refused.is_some() {
+            answered.insert(i);
+        }
+        refused.extend(this_refused);
         todo = s.core.chunks_to_upload(&id).unwrap_or_default();
     }
     if todo.is_empty() {
         return Outcome::Done;
     }
+    let mut transient: Vec<String> = transient.into_iter().map(|(_, e)| e).collect();
     let progressed = todo.len() < before;
     if transient.is_empty() && !refused.is_empty() && !progressed {
         // Every mailbox refused outright (inbox deleted, quota): the

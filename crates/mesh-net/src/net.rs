@@ -10,11 +10,12 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use libp2p::core::ConnectedPoint;
+use libp2p::core::transport::ListenerId;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-use libp2p::swarm::{ConnectionId, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, Swarm, autonat, identify, identity, kad, mdns, noise, relay, tcp, upnp, yamux};
+use libp2p::swarm::{self, ConnectionId, SwarmEvent};
+use libp2p::{Multiaddr, PeerId, Swarm, autonat, identify, identity, kad, mdns, relay, upnp};
 use mesh_crypto::LOCATOR_TTL_SECS;
 use mesh_proto::{
     AdminRequest, AdminResponse, ChunkRequest, ChunkResponse, Envelope, KeysRequest, KeysResponse, MailboxRequest, MailboxResponse, MsgAck,
@@ -23,6 +24,7 @@ use mesh_proto::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::behaviour::{Behaviour, BehaviourEvent};
+use crate::caller::{InboundCaps, is_onion};
 use crate::config::{NetConfig, Reachability, RelayGate};
 use crate::{NetError, Result};
 
@@ -58,6 +60,9 @@ pub enum NetEvent {
     ReservationAccepted { relay: PeerId },
     ConnectionEstablished { peer: PeerId, relayed: bool },
     ConnectionClosed { peer: PeerId },
+    /// mDNS found a peer on this network. Dialling it without addresses works
+    /// from now on.
+    LocalPeer { peer: PeerId },
 }
 
 /// One open connection to a peer.
@@ -67,6 +72,13 @@ pub struct ConnInfo {
     pub relayed: bool,
 }
 
+impl ConnInfo {
+    /// Through Tor, dialled or accepted.
+    pub fn tor(&self) -> bool {
+        is_onion(&self.remote)
+    }
+}
+
 /// Our addresses as the swarm sees them.
 #[derive(Debug, Clone, Default)]
 pub struct Addresses {
@@ -74,6 +86,12 @@ pub struct Addresses {
     pub external: Vec<Multiaddr>,
     /// `<relay>/p2p-circuit` listeners with an accepted reservation.
     pub relayed: Vec<Multiaddr>,
+    /// Our onion service, while Tor hosts one (docs/TOR_PLAN.md). Not in
+    /// `listen`: it is for contact cards only, never for discovery.
+    pub onion: Option<Multiaddr>,
+    /// How that service is doing. Set whenever [`crate::TorConfig::onion_port`]
+    /// is, also when the service failed and `onion` is `None`.
+    pub tor: Option<crate::TorStatus>,
     pub reachability: Reachability,
 }
 
@@ -104,7 +122,7 @@ enum Kind {
 
 enum Command {
     Request { peer: PeerId, addrs: Vec<Multiaddr>, req: Outbound, reply: oneshot::Sender<Result<Inbound>> },
-    Dial { peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Result<()>> },
+    Dial { opts: DialOpts, reply: oneshot::Sender<Result<PeerId>> },
     Connections { peer: PeerId, reply: oneshot::Sender<Vec<ConnInfo>> },
     PutRecord { key: Vec<u8>, value: Vec<u8>, reply: oneshot::Sender<Result<()>> },
     GetRecord { key: Vec<u8>, reply: oneshot::Sender<Result<Vec<Vec<u8>>>> },
@@ -161,10 +179,21 @@ impl NetHandle {
     typed_request!(keys, KeysRequest, Keys, KeysResponse, "`/mesh/keys` request.");
     typed_request!(admin, AdminRequest, Admin, AdminResponse, "`/mesh/admin` request (§7.6.5).");
 
-    /// Open a connection to `peer` using exactly `addrs`. Resolves when it is
-    /// up; wrap in a timeout (§6.4 uses 3 s for direct addresses).
+    /// Open a connection to `peer` using exactly `addrs`, or, without any,
+    /// wherever we know it to be, such as on this Wi-Fi (mDNS). Resolves when
+    /// it is up; wrap in a timeout (§6.4 uses 3 s for direct addresses).
     pub async fn dial(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
-        self.call(|reply| Command::Dial { peer, addrs, reply }).await?
+        let opts = DialOpts::peer_id(peer).condition(PeerCondition::Always);
+        let opts = if addrs.is_empty() { opts.build() } else { opts.addresses(addrs).build() };
+        self.call(|reply| Command::Dial { opts, reply }).await?.map(drop)
+    }
+
+    /// Open a connection to whoever is at `addr`, and return who that is.
+    /// Only for an address that vouches for its owner by itself, as an onion
+    /// address does.
+    pub async fn dial_owner(&self, addr: Multiaddr) -> Result<PeerId> {
+        let opts = DialOpts::unknown_peer_id().address(addr).build();
+        self.call(|reply| Command::Dial { opts, reply }).await?
     }
 
     /// Open connections to `peer`.
@@ -219,11 +248,6 @@ pub fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
 }
 
-/// An address on IPv6 (`/ip6/…`).
-fn is_ip6(addr: &Multiaddr) -> bool {
-    matches!(addr.iter().next(), Some(Protocol::Ip6(_)))
-}
-
 /// Whether `ip` is a public unicast address (std's `is_global` is unstable).
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
@@ -261,6 +285,11 @@ fn is_public_v4(ip: std::net::Ipv4Addr) -> bool {
         || o[0] >= 240) // reserved
 }
 
+/// An address that starts with an IPv6 host, such as `/ip6/::/tcp/0`.
+fn is_ip6(addr: &Multiaddr) -> bool {
+    matches!(addr.iter().next(), Some(Protocol::Ip6(_)))
+}
+
 /// A direct (not relayed) address with a public IP: one that peers on
 /// other networks can dial (§7.6.3).
 pub fn is_public_addr(addr: &Multiaddr) -> bool {
@@ -295,19 +324,11 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     let keypair = identity::Keypair::ed25519_from_bytes(&mut seed).map_err(|_| NetError::InvalidKey)?;
     let peer_id = keypair.public().to_peer_id();
     let build_err = |e: &dyn std::fmt::Display| NetError::Transport(e.to_string());
-    let swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
-        .with_tokio()
-        .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
-        .map_err(|e| build_err(&e))?
-        .with_quic()
-        .with_dns()
-        .map_err(|e| build_err(&e))?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
-        .map_err(|e| build_err(&e))?
-        .with_behaviour(|key, relay_client| Behaviour::new(key, relay_client, &config))
-        .map_err(|e| build_err(&e))?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_timeout))
-        .build();
+    let tor = crate::tor::transport(&keypair, config.tor.as_ref()).map_err(|e| build_err(&e))?;
+    let (transport, relay_client) = crate::transport::build(&keypair, tor.transport).map_err(|e| build_err(&e))?;
+    let behaviour = Behaviour::new(&keypair, relay_client, &config).map_err(|e| build_err(&e))?;
+    let swarm_config = swarm::Config::with_tokio_executor().with_idle_connection_timeout(config.idle_timeout);
+    let swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
 
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let static_public = config.role == crate::Role::Node && !config.dynamic_kad;
@@ -322,9 +343,9 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         gets: HashMap::new(),
         replies: FuturesUnordered::new(),
         conns: HashMap::new(),
-        max_per_ip: config.limits.max_per_ip,
-        inbound_ips: HashMap::new(),
-        per_ip: HashMap::new(),
+        inbound: InboundCaps::new(&config.limits),
+        onion: None,
+        tor: tor.monitor,
         relay_listeners: HashSet::new(),
         reservations: HashMap::new(),
         reachability: Reachability::Unknown,
@@ -348,6 +369,15 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     }
     if listening == 0 && !config.listen.is_empty() {
         return Err(NetError::Transport("could not listen on any address".into()));
+    }
+    if let Some(addr) = tor.onion {
+        match driver.swarm.listen_on(addr.clone()) {
+            Ok(id) => {
+                tracing::info!(addr = %addr.clone().with(Protocol::P2p(peer_id)), "listening on our onion service");
+                driver.onion = Some((id, addr));
+            }
+            Err(e) => tracing::warn!(error = %e, "can't listen on our onion service; running without it"),
+        }
     }
     for addr in &config.external {
         driver.swarm.add_external_address(addr.clone());
@@ -379,16 +409,17 @@ struct Driver {
     advertise_listen: bool,
     events: mpsc::Sender<NetEvent>,
     pending: HashMap<(Kind, OutboundRequestId), oneshot::Sender<Result<Inbound>>>,
-    dials: HashMap<ConnectionId, oneshot::Sender<Result<()>>>,
+    dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId>>>,
     puts: HashMap<kad::QueryId, oneshot::Sender<Result<()>>>,
     gets: HashMap<kad::QueryId, PendingGet>,
     replies: FuturesUnordered<BoxFuture<'static, Option<ReplyReady>>>,
     conns: HashMap<PeerId, HashMap<ConnectionId, ConnInfo>>,
-    /// Per-IP cap on direct inbound connections, and the counts behind it.
-    max_per_ip: Option<u32>,
-    inbound_ips: HashMap<ConnectionId, IpAddr>,
-    per_ip: HashMap<IpAddr, u32>,
-    relay_listeners: HashSet<libp2p::core::transport::ListenerId>,
+    /// Caps on direct inbound connections per IP address, and through Tor.
+    inbound: InboundCaps,
+    /// Our onion service's listener and address.
+    onion: Option<(ListenerId, Multiaddr)>,
+    tor: Option<crate::tor::Monitor>,
+    relay_listeners: HashSet<ListenerId>,
     reservations: HashMap<PeerId, Multiaddr>,
     reachability: Reachability,
     /// A server node with configured addresses: public by fiat.
@@ -430,7 +461,7 @@ impl Driver {
 
     fn add_peer_address(&mut self, peer: PeerId, addr: Multiaddr) {
         self.swarm.add_peer_address(peer, addr.clone());
-        if !is_relayed(&addr) {
+        if !is_relayed(&addr) && !is_onion(&addr) {
             self.swarm.behaviour_mut().kad.add_address(&peer, addr);
         }
     }
@@ -448,12 +479,7 @@ impl Driver {
                 };
                 self.pending.insert((kind, id), reply);
             }
-            Command::Dial { peer, addrs, reply } => {
-                if addrs.is_empty() {
-                    let _ = reply.send(Err(NetError::Dial("no addresses".into())));
-                    return;
-                }
-                let opts = DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::Always).build();
+            Command::Dial { opts, reply } => {
                 let id = opts.connection_id();
                 match self.swarm.dial(opts) {
                     Ok(()) => {
@@ -497,6 +523,8 @@ impl Driver {
                     listen: self.swarm.listeners().filter(|&a| !is_relayed(a)).cloned().collect(),
                     external: self.swarm.external_addresses().cloned().collect(),
                     relayed: self.reservations.values().cloned().collect(),
+                    onion: self.onion.as_ref().map(|(_, a)| a.clone()),
+                    tor: self.tor.as_ref().map(|status| status()),
                     reachability: self.reachability,
                 });
             }
@@ -537,32 +565,18 @@ impl Driver {
                     ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.clone(),
                 };
                 let relayed = endpoint.is_relayed();
-                if let (Some(max), false, ConnectedPoint::Listener { .. }) = (self.max_per_ip, relayed, &endpoint)
-                    && let Some(ip) = ip_of(&remote)
-                {
-                    self.inbound_ips.insert(connection_id, ip);
-                    let n = self.per_ip.entry(ip).or_default();
-                    *n += 1;
-                    if *n > max {
-                        tracing::debug!(%ip, "too many connections from one address; closing");
-                        self.swarm.close_connection(connection_id);
-                    }
+                if endpoint.is_listener() && !relayed && !self.inbound.opened(connection_id, &remote) {
+                    tracing::debug!(%remote, "too many connections from one caller; closing");
+                    self.swarm.close_connection(connection_id);
                 }
                 self.conns.entry(peer_id).or_default().insert(connection_id, ConnInfo { remote, relayed });
                 if let Some(tx) = self.dials.remove(&connection_id) {
-                    let _ = tx.send(Ok(()));
+                    let _ = tx.send(Ok(peer_id));
                 }
                 self.emit(NetEvent::ConnectionEstablished { peer: peer_id, relayed });
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
-                if let Some(ip) = self.inbound_ips.remove(&connection_id)
-                    && let Some(n) = self.per_ip.get_mut(&ip)
-                {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.per_ip.remove(&ip);
-                    }
-                }
+                self.inbound.closed(connection_id);
                 if let Some(m) = self.conns.get_mut(&peer_id) {
                     m.remove(&connection_id);
                     if m.is_empty() {
@@ -595,6 +609,11 @@ impl Driver {
             }
             SwarmEvent::ListenerClosed { listener_id, .. } => {
                 self.relay_listeners.remove(&listener_id);
+                if self.onion.as_ref().is_some_and(|(id, _)| *id == listener_id) {
+                    tracing::warn!("our onion service stopped");
+                    self.onion = None;
+                    self.emit(NetEvent::AddressesChanged);
+                }
             }
             SwarmEvent::ExternalAddrConfirmed { address } => {
                 tracing::info!(%address, "external address confirmed");
@@ -664,14 +683,18 @@ impl Driver {
                 // Nodes serve the DHT; learn their addresses for routing.
                 let kad_proto = libp2p::StreamProtocol::new(protocols::KAD);
                 if info.protocols.contains(&kad_proto) {
-                    for addr in info.listen_addrs.into_iter().filter(|a| !is_relayed(a)) {
+                    for addr in info.listen_addrs.into_iter().filter(|a| !is_relayed(a) && !is_onion(a)) {
                         self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
                     }
                 }
             }
             BehaviourEvent::Mdns(mdns::Event::Discovered(list)) => {
+                let mut peers = HashSet::new();
                 for (peer, addr) in list {
                     self.swarm.add_peer_address(peer, addr);
+                    if peers.insert(peer) {
+                        self.emit(NetEvent::LocalPeer { peer });
+                    }
                 }
             }
             BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }) => {
@@ -718,7 +741,18 @@ impl Driver {
     }
 
     fn kad_event(&mut self, ev: kad::Event) {
-        let kad::Event::OutboundQueryProgressed { id, result, step, .. } = ev else { return };
+        let (id, result, step) = match ev {
+            kad::Event::OutboundQueryProgressed { id, result, step, .. } => (id, result, step),
+            // Kademlia adds the address of every node we dial, and would hand
+            // an onion address on to others.
+            kad::Event::RoutingUpdated { peer, addresses, .. } => {
+                for a in addresses.iter().filter(|a| is_onion(a)) {
+                    self.swarm.behaviour_mut().kad.remove_address(&peer, a);
+                }
+                return;
+            }
+            _ => return,
+        };
         match result {
             kad::QueryResult::PutRecord(r) => {
                 if let Some(tx) = self.puts.remove(&id) {
@@ -928,6 +962,28 @@ mod tests {
         only6.mdns = false;
         only6.listen = vec!["/ip6/::1/tcp/0".parse().unwrap()];
         assert_eq!(spawn(&[32; 32], only6).is_ok(), host_has_ipv6());
+    }
+
+    /// Two phones on one Wi-Fi: mDNS finds the address, and a dial without
+    /// addresses uses it. Fed by hand here, as CI has no multicast.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dials_a_peer_found_on_the_local_network() {
+        let local = || {
+            let mut c = NetConfig::client();
+            c.mdns = false;
+            c.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+            c
+        };
+        let (a, _aev) = spawn(&[35; 32], local()).unwrap();
+        let (b, _bev) = spawn(&[36; 32], local()).unwrap();
+        let addr = listening(&a).await.remove(0);
+        assert!(b.dial(a.peer_id(), Vec::new()).await.is_err(), "not found yet");
+        b.add_peer_address(a.peer_id(), addr).await.unwrap();
+        b.dial(a.peer_id(), Vec::new()).await.unwrap();
+        assert!(b.connections(a.peer_id()).await.unwrap().iter().all(|c| !c.relayed && !c.tor()));
+        // Knowing only the address, we learn who is there.
+        let (c, _cev) = spawn(&[37; 32], local()).unwrap();
+        assert_eq!(c.dial_owner(listening(&a).await.remove(0)).await.unwrap(), a.peer_id());
     }
 
     /// P12-b: two peers reach each other directly over IPv6.

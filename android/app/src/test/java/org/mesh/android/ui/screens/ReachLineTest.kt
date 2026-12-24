@@ -7,6 +7,7 @@ import org.junit.Test
 import org.mesh.android.core.NetKind
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.Reachability
+import org.mesh.ffi.TorState
 
 /** The Network screen's one-line answer to "can contacts reach me?" (P12-e). */
 class ReachLineTest {
@@ -16,7 +17,10 @@ class ReachLineTest {
         connected: UInt = 1u,
         relays: UInt = 0u,
         direct: Boolean = false,
-    ) = ConnectionInfo(online = online, nodes = nodes, nodesConnected = connected, relays = relays, direct = direct, outbox = 0uL)
+        tor: TorState? = null,
+    ) = ConnectionInfo(
+        online = online, nodes = nodes, nodesConnected = connected, relays = relays, direct = direct, tor = tor, outbox = 0uL,
+    )
 
     private fun line(c: ConnectionInfo, net: NetKind = NetKind.MOBILE, reach: Reachability? = null) = reachLine(c, net, reach)
 
@@ -29,6 +33,16 @@ class ReachLineTest {
         listOf(conn(online = false), conn(nodes = 0u, connected = 0u), conn(connected = 0u)).forEach {
             assertFalse(line(it).second)
         }
+    }
+
+    /** docs/TOR_PLAN.md T7: without a node, contacts come in through Tor. */
+    @Test
+    fun torReplacesANode() {
+        fun alone(tor: TorState) = line(conn(nodes = 0u, connected = 0u, tor = tor))
+        assertEquals(true, alone(TorState.REACHABLE).second)
+        assertTrue(alone(TorState.REACHABLE).first.contains("Nobody else can"))
+        assertTrue(alone(TorState.STARTING).first.startsWith("Starting Tor"))
+        listOf(TorState.STARTING, TorState.UNAVAILABLE, TorState.FAILED).forEach { assertFalse(alone(it).second) }
     }
 
     @Test

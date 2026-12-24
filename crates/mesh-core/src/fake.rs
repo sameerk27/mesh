@@ -260,7 +260,7 @@ mod tests {
     use super::*;
 
     fn route(ik: u8) -> Route {
-        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: None, mailboxes: vec![], direct_only: false }
+        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: None, mailboxes: vec![], device_addrs: vec![], direct_only: false }
     }
 
     #[tokio::test]

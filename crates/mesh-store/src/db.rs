@@ -5,6 +5,22 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::types::*;
 use crate::{Result, StoreError};
 
+/// Settings keys, each followed by a node's id: its addresses after the
+/// first, one per line, and the contact whose card we have it from.
+/// Settings and not columns, because a new schema version would lock a
+/// phone that tried an experimental build out of every older one.
+const NODE_MORE_ADDRS: &str = "node_more_addrs.";
+const NODE_FROM: &str = "node_from.";
+
+/// A node's addresses, given its row's and its [`NODE_MORE_ADDRS`].
+fn more_addrs(setting: Option<String>) -> Vec<String> {
+    setting.unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+fn all_addrs(first: String, more: Option<String>) -> Vec<String> {
+    std::iter::once(first).chain(more_addrs(more)).collect()
+}
+
 /// Query surface over a connection or an open transaction.
 pub struct Db<'c> {
     pub(crate) conn: &'c Connection,
@@ -750,6 +766,43 @@ impl<'c> Db<'c> {
         Ok(self.conn.execute("UPDATE outbox SET next_attempt_ms = ?1 WHERE next_attempt_ms > ?1", [now_ms])?)
     }
 
+    /// Accepted contacts, the one we wrote with last first.
+    pub fn contacts_by_last_message(&self) -> Result<Vec<ContactId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id FROM contacts c LEFT JOIN messages m ON m.contact_id = c.id WHERE c.state = ?1
+             GROUP BY c.id ORDER BY max(coalesce(max(m.sent_at_ms), 0), c.added_at * 1000) DESC, c.id",
+        )?;
+        let rows = stmt.query_map([ContactState::Accepted.code()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The contacts something waits for: a queued envelope or an unfinished
+    /// transfer.
+    pub fn contacts_waiting(&self) -> Result<Vec<ContactId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT contact_id FROM outbox UNION
+             SELECT m.contact_id FROM media x JOIN messages m ON m.id = x.message_id
+             WHERE (x.download = 1 OR x.upload = 1) AND m.contact_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Make a contact's queue and their unfinished transfers due now: they
+    /// just connected to us.
+    pub fn retry_contact_now(&self, contact: ContactId, now_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET next_attempt_ms = ?2 WHERE contact_id = ?1 AND next_attempt_ms > ?2",
+            params![contact, now_ms],
+        )?;
+        self.conn.execute(
+            "UPDATE media SET next_attempt_ms = 0 WHERE (download = 1 OR upload = 1)
+             AND message_id IN (SELECT id FROM messages WHERE contact_id = ?1)",
+            [contact],
+        )?;
+        Ok(())
+    }
+
     // ───────────── receipts ─────────────
 
     pub fn add_pending_receipt(&self, contact: ContactId, message_id: &MessageId, kind: ReceiptKind) -> Result<()> {
@@ -974,15 +1027,17 @@ impl<'c> Db<'c> {
 
     // ───────────── nodes and inboxes ─────────────
 
-    /// Our mailbox account on the node that holds `inbox_id`: `(node addr, MOK seed)`.
-    pub fn account_for_inbox(&self, inbox_id: &[u8]) -> Result<Option<(String, [u8; 32])>> {
+    /// Our mailbox account on the node that holds `inbox_id`: the node's
+    /// addresses and the MOK seed.
+    pub fn account_for_inbox(&self, inbox_id: &[u8]) -> Result<Option<(Vec<String>, [u8; 32])>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT n.addr, a.mok_secret FROM inboxes i JOIN nodes n ON n.id = i.node_id
-                 JOIN mailbox_accounts a ON a.node_id = i.node_id WHERE i.inbox_id = ?1",
-                [inbox_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT n.addr, s.value, a.mok_secret FROM inboxes i JOIN nodes n ON n.id = i.node_id
+                 JOIN mailbox_accounts a ON a.node_id = i.node_id
+                 LEFT JOIN settings s ON s.key = ?2 || n.id WHERE i.inbox_id = ?1",
+                params![inbox_id, NODE_MORE_ADDRS],
+                |r| Ok((all_addrs(r.get(0)?, r.get(1)?), r.get(2)?)),
             )
             .optional()?)
     }
@@ -1007,12 +1062,14 @@ impl<'c> Db<'c> {
 
     pub fn nodes(&self) -> Result<Vec<NodeRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, addr, enabled, added_at, kind, availability, ok_count, fail_count, last_ok FROM nodes ORDER BY id",
+            "SELECT n.id, n.addr, n.enabled, n.added_at, n.kind, n.availability, n.ok_count, n.fail_count, n.last_ok,
+                 s.value FROM nodes n LEFT JOIN settings s ON s.key = ?1 || n.id ORDER BY n.id",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([NODE_MORE_ADDRS], |r| {
             Ok(NodeRow {
                 id: r.get(0)?,
                 addr: r.get(1)?,
+                more_addrs: more_addrs(r.get(9)?),
                 enabled: r.get(2)?,
                 added_at: r.get(3)?,
                 kind: NodeKind::from_code(r.get(4)?),
@@ -1025,9 +1082,42 @@ impl<'c> Db<'c> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Point our own helper node's row at `addr` (§7.6.1), keeping its id,
-    /// account and inboxes when only the address changed.
-    pub fn upsert_own_node(&self, addr: &str, now: u64) -> Result<i64> {
+    /// Point our own helper node's row at `addr`, with `more` to try after it
+    /// (§7.6.1), keeping its id, account and inboxes when only addresses
+    /// changed.
+    pub fn upsert_own_node(&self, addr: &str, more: &[String], now: u64) -> Result<i64> {
+        let id = self.own_node_at(addr, now)?;
+        self.set_node_more_addrs(id, more)?;
+        Ok(id)
+    }
+
+    /// Replace the addresses to try after a node's first.
+    pub fn set_node_more_addrs(&self, id: i64, more: &[String]) -> Result<()> {
+        self.set_setting(&format!("{NODE_MORE_ADDRS}{id}"), (!more.is_empty()).then(|| more.join("\n")).as_deref())
+    }
+
+    /// A node moved: `addr` is its first address now, `more` the others.
+    /// False, and nothing changes, if another node is already at `addr`.
+    pub fn move_node(&self, id: i64, addr: &str, more: &[String]) -> Result<bool> {
+        if self.conn.execute("UPDATE OR IGNORE nodes SET addr = ?2 WHERE id = ?1", params![id, addr])? == 0 {
+            return Ok(false);
+        }
+        self.set_node_more_addrs(id, more)?;
+        Ok(true)
+    }
+
+    /// Remember that we have this node from `contact`'s card, so that card
+    /// may also tell us where it moved.
+    pub fn set_node_from(&self, id: i64, contact: ContactId) -> Result<()> {
+        self.set_setting(&format!("{NODE_FROM}{id}"), Some(&contact.to_string()))
+    }
+
+    /// The contact whose card we have this node from.
+    pub fn node_from(&self, id: i64) -> Result<Option<ContactId>> {
+        Ok(self.setting(&format!("{NODE_FROM}{id}"))?.and_then(|v| v.parse().ok()))
+    }
+
+    fn own_node_at(&self, addr: &str, now: u64) -> Result<i64> {
         let own: Option<i64> = self
             .conn
             .query_row("SELECT id FROM nodes WHERE kind = 3 ORDER BY id LIMIT 1", [], |r| r.get(0))
@@ -1072,7 +1162,9 @@ impl<'c> Db<'c> {
 
     pub fn remove_node(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
-        Ok(())
+        // SQLite may give the id to the next node.
+        self.set_node_more_addrs(id, &[])?;
+        self.set_setting(&format!("{NODE_FROM}{id}"), None)
     }
 
     pub fn add_inbox(&self, inbox_id: &[u8; 32], node_id: i64, now: u64) -> Result<()> {
@@ -1112,13 +1204,14 @@ impl<'c> Db<'c> {
     /// Accounts on enabled nodes.
     pub fn mailbox_accounts(&self) -> Result<Vec<MailboxAccountRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT a.node_id, n.addr, a.mok_secret, a.registered, a.push FROM mailbox_accounts a
-             JOIN nodes n ON n.id = a.node_id WHERE n.enabled = 1 ORDER BY a.node_id",
+            "SELECT a.node_id, n.addr, a.mok_secret, a.registered, a.push, s.value FROM mailbox_accounts a
+             JOIN nodes n ON n.id = a.node_id LEFT JOIN settings s ON s.key = ?1 || n.id
+             WHERE n.enabled = 1 ORDER BY a.node_id",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([NODE_MORE_ADDRS], |r| {
             Ok(MailboxAccountRow {
                 node_id: r.get(0)?,
-                addr: r.get(1)?,
+                addrs: all_addrs(r.get(1)?, r.get(5)?),
                 mok_secret: r.get(2)?,
                 registered: r.get(3)?,
                 push: r.get(4)?,
@@ -1553,14 +1646,77 @@ mod tests {
         }
         let row = db.nodes().unwrap().remove(0);
         assert!(row.ok_count + row.fail_count <= 64, "counts decay");
-        let own = db.upsert_own_node("/ip4/192.168.1.5/tcp/4001/p2p/me", 5).unwrap();
-        assert_eq!(db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", 6).unwrap(), own, "moved, same row");
-        let own_row = db.nodes().unwrap().into_iter().find(|r| r.id == own).unwrap();
+        let own = db.upsert_own_node("/ip4/192.168.1.5/tcp/4001/p2p/me", &[], 5).unwrap();
+        let onion = "/onion3/x:4001/p2p/me".to_string();
+        let moved = db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", std::slice::from_ref(&onion), 6);
+        assert_eq!(moved.unwrap(), own, "moved, same row");
+        let (own_row, others): (Vec<_>, Vec<_>) = db.nodes().unwrap().into_iter().partition(|r| r.id == own);
+        assert!(others.iter().all(|r| r.more_addrs.is_empty()), "each node has its own");
+        let own_row = own_row.into_iter().next().unwrap();
+        assert_eq!(own_row.addrs(), [own_row.addr.clone(), onion]);
         assert_eq!((own_row.kind, own_row.availability, own_row.addr.as_str()), (NodeKind::Own, 2, "/ip4/192.168.1.9/tcp/4001/p2p/me"));
         assert!(!own_row.always_on());
+        db.upsert_own_node("/ip4/192.168.1.9/tcp/4001/p2p/me", &[], 7).unwrap();
+        assert!(db.nodes().unwrap().iter().all(|r| r.more_addrs.is_empty()), "the onion address is gone again");
         let plain = db.add_node("/dns4/server", 1).unwrap();
         let plain = db.nodes().unwrap().into_iter().find(|r| r.id == plain).unwrap();
         assert!(plain.always_on(), "hand-added nodes are taken for servers");
+    }
+
+    /// docs/TOR_PLAN.md T6: a contact's helper keeps every address, and
+    /// moves without losing our account and inboxes on it.
+    #[test]
+    fn a_contacts_node_moves() {
+        let s = store();
+        let db = s.db();
+        let onion = "/onion3/x:4001/p2p/n".to_string();
+        let n = db.add_node_with("/ip4/192.0.2.1/tcp/1/p2p/n", NodeKind::Contact, 2, 1).unwrap();
+        let from = contact(&db, 1);
+        db.set_node_from(n, from).unwrap();
+        db.ensure_mailbox_account(n, &[6; 32], 1).unwrap();
+        db.add_inbox(&[5; 32], n, 1).unwrap();
+        assert!(db.move_node(n, "/ip4/192.0.2.9/tcp/1/p2p/n", std::slice::from_ref(&onion)).unwrap());
+        let addrs = vec!["/ip4/192.0.2.9/tcp/1/p2p/n".to_string(), onion];
+        assert_eq!(db.nodes().unwrap()[0].addrs(), addrs);
+        assert_eq!(db.mailbox_accounts().unwrap()[0].addrs, addrs);
+        assert_eq!(db.account_for_inbox(&[5; 32]).unwrap(), Some((addrs.clone(), [6; 32])));
+        assert_eq!(db.node_from(n).unwrap(), Some(from));
+
+        // Not onto another node's address.
+        db.add_node("/dns4/server/tcp/1/p2p/s", 2).unwrap();
+        assert!(!db.move_node(n, "/dns4/server/tcp/1/p2p/s", &[]).unwrap());
+        assert_eq!(db.nodes().unwrap()[0].addrs(), addrs);
+
+        // Gone with the node: the next one may get its id.
+        db.remove_node(n).unwrap();
+        assert_eq!(db.setting(&format!("{NODE_MORE_ADDRS}{n}")).unwrap(), None);
+        assert_eq!(db.node_from(n).unwrap(), None);
+    }
+
+    #[test]
+    fn contacts_come_in_order_of_their_last_message() {
+        let s = store();
+        let db = s.db();
+        let (a, b) = (contact(&db, 1), contact(&db, 2));
+        assert_eq!(db.contacts_by_last_message().unwrap(), [a, b]);
+        db.set_contact_state(a, ContactState::Blocked).unwrap();
+        assert_eq!(db.contacts_by_last_message().unwrap(), [b], "only those we accepted");
+    }
+
+    /// A contact who just connected gets what waits for them now.
+    #[test]
+    fn a_contacts_queue_is_due_at_once() {
+        let s = store();
+        let db = s.db();
+        let (a, b) = (contact(&db, 1), contact(&db, 2));
+        let a1 = db.push_outbox(a, None, b"a1", 10).unwrap();
+        let b1 = db.push_outbox(b, None, b"b1", 10).unwrap();
+        db.outbox_retry_later(a1, 500, "offline").unwrap();
+        db.outbox_retry_later(b1, 500, "offline").unwrap();
+        assert_eq!(db.contacts_waiting().unwrap(), [a, b]);
+        db.retry_contact_now(a, 20).unwrap();
+        assert_eq!(db.outbox_entry(a1).unwrap().unwrap().next_attempt_ms, 20);
+        assert_eq!(db.outbox_entry(b1).unwrap().unwrap().next_attempt_ms, 500);
     }
 
     #[test]
@@ -1702,7 +1858,7 @@ mod tests {
         db.add_inbox(&[5; 32], n, 1).unwrap();
         assert_eq!(db.account_for_inbox(&[5; 32]).unwrap(), None, "no account yet");
         db.ensure_mailbox_account(n, &[6; 32], 1).unwrap();
-        assert_eq!(db.account_for_inbox(&[5; 32]).unwrap(), Some(("/dns4/n/p2p/x".into(), [6; 32])));
+        assert_eq!(db.account_for_inbox(&[5; 32]).unwrap(), Some((vec!["/dns4/n/p2p/x".into()], [6; 32])));
         assert_eq!(db.account_for_inbox(&[7; 32]).unwrap(), None);
     }
 

@@ -14,5 +14,9 @@ clap.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync", "io-std", "io-util"] }
 
+[features]
+# Dial onion addresses with --tor (docs/TOR_PLAN.md).
+tor = ["mesh-net/tor"]
+
 [lints]
 workspace = true

@@ -21,6 +21,10 @@ reqwest.workspace = true
 url.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 
+[features]
+# Host an onion service with --tor (docs/TOR_PLAN.md).
+tor = ["mesh-net/tor"]
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -5,12 +5,23 @@
 //! policy live in mesh-core (clients) and mesh-node (servers).
 
 mod behaviour;
+mod caller;
 pub mod codec;
 mod config;
 pub mod mailbox;
 mod net;
+mod onion_gate;
+mod tor;
+mod transport;
+mod unadvertised;
 
-pub use config::{ConnLimits, NetConfig, Reachability, RelayGate, RelayLimits, Role};
+pub use caller::{Caller, is_onion};
+pub use config::{ConnLimits, NetConfig, ONION_NAME, Reachability, RelayGate, RelayLimits, Role, TorConfig};
+pub use onion_gate::OnionGate;
+pub use tor::{TorState, TorStatus};
+
+/// Whether this build can use [`TorConfig`] (mesh-net's `tor` feature).
+pub const TOR_SUPPORTED: bool = cfg!(feature = "tor");
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use net::{

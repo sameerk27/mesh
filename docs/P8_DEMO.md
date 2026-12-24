@@ -117,3 +117,64 @@ Run each phone through the three modes, 30 minutes each, screen off.
 | [TBC] | NONE | [TBC] | |
 
 **Then:** `Locks` (`android/app/src/main/java/org/mesh/android/core/PhoneNode.kt`) defaults to whichever mode had the fewest failures on each API level. If no mode helps on Android 14+, the node setup screen should say so: keep the screen on, or rely on a relay.
+
+## 5. Phone to phone through Tor (docs/TOR_PLAN.md)
+
+**Question.** Can two phones write to each other over the internet with nothing but the app, and what does it cost? The numbers decide whether Tor stays (T0 in docs/TOR_PLAN.md).
+
+**You need:**
+- Two phones, Alice and Bob, both with the APK from the CI job `android-tor` (artifact `mesh-debug-apk-tor`, branch `tor-spike`), built with T7.
+- Wi-Fi for Alice and mobile data for Bob.
+- USB debugging on both phones for the times, and a third phone for step 7 of the first test.
+
+**Before you start.** Remove every node from both phones (Network → delete), and leave **Help the network** off, so that nothing else can carry the messages. **Use Tor when needed** is already on.
+
+### 5.1 Two phones, no node
+
+1. On each phone, clear the log, then follow the Tor lines.
+
+   ```bash
+   adb logcat -c
+   ```
+
+   ```bash
+   adb logcat -s mesh | grep -E "Tor connected|onion service|through Tor"
+   ```
+
+2. Open Mesh on both. Wait until the strip above the chats says "Connected · through Tor". The log gives `Tor connected secs=…` and `onion service state=Running secs=…`.
+3. Turn off Bob's Wi-Fi.
+4. Scan each other's codes, **both ways**. If one of you hasn't, messages wait.
+5. Send a message each way, with both apps open. The first can take a minute or two. The chat header says "through Tor".
+6. Close Bob's app and send him a message. It waits. Open his app: it arrives by itself.
+7. **Strangers stay out.** A third phone scans Alice's code, but Alice doesn't scan theirs. Their message must not arrive, and Alice's log says `refused a stranger who called through Tor`. Keep the third phone off Alice's Wi-Fi for this.
+8. Alice blocks Bob, waits for "Connected · through Tor", and Bob writes: nothing arrives. After she unblocks him, both can write again.
+9. On both phones, turn on Settings → **Always connected**, lock them, and send a message. It arrives without opening the app.
+10. Leave one phone like that for a night, off the charger, and note the battery and data use from Android's settings.
+
+### 5.2 Helper through Tor
+
+1. Plug Alice's phone in, on Wi-Fi that blocks incoming connections. Turn on Settings → **Help the network**, then **Reachable through Tor**, which is off by default.
+2. Wait for `onion service state=Running secs=…`. The status line changes from "starting Tor…" to "reachable through Tor".
+3. Bob opens Mesh once, so that he gets Alice's new card.
+4. Swipe Alice's app away. The notification "Helping the network while plugged in" stays.
+5. Bob sends a message. Within about 3 minutes it shows "In Alice's mailbox". Open Alice's app: the message is there.
+6. Move Alice to another Wi-Fi, plugged in, and wait for "reachable through Tor". Don't scan anything again. Repeat steps 4 and 5.
+7. Leave the phone on the charger for at least an hour. The line "Tor data: … in …" gives the data and the time. The first start also downloads Tor's network directory, so note the figure after 10 minutes and at the end. The difference is the running cost.
+
+**Results** (fill in):
+
+| What | Result |
+|---|---|
+| Phones (model, Android version) | [TBC] |
+| Time to connect to Tor | [TBC] |
+| Time until published | [TBC] |
+| 5.1 step 5: first message, each way | [TBC] |
+| 5.1 step 6: arrived after opening the app | [TBC] |
+| 5.1 step 7: the stranger was refused | [TBC] |
+| 5.1 step 8: block and unblock | [TBC] |
+| 5.1 step 9: arrived on a locked phone | [TBC] |
+| 5.1 step 10: battery and data in a night | [TBC] |
+| 5.2 step 5: message arrived | [TBC] |
+| 5.2 step 6: arrived after the network change | [TBC] |
+| 5.2 step 7: data in 10 minutes, then per hour | [TBC] |
+| QR code with the onion address scans well | [TBC] |

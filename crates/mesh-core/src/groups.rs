@@ -1742,6 +1742,7 @@ mod tests {
             mailboxes: vec![MailboxRef { node_addrs: vec!["/ip4/1.2.3.4/tcp/1".into()], inbox_id: vec![6; 32], availability: 1 }],
             issued_at: 1,
             features: card_features::GROUPS,
+            device_addrs: vec![],
         };
         sign_group_card(ik, gid, &c).unwrap()
     }

@@ -45,6 +45,41 @@ class AppSettings(context: Context) {
         get() = prefs.getLong(DEDICATED_STORAGE, 4096L)
         set(v) = prefs.edit().putLong(DEDICATED_STORAGE, v).apply()
 
+    private val _helperMobileData = MutableStateFlow(prefs.getBoolean(HELPER_MOBILE_DATA, false))
+    /**
+     * The helper may also run on mobile data, not only unmetered Wi-Fi. Off
+     * unless the owner agrees: it spends their data plan, but on many mobile
+     * networks it is the only way the phone gets a public IPv6 address.
+     */
+    val helperMobileData: StateFlow<Boolean> = _helperMobileData.asStateFlow()
+
+    fun setHelperMobileData(on: Boolean) {
+        prefs.edit().putBoolean(HELPER_MOBILE_DATA, on).apply()
+        _helperMobileData.value = on
+    }
+
+    private val _helperTor = MutableStateFlow(prefs.getBoolean(HELPER_TOR, false))
+    /**
+     * The helper can also be reached through Tor (docs/TOR_PLAN.md). Off
+     * unless the owner agrees: it takes mail from people who write to our
+     * contacts, so unlike our own address it can't be for contacts only.
+     */
+    val helperTor: StateFlow<Boolean> = _helperTor.asStateFlow()
+
+    fun setHelperTor(on: Boolean) {
+        prefs.edit().putBoolean(HELPER_TOR, on).apply()
+        _helperTor.value = on
+    }
+
+    private val _torDialing = MutableStateFlow(prefs.getBoolean(TOR_DIALING, true))
+    /** Reach contacts, and let only them reach this phone, through Tor when no direct address works. */
+    val torDialing: StateFlow<Boolean> = _torDialing.asStateFlow()
+
+    fun setTorDialing(on: Boolean) {
+        prefs.edit().putBoolean(TOR_DIALING, on).apply()
+        _torDialing.value = on
+    }
+
     /** Helper mode was suggested once after onboarding (decision D5). */
     var helperOffered: Boolean
         get() = prefs.getBoolean(HELPER_OFFERED, false)
@@ -84,5 +119,8 @@ class AppSettings(context: Context) {
         const val NODE_ROLE = "node_role"
         const val DEDICATED_STORAGE = "dedicated_storage_mib"
         const val HELPER_OFFERED = "helper_offered"
+        const val HELPER_MOBILE_DATA = "helper_mobile_data"
+        const val HELPER_TOR = "helper_tor"
+        const val TOR_DIALING = "tor_dialing"
     }
 }

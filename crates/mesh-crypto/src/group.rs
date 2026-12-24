@@ -236,6 +236,7 @@ mod tests {
             }],
             issued_at: 1,
             features: 1,
+            device_addrs: vec![],
         }
     }
 

@@ -61,6 +61,7 @@ import org.mesh.android.ui.components.timeLabel
 import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.torSupported
 
 /**
  * Screen 13 (staying reachable: push, always connected, periodic check) and
@@ -75,6 +76,8 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
     val hide by repo.settings.hidePreviews.collectAsState()
     val lastWake by repo.settings.lastWake.collectAsState()
     val pushError by repo.settings.pushError.collectAsState()
+    val torDialing by repo.settings.torDialing.collectAsState()
+    val hasTor = remember { torSupported() }
 
     // Distributors can be installed and permissions granted while we're away.
     var distributors by remember { mutableStateOf(Push.distributors(context)) }
@@ -164,6 +167,15 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
                 alwaysOn,
             ) { app.alwaysOnChanged(it) }
             HorizontalDivider(color = Mesh.LineSoft)
+            if (hasTor) {
+                Toggle(
+                    "Use Tor when needed",
+                    "When there is no direct way, you and your contacts reach each other through Tor, with no Mesh server in between. " +
+                        "Only contacts you added can reach this phone that way. Slower, and uses extra data and battery.",
+                    torDialing,
+                ) { repo.setTorDialing(it) }
+                HorizontalDivider(color = Mesh.LineSoft)
+            }
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Background check", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Body(

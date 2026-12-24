@@ -2,6 +2,7 @@ package org.mesh.android.core
 
 import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.util.Log
 import java.io.File
 import kotlin.coroutines.cancellation.CancellationException
@@ -85,7 +86,10 @@ class MeshRepository(context: Context) : EventListener {
             // The bindings copied it into Rust; don't leave it on the heap (R15).
             key.fill(0)
         }
-    }.also { c -> _me.value = runCatching { c.me() }.getOrNull() }
+    }.also { c ->
+        c.setTorDialing(settings.torDialing.value)
+        _me.value = runCatching { c.me() }.getOrNull()
+    }
 
     val me: StateFlow<MyIdentity?> = _me.asStateFlow()
 
@@ -113,6 +117,11 @@ class MeshRepository(context: Context) : EventListener {
     /** A failed start is tried again after this long (doubling, capped). */
     private var startBackoffMs = START_RETRY_MIN_MS
     private var startRetry: Job? = null
+
+    /** Held while online. Without it many phones drop the multicast that finds contacts on the same Wi-Fi. */
+    private val multicast by lazy {
+        app.getSystemService(WifiManager::class.java)?.createMulticastLock("mesh:mdns")?.apply { setReferenceCounted(false) }
+    }
 
     private val _transfers = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     /** Live progress of media transfers, by message ID. */
@@ -347,6 +356,7 @@ class MeshRepository(context: Context) : EventListener {
                 }
                 startBackoffMs = START_RETRY_MIN_MS
                 online = true
+                runCatching { multicast?.acquire() }
                 if (poller?.isActive != true) {
                     // Only while a screen shows it (A8): always-connected mode
                     // otherwise asked the core every 4 s with nobody looking.
@@ -364,6 +374,7 @@ class MeshRepository(context: Context) : EventListener {
                 startRetry?.cancel()
                 runCatching { client.stop() }
                 online = false
+                runCatching { multicast?.release() }
                 _connection.value = runCatching { client.connection() }.getOrNull()
             }
             refresh()
@@ -393,6 +404,8 @@ class MeshRepository(context: Context) : EventListener {
 
     /** Dedicated mode with the storage chosen at setup. */
     fun dedicatedMode(): NodeMode = NodeMode.Dedicated(settings.dedicatedStorageMib.toULong())
+
+    fun helperMode(): NodeMode = NodeMode.Helper(tor = settings.helperTor.value)
 
     /** Start (or switch) the node on this phone. Calls are serialised. */
     /** Who started the running node (a worker or service); guarded by [nodeLock]. */
@@ -429,9 +442,31 @@ class MeshRepository(context: Context) : EventListener {
             Helper.schedule(app)
         } else {
             if (settings.nodeRole.value == NodeRole.HELPER) settings.setNodeRole(NodeRole.OFF)
+            // Ask again next time rather than keep spending data unasked.
+            settings.setHelperMobileData(false)
             Helper.cancel(app)
             scope.launch { runCatching { stopNode() } }
         }
+    }
+
+    /** Let the helper run on mobile data too, or only on unmetered Wi-Fi. */
+    fun setHelperMobileData(on: Boolean) {
+        if (settings.helperMobileData.value == on) return
+        settings.setHelperMobileData(on)
+        if (settings.nodeRole.value == NodeRole.HELPER) Helper.networkRuleChanged(app)
+    }
+
+    /** Let others reach the helper through Tor too, or only directly. */
+    fun setHelperTor(on: Boolean) {
+        if (settings.helperTor.value == on) return
+        settings.setHelperTor(on)
+        if (settings.nodeRole.value == NodeRole.HELPER) Helper.torChanged(app)
+    }
+
+    /** Reach contacts, and let them reach this phone, through Tor; or never. */
+    fun setTorDialing(on: Boolean) {
+        settings.setTorDialing(on)
+        client.setTorDialing(on)
     }
 
     /** First launch on a spare phone: be a dedicated node (§7.6.5). */
@@ -619,7 +654,7 @@ fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is start
  */
 fun Throwable.userMessage(): String = when (this) {
     is MeshException.NoIdentity -> msg
-    is MeshException.NoNode -> "Add a community node first. Your contact card needs a mailbox."
+    is MeshException.NoNode -> "Add a community node first, so others can leave messages for you."
     is MeshException.InvalidInput -> msg
     is MeshException.NotFound -> msg
     is MeshException.Network -> "Network problem: $msg"

@@ -10,16 +10,21 @@
 //! - media transfers: chunk downloads and mailbox uploads (§8.3, see
 //!   [`crate::transfer`]);
 //! - phone nodes (§7.6): pairing, allowlist pushes and admin requests to our
-//!   dedicated node, and `FriendProof`s for `friends`-scoped mailboxes.
+//!   dedicated node, and `FriendProof`s for `friends`-scoped mailboxes;
+//! - app to app without any node (docs/TOR_PLAN.md T7): this phone's own
+//!   onion address in our cards, which lets only contacts in, and connecting
+//!   to contacts who may hold mail for us when we come online.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{decode_node_pairing, locator_epoch, locator_record_key, seal_locator, verify_one_time_key};
 use mesh_net::mailbox::{signed_keys_request, signed_mailbox_request};
-use mesh_net::{Multiaddr, NetConfig, NetEvent, NetHandle, PeerId, peer_of};
+use mesh_net::{
+    Multiaddr, NetConfig, NetEvent, NetHandle, OnionGate, PeerId, is_onion, peer_id_from_device_key, peer_of,
+};
 use mesh_proto::{
     AdmPair, AdmSetAllowlist, AdmSetScope, AdmStats, AdmUnpair, AdminResponse, AllowedContact, ChunkResponse,
     KeysClaim, KeysRequest, KeysUpload, MbxCreateInbox, MbxDelete, MbxDeleteInbox, MbxFetch, MbxList, MbxRegister,
@@ -28,11 +33,12 @@ use mesh_proto::{
 use mesh_store::NodeKind;
 use mesh_store::{ContactId, Store};
 use tokio::sync::{Mutex, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
+use crate::core::Inner;
 pub use crate::wire::Path;
-use crate::wire::{NetTransport, Policy};
+use crate::wire::{NetTransport, ONION_REQUEST, Policy, dial_order};
 use crate::{Config, CoreError, Inbound, MailboxAccount, MeshCore, Result};
 
 /// Agent settings.
@@ -75,6 +81,14 @@ impl Default for AgentConfig {
 }
 
 const REQUEST: Duration = Duration::from_secs(15);
+/// How much longer a wake-up waits for sends that may go through Tor: every
+/// direct address has to fail first, and then Tor to start.
+const WAKE_TOR: Duration = Duration::from_secs(120);
+/// How many contacts to connect to through Tor when we come online.
+const GREET: usize = 8;
+/// After a node's onion address didn't answer, leave it alone for this long:
+/// each try can take [`ONION_REQUEST`], and starts Tor.
+const ONION_NODE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// Re-send the allowlist to our phone nodes this often, in case a push was lost.
 const ALLOWLIST_REFRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -91,7 +105,15 @@ pub(crate) struct Shared {
     /// Run a mailbox sync now instead of waiting for the poll timer.
     sync_now: Notify,
     /// Serialises mailbox syncs (poll timer vs. explicit calls).
-    sync_lock: Mutex<HashSet<i64>>,
+    sync_lock: Mutex<()>,
+    /// Nodes we topped up with one-time keys since we started.
+    keys_checked: std::sync::Mutex<HashSet<i64>>,
+    /// Nodes whose onion address didn't answer, and when.
+    onion_nodes_down: std::sync::Mutex<HashMap<PeerId, Instant>>,
+    /// Connect to contacts now ([`Shared::greet`]).
+    greet_now: Notify,
+    /// One round of greetings at a time.
+    greet_lock: Mutex<()>,
     /// Last admin request timestamp: they must strictly increase (§7.6.5).
     admin_ts: AtomicU64,
 }
@@ -137,10 +159,31 @@ impl Agent {
             cfg.net.dcutr = false;
             cfg.net.mdns = false;
         }
+        let mut hosting = false;
+        if let Some(tor) = cfg.net.tor.as_mut().filter(|tor| tor.onion_port.is_some()) {
+            hosting = true;
+            tor.onion_name = crate::core::onion_name(&store.db())?;
+        }
+        // Our onion service is for accepted contacts only. The gate asks the
+        // core, which isn't open yet; until it is, nobody gets in. Weak, as
+        // the core holds the swarm.
+        let gatekeeper: Arc<OnceLock<Weak<Inner>>> = Arc::default();
+        let core = gatekeeper.clone();
+        cfg.net.onion_gate = Some(OnionGate::new(move |caller| {
+            core.get().and_then(Weak::upgrade).is_some_and(|core| core.is_contacts_device(|dk| is_peer(dk, caller)))
+        }));
         let (net, events) = mesh_net::spawn(&identity.dk_secret, cfg.net.clone())?;
-        let policy = Policy { force_relay: cfg.force_relay, force_mailbox: cfg.force_mailbox };
+        let policy =
+            Policy { tor: cfg.net.tor.is_some(), force_relay: cfg.force_relay, force_mailbox: cfg.force_mailbox };
         let transport = NetTransport::new(net.clone(), policy);
         let core = MeshCore::open(store, Arc::new(transport.clone()), cfg.core.clone())?;
+        let _ = gatekeeper.set(Arc::downgrade(&core.inner));
+        let onion = net.addresses().await?.onion.map(|a| a.to_string());
+        // Asked for, but Tor didn't start: our cards keep the address. It is
+        // still ours once Tor works again.
+        if onion.is_some() || !hosting {
+            core.set_device_onion(onion.as_deref())?;
+        }
 
         let shared = Arc::new(Shared {
             core,
@@ -149,7 +192,11 @@ impl Agent {
             cfg,
             addresses_changed: Notify::new(),
             sync_now: Notify::new(),
-            sync_lock: Mutex::new(HashSet::new()),
+            sync_lock: Mutex::new(()),
+            keys_checked: Default::default(),
+            onion_nodes_down: Default::default(),
+            greet_now: Notify::new(),
+            greet_lock: Mutex::new(()),
             admin_ts: AtomicU64::new(0),
         });
         let tasks = vec![
@@ -158,6 +205,7 @@ impl Agent {
             tokio::spawn(mailbox_loop(shared.clone())),
             tokio::spawn(relay_loop(shared.clone(), nodes)),
             tokio::spawn(crate::transfer::run(shared.clone())),
+            tokio::spawn(greet_loop(shared.clone())),
         ];
         Ok(Self { shared, tasks })
     }
@@ -268,13 +316,23 @@ impl Agent {
     }
 
     /// Woken by a push or the periodic job (§7.5, §10.1 `on_wake`): fetch
-    /// from every mailbox, then give the outbox (receipts, replies) up to
-    /// `drain` to get out. Waits for a sync already running, so everything
-    /// on the nodes is stored when this returns. Returns how many envelopes
-    /// this call fetched (a concurrent sync may have taken the rest).
+    /// from every mailbox and connect to contacts who may hold mail for us,
+    /// then give the outbox (receipts, replies) up to `drain` to get out, or
+    /// longer while one may still go through Tor. Waits for a sync already
+    /// running, so everything on the nodes is stored when this returns.
+    /// Returns how many envelopes this call fetched from them (a concurrent
+    /// sync may have taken the rest).
     pub async fn wake(&self, drain: Duration) -> Result<usize> {
-        let n = self.shared.sync_mailboxes().await?;
-        self.wait_outbox_empty(drain).await;
+        let (n, met) = tokio::join!(self.shared.sync_mailboxes(), timeout(WAKE_TOR, self.shared.greet()));
+        let n = n?;
+        if met.is_ok_and(|met| met) {
+            // They learn from the connection that we are here, and send.
+            tokio::time::sleep(drain).await;
+        }
+        if !self.wait_outbox_empty(drain).await && self.shared.transport.finish_tor_sends(WAKE_TOR).await {
+            // The rest of that contact's queue has a connection now.
+            self.wait_outbox_empty(drain).await;
+        }
         Ok(n)
     }
 
@@ -284,10 +342,12 @@ impl Agent {
     }
 
     /// The network changed (§6.4 step 4): drop cached locators, retry the
-    /// outbox and republish.
+    /// outbox, republish, and connect to contacts again.
     pub fn on_network_changed(&self) -> Result<()> {
         self.shared.transport.clear_cache();
+        self.shared.onion_nodes_down.lock().expect("nodes lock").clear();
         self.shared.addresses_changed.notify_one();
+        self.shared.greet_now.notify_one();
         self.shared.core.on_network_changed()
     }
 
@@ -342,6 +402,11 @@ async fn event_loop(s: Arc<Shared>, mut events: tokio::sync::mpsc::Receiver<NetE
             NetEvent::Keys { reply, .. } => reply.send(Default::default()),
             NetEvent::ConnectionEstablished { peer, relayed } => {
                 tracing::debug!(%peer, relayed, "connected");
+                s.send_waiting(peer);
+            }
+            NetEvent::LocalPeer { peer } => {
+                s.transport.forget_failures();
+                s.send_waiting(peer);
             }
             _ => {}
         }
@@ -382,6 +447,14 @@ async fn relay_loop(s: Arc<Shared>, nodes: Vec<Multiaddr>) {
     }
 }
 
+/// Meet contacts through Tor whenever we come online.
+async fn greet_loop(s: Arc<Shared>) {
+    loop {
+        s.greet().await;
+        s.greet_now.notified().await;
+    }
+}
+
 async fn locator_loop(s: Arc<Shared>) {
     loop {
         tokio::select! {
@@ -416,6 +489,10 @@ async fn mailbox_loop(s: Arc<Shared>) {
             _ = s.sync_now.notified() => {}
         }
     }
+}
+
+fn is_peer(device_key: &[u8; 32], peer: &PeerId) -> bool {
+    peer_id_from_device_key(device_key).is_ok_and(|p| p == *peer)
 }
 
 fn with_peer(addr: Multiaddr, peer: PeerId) -> Multiaddr {
@@ -496,50 +573,128 @@ impl Shared {
 
     async fn claim_one_time_key(&self, contact: ContactId) -> Option<[u8; 32]> {
         let route = self.core.contact_route(contact).ok()?;
-        for mb in &route.mailboxes {
-            for addr in &mb.node_addrs {
-                let Ok(addr) = addr.parse::<Multiaddr>() else { continue };
-                let Some(node) = peer_of(&addr) else { continue };
-                let req = KeysRequest {
-                    auth: None,
-                    op: Some(keys_request::Op::Claim(KeysClaim { inbox_id: mb.inbox_id.clone() })),
-                };
-                let Ok(Ok(r)) = timeout(REQUEST, self.net.keys(node, vec![addr], req)).await else { continue };
-                if let Some(otk) = r.one_time_key {
-                    // The node could hand out anything; only take IK-signed keys.
-                    if let Ok(k) = verify_one_time_key(&route.identity_key, &otk) {
-                        return Some(k);
-                    }
+        // Not through Tor: someone is waiting for the contact to be added, and
+        // the card has a fallback key for nodes that can't be reached.
+        for (i, node, addr) in dial_order(route.mailboxes.iter().map(|m| &m.node_addrs), false) {
+            let inbox_id = route.mailboxes[i].inbox_id.clone();
+            let req = KeysRequest { auth: None, op: Some(keys_request::Op::Claim(KeysClaim { inbox_id })) };
+            let Ok(Ok(r)) = timeout(REQUEST, self.net.keys(node, vec![addr], req)).await else { continue };
+            if let Some(otk) = r.one_time_key {
+                // The node could hand out anything; only take IK-signed keys.
+                if let Ok(k) = verify_one_time_key(&route.identity_key, &otk) {
+                    return Some(k);
                 }
             }
         }
         None
     }
 
-    async fn sync_mailboxes(&self) -> Result<usize> {
-        let mut keys_checked = self.sync_lock.lock().await;
-        let mut total = 0;
+    /// `peer` is there: send what waits for them, if they are a contact.
+    fn send_waiting(&self, peer: PeerId) {
+        if let Err(e) = self.core.device_connected(|dk| is_peer(dk, &peer)) {
+            tracing::debug!(error = %e, "cannot look up what waits for a peer");
+        }
+    }
+
+    /// Without a node in between, contacts who wrote while we were offline
+    /// still hold their messages and don't know that we are back. Connecting
+    /// to them tells them. Returns whether we are connected to any of them.
+    async fn greet(&self) -> bool {
+        let _one = self.greet_lock.lock().await;
+        if !self.transport.tor() {
+            return false;
+        }
+        let routes = self.core.contacts_to_greet(GREET).unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "cannot read whom to connect to");
+            Vec::new()
+        });
+        let mut set = JoinSet::new();
+        for route in routes {
+            let transport = self.transport.clone();
+            set.spawn(async move { transport.greet(&route).await });
+        }
+        let mut met = false;
+        while let Some(r) = set.join_next().await {
+            met |= r.unwrap_or(false);
+        }
+        met
+    }
+
+    /// Sync with every node we have an account on, all at once: one that
+    /// takes long to reach through Tor doesn't hold up the others.
+    async fn sync_mailboxes(self: &Arc<Self>) -> Result<usize> {
+        let _one = self.sync_lock.lock().await;
+        let mut set = JoinSet::new();
         for acct in self.core.mailbox_accounts()? {
-            let r = self.sync_one(&acct, &mut keys_checked).await;
-            if let Err(e) = self.core.record_node_result(acct.node_id, r.is_ok()) {
-                tracing::debug!(error = %e, "cannot record node uptime");
-            }
+            let s = self.clone();
+            set.spawn(async move {
+                let r = s.sync_one(&acct).await;
+                if let Err(e) = s.core.record_node_result(acct.node_id, r.is_ok()) {
+                    tracing::debug!(error = %e, "cannot record node uptime");
+                }
+                r.unwrap_or_else(|e| {
+                    tracing::info!(node = ?acct.addrs, error = %e, "mailbox sync failed");
+                    0
+                })
+            });
+        }
+        let mut total = 0;
+        while let Some(r) = set.join_next().await {
             match r {
                 Ok(n) => total += n,
-                Err(e) => tracing::info!(node = %acct.addr, error = %e, "mailbox sync failed"),
+                Err(e) => tracing::warn!(error = %e, "mailbox sync task failed"),
             }
         }
         Ok(total)
     }
 
-    async fn sync_one(&self, acct: &MailboxAccount, keys_checked: &mut HashSet<i64>) -> Result<usize> {
-        let addr: Multiaddr = acct.addr.parse().map_err(|_| CoreError::Config(format!("bad node address {}", acct.addr)))?;
-        let node = peer_of(&addr).ok_or_else(|| CoreError::Config(format!("node address lacks /p2p/: {}", acct.addr)))?;
+    /// Connect to a node of ours: at its direct addresses, then through Tor.
+    /// Returns its PeerId, the address that works, and how long a request
+    /// may take there.
+    async fn reach(&self, addrs: &[String]) -> Result<(PeerId, Multiaddr, Duration)> {
+        let addrs = addrs.to_vec();
+        let order = dial_order([&addrs], self.transport.tor());
+        let Some((_, node, first)) = order.first().cloned() else {
+            return Err(CoreError::Config(format!("no address to dial in {addrs:?}")));
+        };
+        let conns = self.net.connections(node).await?;
+        if !conns.is_empty() {
+            let patience = if conns.iter().any(|c| c.tor()) { ONION_REQUEST } else { REQUEST };
+            return Ok((node, first, patience));
+        }
+        let mut why = Vec::new();
+        for (_, _, addr) in order.into_iter().filter(|(_, n, _)| *n == node) {
+            let onion = is_onion(&addr);
+            if onion {
+                let down = self.onion_nodes_down.lock().expect("nodes lock");
+                if down.get(&node).is_some_and(|t| t.elapsed() < ONION_NODE_BACKOFF) {
+                    why.push("onion address recently unreachable".into());
+                    continue;
+                }
+            }
+            let patience = if onion { ONION_REQUEST } else { REQUEST };
+            match timeout(patience, self.net.dial(node, vec![addr.clone()])).await {
+                Ok(Ok(())) => {
+                    self.onion_nodes_down.lock().expect("nodes lock").remove(&node);
+                    return Ok((node, addr, patience));
+                }
+                Ok(Err(e)) => why.push(e.to_string()),
+                Err(_) => why.push("dial timed out".into()),
+            }
+            if onion {
+                self.onion_nodes_down.lock().expect("nodes lock").insert(node, Instant::now());
+            }
+        }
+        Err(CoreError::Config(why.join("; ")))
+    }
+
+    async fn sync_one(&self, acct: &MailboxAccount) -> Result<usize> {
+        let (node, addr, patience) = self.reach(&acct.addrs).await?;
         let call = |op: mailbox_request::Op| {
             let req = signed_mailbox_request(&acct.mok, &node, op, unix_now());
             let addr = addr.clone();
             async move {
-                match timeout(REQUEST, self.net.mailbox(node, vec![addr], req)).await {
+                match timeout(patience, self.net.mailbox(node, vec![addr], req)).await {
                     Ok(r) => Ok(r?),
                     Err(_) => Err(CoreError::Config("mailbox request timed out".into())),
                 }
@@ -570,14 +725,14 @@ impl Shared {
             if r.status() == MbxStatus::MbxBadRequest && !push_endpoint.is_empty() {
                 // The node won't take this endpoint (e.g. plain HTTP); mail
                 // must still work, so register without push.
-                tracing::info!(node = %acct.addr, error = %r.error, "node refused our push endpoint");
+                tracing::info!(node = %addr, error = %r.error, "node refused our push endpoint");
                 r = register(String::new(), friend).await?;
             }
             expect_ok(&r, "register")?;
             if !self.core.set_mailbox_push(acct.node_id, r.push, &push_endpoint)? {
                 // The endpoint changed meanwhile: the sync it triggered
                 // (or the next one) registers the new one.
-                tracing::info!(node = %acct.addr, "push endpoint changed during register; registering again");
+                tracing::info!(node = %addr, "push endpoint changed during register; registering again");
                 self.sync_now.notify_one();
             }
         }
@@ -596,11 +751,11 @@ impl Shared {
             self.core.inbox_synced(inbox, true)?;
         }
 
-        if keys_checked.insert(acct.node_id)
-            && let Err(e) = self.top_up_keys(acct, node, &addr).await {
-                keys_checked.remove(&acct.node_id);
-                tracing::info!(error = %e, "one-time key upload failed");
-            }
+        let first = self.keys_checked.lock().expect("keys lock").insert(acct.node_id);
+        if first && let Err(e) = self.top_up_keys(acct, node, &addr, patience).await {
+            self.keys_checked.lock().expect("keys lock").remove(&acct.node_id);
+            tracing::info!(error = %e, "one-time key upload failed");
+        }
 
         let mut processed = 0;
         loop {
@@ -705,12 +860,12 @@ impl Shared {
         }
     }
 
-    async fn top_up_keys(&self, acct: &MailboxAccount, node: PeerId, addr: &Multiaddr) -> Result<()> {
+    async fn top_up_keys(&self, acct: &MailboxAccount, node: PeerId, addr: &Multiaddr, patience: Duration) -> Result<()> {
         let send = |upload: KeysUpload| {
             let req = signed_keys_request(&acct.mok, &node, keys_request::Op::Upload(upload), unix_now());
             let addr = addr.clone();
             async move {
-                match timeout(REQUEST, self.net.keys(node, vec![addr], req)).await {
+                match timeout(patience, self.net.keys(node, vec![addr], req)).await {
                     Ok(r) => Ok::<_, CoreError>(r?),
                     Err(_) => Err(CoreError::Config("keys request timed out".into())),
                 }

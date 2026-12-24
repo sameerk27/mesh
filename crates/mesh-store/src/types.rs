@@ -230,7 +230,8 @@ pub struct OutboxRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxAccountRow {
     pub node_id: i64,
-    pub addr: String,
+    /// Every address of the node, in the order to try them.
+    pub addrs: Vec<String>,
     pub mok_secret: [u8; 32],
     pub registered: bool,
     /// The node confirmed it pushes our endpoint (§7.5).
@@ -311,6 +312,9 @@ impl NodeKind {
 pub struct NodeRow {
     pub id: i64,
     pub addr: String,
+    /// Addresses to try after `addr`, in order: of our own helper, or of a
+    /// contact's whose card has several.
+    pub more_addrs: Vec<String>,
     pub enabled: bool,
     pub added_at: u64,
     pub kind: NodeKind,
@@ -324,6 +328,11 @@ pub struct NodeRow {
 }
 
 impl NodeRow {
+    /// Every address, in the order to try them (`MailboxRef.node_addrs`).
+    pub fn addrs(&self) -> Vec<String> {
+        std::iter::once(&self.addr).chain(&self.more_addrs).cloned().collect()
+    }
+
     /// Share of recent syncs that reached the node, with a neutral prior so
     /// a new node isn't ranked first or last on one result.
     pub fn uptime(&self) -> f64 {
