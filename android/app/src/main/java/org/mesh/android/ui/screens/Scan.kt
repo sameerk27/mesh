@@ -85,6 +85,11 @@ enum class ScanMode {
     NODE,
 }
 
+/** What accepting a contact's offer to hold our messages means (P13-d). */
+internal fun holdOfferText(name: String): String =
+    "$name can hold messages for you while this phone is off. Their device can't read them, " +
+        "but it may see your internet address. You can stop this on their contact info."
+
 private sealed interface ScanResult {
     /** [offers]: addresses of nodes their card offers that we don't use yet (P12-c). */
     data class Added(val contact: ContactItem, val offers: List<String> = emptyList(), val offerNote: String? = null) : ScanResult
@@ -256,8 +261,7 @@ private fun ResultSheet(
                 )
                 if (r is ScanResult.Added && r.offers.isNotEmpty()) {
                     Text(
-                        "${c.displayName} can hold messages for you while this phone is off. Their device can't read them, " +
-                            "but it may see your internet address. You can stop this on their contact info.",
+                        holdOfferText(c.displayName),
                         fontSize = 13.sp, lineHeight = 19.sp, color = Mesh.Ink2,
                     )
                     SecondaryButton("Let ${c.displayName} hold messages", { onUseOffer(r) })

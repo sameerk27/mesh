@@ -85,6 +85,11 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(HELPER_OFFERED, false)
         set(v) = prefs.edit().putBoolean(HELPER_OFFERED, v).apply()
 
+    /** The user answered a contact's offer to hold messages (P13-d): don't ask in the chat again. */
+    fun holdOfferAnswered(contact: Long): Boolean = prefs.getBoolean(HOLD_OFFER + contact, false)
+
+    fun setHoldOfferAnswered(contact: Long) = prefs.edit().putBoolean(HOLD_OFFER + contact, true).apply()
+
     fun setAlwaysOn(on: Boolean) {
         prefs.edit().putBoolean(ALWAYS_ON, on).apply()
         _alwaysOn.value = on
@@ -119,6 +124,7 @@ class AppSettings(context: Context) {
         const val NODE_ROLE = "node_role"
         const val DEDICATED_STORAGE = "dedicated_storage_mib"
         const val HELPER_OFFERED = "helper_offered"
+        const val HOLD_OFFER = "hold_offer_answered_"
         const val HELPER_MOBILE_DATA = "helper_mobile_data"
         const val HELPER_TOR = "helper_tor"
         const val TOR_DIALING = "tor_dialing"
