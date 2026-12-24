@@ -1,0 +1,36 @@
+# Delivery over the real Tor network (docs/P13_PLAN.md, P13-a). Apart from ci:
+# it depends on a network we don't run, so a failure isn't always ours. Runs
+# by hand, and when the tests themselves change.
+name: tor-network
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/tor-network.yml
+      - crates/mesh-core/tests/tor_delivery.rs
+      - crates/mesh-net/tests/tor_network.rs
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: mesh-core, test: tor_delivery }
+          - { package: mesh-net, test: tor_network }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.test }}
+      - run: cargo clippy -p ${{ matrix.package }} --features tor --test ${{ matrix.test }} -- -D warnings
+      - run: cargo test -p ${{ matrix.package }} --features tor --test ${{ matrix.test }} -- --ignored --nocapture

@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# For tests/tor_delivery.rs; the apps turn on mesh-net's own.
+tor = ["mesh-net/tor"]
+
 [dependencies]
 mesh-proto.workspace = true
 mesh-crypto.workspace = true
