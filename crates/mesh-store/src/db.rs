@@ -1909,6 +1909,7 @@ mod tests {
         db.add_pending_receipt(a, &[8; 16], ReceiptKind::Delivered).unwrap();
         assert_eq!(db.drop_pending_receipts(ReceiptKind::Read).unwrap(), 1);
         assert_eq!(db.pending_receipt_groups().unwrap(), vec![(a, ReceiptKind::Delivered)]);
+        assert_eq!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap(), vec![[8; 16]]);
         assert!(db.pending_receipt_groups().unwrap().is_empty());
     }
 
