@@ -70,6 +70,7 @@ mod tests {
             sent_at_ms: 1_700_000_000_000,
             reply_to: None,
             group: None,
+            expire_after_s: 0,
             body: Some(payload::Body::Text(Text { body: "hi".into() })),
             padding: vec![],
         };

@@ -1257,10 +1257,11 @@ impl MeshClient {
         self.core(|c| c.archived())
     }
 
-    /// Messages with these words in any chat, newest first; captions and file
-    /// names count too. Goes through the whole store: not on the UI thread.
-    pub fn search(&self, words: String, limit: u32) -> Result<Vec<MessageItem>> {
-        self.core(|c| c.search(&words, page_limit(limit) as usize)).map(|v| v.iter().map(MessageItem::from).collect())
+    /// Messages with these words, newest first, in one chat (a contact, or a
+    /// group's id negated) or in all; captions and file names count too. Goes
+    /// through the whole store: not on the UI thread.
+    pub fn search(&self, words: String, chat: Option<i64>, limit: u32) -> Result<Vec<MessageItem>> {
+        self.core(|c| c.search(&words, chat, page_limit(limit) as usize)).map(|v| v.iter().map(MessageItem::from).collect())
     }
 
     // ───────────── after a message was sent (§5.6) ─────────────
@@ -1928,7 +1929,8 @@ mod tests {
         let captioned = OutgoingMedia { caption: Some(" The Alps ".into()), ..webp(notes.display().to_string()) };
         let alps = block(a.send_media(bob.id, captioned)).unwrap();
         assert_eq!(alps.media.unwrap().caption.as_deref(), Some("The Alps"));
-        let found = a.search("alps".into(), 10).unwrap();
+        let found = a.search("alps".into(), None, 10).unwrap();
+        assert!(a.search("alps".into(), Some(bob.id + 1), 10).unwrap().is_empty());
         assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [alps.id.as_str()]);
         let typo = a.send_text(bob.id, "helo".into(), None).unwrap();
         a.edit_message(typo.id.clone(), "hello".into()).unwrap();

@@ -469,6 +469,7 @@ async fn media_manifest_and_transfer_state() {
         thumbnail: vec![1; 100],
         file_name: "/sdcard/Beach.webp".into(),
         reply_to: Some(before),
+        caption: "The beach".into(),
     };
 
     // Online: direct delivery, nothing to upload.

@@ -318,6 +318,10 @@ fn share_photo(db: &Db<'_>, me: &mut Me) -> Result<bool> {
     Ok(sent)
 }
 
+fn accepted(db: &Db<'_>) -> Result<HashSet<ContactId>> {
+    Ok(db.contacts()?.into_iter().filter(|c| c.state == ContactState::Accepted).map(|c| c.id).collect())
+}
+
 /// Whether a contact's app understands what is in this module.
 pub(crate) fn supports_changes(c: &ContactRow) -> bool {
     card_of(c).is_ok_and(|card| card.features & card_features::CHANGES != 0)
@@ -481,9 +485,15 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().photo(of)?)
     }
 
-    /// Who has a photo; 0 is us.
+    /// Who has a photo; 0 is us. Someone we haven't accepted isn't listed:
+    /// what a stranger sends must not show up on its own.
     pub fn with_photo(&self) -> Result<Vec<ContactId>> {
-        Ok(self.inner.lock().store.db().with_photo()?)
+        let st = self.inner.lock();
+        let db = st.store.db();
+        let shown = accepted(&db)?;
+        let mut with = db.with_photo()?;
+        with.retain(|c| *c == US || shown.contains(c));
+        Ok(with)
     }
 
     /// Set or remove our photo: a small WebP or JPEG. Every contact we
@@ -509,21 +519,21 @@ impl MeshCore {
         Ok(())
     }
 
-    /// Messages that contain `words`, in any chat, newest first. Captions and
-    /// file names count too.
-    pub fn search(&self, words: &str, limit: usize) -> Result<Vec<MessageView>> {
+    /// Messages that contain `words`, newest first, in one chat or in all.
+    /// Captions and file names count too.
+    pub fn search(&self, words: &str, chat: Option<i64>, limit: usize) -> Result<Vec<MessageView>> {
         let words = words.trim().to_lowercase();
         if words.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let st = self.inner.lock();
         let db = st.store.db();
-        let shown: HashSet<ContactId> =
-            db.contacts()?.into_iter().filter(|c| c.state == ContactState::Accepted).map(|c| c.id).collect();
+        let shown = accepted(&db)?;
         let mut found = Vec::new();
         db.scan_messages(|m| {
             let visible = m.group.is_some() || m.contact_id.is_some_and(|c| shown.contains(&c));
-            if visible && says(&m).to_lowercase().contains(&words) {
+            let here = chat.is_none_or(|c| c == chat_number(m.contact_id.unwrap_or(0), m.group));
+            if visible && here && says(&m).to_lowercase().contains(&words) {
                 found.push(m);
             }
             found.len() < limit
