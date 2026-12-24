@@ -2,6 +2,7 @@ package org.mesh.android
 
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import android.app.KeyguardManager
@@ -28,6 +29,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.ThemeChoice
 import org.mesh.android.core.ToSend
 import org.mesh.android.core.sharedOut
 import org.mesh.android.ui.LocalConfirmUser
@@ -68,15 +70,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Mesh has one light theme: keep dark bar icons even when the phone is
-        // in dark mode, or the clock and battery vanish on the light screens.
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-        )
+        enableEdgeToEdge()
         if (savedInstanceState == null) openFrom(intent)
         setContent {
-            MeshTheme {
+            val theme by app.appearance.theme.collectAsState()
+            val dark = when (theme) {
+                ThemeChoice.SYSTEM -> isSystemInDarkTheme()
+                ThemeChoice.LIGHT -> false
+                ThemeChoice.DARK -> true
+            }
+            // The bar icons follow Mesh's theme, not the phone's, or the clock
+            // and battery vanish when the two differ.
+            LaunchedEffect(dark) {
+                val bars = if (dark) SystemBarStyle.dark(Color.TRANSPARENT) else SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+            }
+            MeshTheme(dark) {
                 val startup by app.startup.collectAsState()
                 when (val s = startup) {
                     Startup.Loading -> SplashScreen()

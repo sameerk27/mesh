@@ -40,7 +40,9 @@ fun snippet(text: String, words: String, before: Int = 24): String {
     val at = line.indexOf(words.trim(), ignoreCase = true)
     if (at <= before) return line
     var from = at - before
-    if (line[from].isLowSurrogate()) from-- // not through the middle of an emoji
+    val space = line.indexOf(' ', from - 1)
+    if (space in 0 until at) from = space + 1 // a whole word first
+    else if (line[from].isLowSurrogate()) from-- // not through the middle of an emoji
     return "…" + line.substring(from)
 }
 

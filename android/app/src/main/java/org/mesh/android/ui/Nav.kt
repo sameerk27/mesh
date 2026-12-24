@@ -428,7 +428,7 @@ internal fun go(nav: NavHostController, route: String) {
 
 @Composable
 private fun Tab(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
-    val color = if (selected) Mesh.Teal else Mesh.Muted
+    val color = if (selected) Mesh.TealDark else Mesh.Muted
     Column(
         Modifier.widthIn(min = 64.dp).clip(RoundedCornerShape(14.dp))
             .selectable(selected = selected, role = Role.Tab, onClick = onClick),

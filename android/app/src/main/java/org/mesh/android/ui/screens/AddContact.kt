@@ -138,8 +138,8 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                     )
                 }
             })
-            TextButton(onClick = { paste = true }) { Text("Paste a code I was sent", color = Mesh.Teal, fontWeight = FontWeight.SemiBold) }
-            Notice(Mesh.AmberBg, Color(0xFF6A3605)) {
+            TextButton(onClick = { paste = true }) { Text("Paste a code I was sent", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+            Notice(Mesh.AmberBg, Mesh.AmberInk) {
                 Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
                 Text("Anyone with your code can message you, and you can block them later. Codes shared as text aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
             }

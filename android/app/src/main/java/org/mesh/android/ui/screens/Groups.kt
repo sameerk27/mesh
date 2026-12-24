@@ -692,7 +692,7 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
                 Avatar(-g.id, g.name, 80.dp)
                 Text(g.name, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 22.sp)
                 Text("${g.memberCount} members", fontSize = 14.sp, color = Mesh.Muted)
-                if (admin && joined) TextButton(onClick = { renaming = true }) { Text("Rename", color = Mesh.Teal) }
+                if (admin && joined) TextButton(onClick = { renaming = true }) { Text("Rename", color = Mesh.TealDark) }
             }
             if (g.outOfSync) OutOfSyncBanner()
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -703,7 +703,7 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
             HorizontalDivider(color = Mesh.Line)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("MEMBERS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp, modifier = Modifier.weight(1f))
-                if (admin && joined) TextButton(onClick = { nav.navigate(Routes.groupAdd(groupId)) }) { Text("Add members", color = Mesh.Teal) }
+                if (admin && joined) TextButton(onClick = { nav.navigate(Routes.groupAdd(groupId)) }) { Text("Add members", color = Mesh.TealDark) }
             }
             list.forEach { m ->
                 MemberRow(m, onClick = if (admin && joined && !m.isMe) ({ acting = m }) else null)

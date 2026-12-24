@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -44,14 +46,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
+import org.mesh.android.core.Appearance
 import org.mesh.android.core.MediaPrep
+import org.mesh.android.core.ThemeChoice
 import org.mesh.android.core.userMessage
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Push
@@ -234,6 +240,9 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             }
         }
 
+        Heading("APPEARANCE")
+        Card { ThemeSettings(app.appearance) }
+
         // ───── Screen 14: privacy and backup (P7) ─────
         Heading("PRIVACY")
         Card {
@@ -243,6 +252,31 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
         }
         Heading("BACKUP")
         Card { BackupSettings(repo) }
+    }
+}
+
+@Composable
+private fun ThemeSettings(appearance: Appearance) {
+    val now by appearance.theme.collectAsState()
+    Column(Modifier.padding(vertical = 6.dp)) {
+        ThemeChoice.entries.forEach { t ->
+            Row(
+                Modifier.fillMaxWidth().selectable(selected = t == now, role = Role.RadioButton) { appearance.choose(t) }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                RadioButton(selected = t == now, onClick = null)
+                Text(
+                    when (t) {
+                        ThemeChoice.SYSTEM -> "Like the phone"
+                        ThemeChoice.LIGHT -> "Light"
+                        ThemeChoice.DARK -> "Dark"
+                    },
+                    fontSize = 15.sp,
+                )
+            }
+        }
     }
 }
 
@@ -422,7 +456,7 @@ private fun Toggle(title: String, body: String, checked: Boolean, onChange: (Boo
         }
         Switch(
             checked = checked, onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
         )
     }
 }

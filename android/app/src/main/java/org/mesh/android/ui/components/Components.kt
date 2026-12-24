@@ -78,8 +78,8 @@ fun DarkSystemBars() {
         bars?.isAppearanceLightStatusBars = false
         bars?.isAppearanceLightNavigationBars = false
         onDispose {
-            bars?.isAppearanceLightStatusBars = true
-            bars?.isAppearanceLightNavigationBars = true
+            bars?.isAppearanceLightStatusBars = !Mesh.dark
+            bars?.isAppearanceLightNavigationBars = !Mesh.dark
         }
     }
 }
@@ -215,11 +215,13 @@ fun QrCode(text: String, modifier: Modifier = Modifier, description: String) {
             mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 0),
         )
     }
-    Canvas(modifier.background(Color.White).semantics { contentDescription = description }) {
+    // On a dark screen the code brings its own white edge: scanners need one.
+    val edge = if (Mesh.dark) Modifier.clip(RoundedCornerShape(12.dp)).background(Color.White).padding(14.dp) else Modifier.background(Color.White)
+    Canvas(modifier.then(edge).semantics { contentDescription = description }) {
         val n = matrix.width
         val cell = size.minDimension / n
         for (y in 0 until n) for (x in 0 until n) {
-            if (matrix[x, y]) drawRect(Mesh.Ink, Offset(x * cell, y * cell), Size(cell + 0.5f, cell + 0.5f))
+            if (matrix[x, y]) drawRect(Mesh.QrInk, Offset(x * cell, y * cell), Size(cell + 0.5f, cell + 0.5f))
         }
     }
 }

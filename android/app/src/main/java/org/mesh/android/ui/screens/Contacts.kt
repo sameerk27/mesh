@@ -95,13 +95,13 @@ fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Box(Modifier.size(36.dp).background(Mesh.AmberBadge, CircleShape), contentAlignment = Alignment.Center) {
-                        Text(r.displayName.take(1).uppercase(), color = Color(0xFF6A3605), fontWeight = FontWeight.Bold)
+                        Text(r.displayName.take(1).uppercase(), color = Mesh.AmberInk, fontWeight = FontWeight.Bold)
                     }
                     Column(Modifier.weight(1f)) {
-                        Text("Contact request", color = Color(0xFF6A3605), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                        Text("${r.displayName} · added you", color = Color(0xFF6A3605), fontSize = 13.sp)
+                        Text("Contact request", color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text("${r.displayName} · added you", color = Mesh.AmberInk, fontSize = 13.sp)
                     }
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Color(0xFF6A3605))
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Mesh.AmberInk)
                 }
             }
             if (contacts != null && all.isEmpty()) item {
@@ -116,7 +116,7 @@ fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
                         textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
-                        "Add a contact", color = Mesh.Teal, fontWeight = FontWeight.SemiBold,
+                        "Add a contact", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { nav.navigate(Routes.ADD) }.padding(12.dp),
                     )
                 }
@@ -217,7 +217,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     reveal -> Text(messagePreview(first), fontSize = 15.sp, color = Mesh.Ink)
                     else -> {
                         Text("Hidden until you accept. Opening it won't tell ${c.displayName} you've seen it.", fontSize = 15.sp, color = Mesh.Muted, lineHeight = 22.sp)
-                        TextButton(onClick = { reveal = true }) { Text("Show message", color = Mesh.Teal, fontWeight = FontWeight.SemiBold) }
+                        TextButton(onClick = { reveal = true }) { Text("Show message", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
                     }
                 }
             }

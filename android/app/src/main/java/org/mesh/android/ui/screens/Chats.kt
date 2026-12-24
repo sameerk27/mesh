@@ -461,7 +461,7 @@ private fun Empty(modifier: Modifier, onAdd: () -> Unit) {
             textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
         )
         Text(
-            "Add a contact", color = Mesh.Teal, fontWeight = FontWeight.SemiBold,
+            "Add a contact", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onAdd).padding(12.dp),
         )
     }
