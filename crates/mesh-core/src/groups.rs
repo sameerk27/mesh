@@ -547,6 +547,30 @@ impl<'a, 'c> Cx<'a, 'c> {
         Ok(())
     }
 
+    /// After a restore (§9) our groups may be behind: ask every member for
+    /// the commits since the backup, instead of finding out from the next
+    /// message. Asking also opens a new session with each of them.
+    pub(crate) fn ask_for_missed(&mut self) -> Result<()> {
+        let db = self.db;
+        let me = self.my_ik();
+        for g in db.groups()? {
+            if g.state != GroupState::Joined {
+                continue;
+            }
+            let (_, cur) = self.current(g.id)?;
+            for m in cur.members.iter().filter(|m| m.identity_key != me) {
+                let Some(to) = db.contact_by_identity(&key32(&m.identity_key, "identity_key")?)? else { continue };
+                if to.state == ContactState::Blocked {
+                    continue;
+                }
+                if let Err(e) = db.savepoint(|_| self.request_sync(&g, &to, g.epoch)) {
+                    tracing::info!(error = %e, group = g.id, "could not ask a member what we missed");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit(&mut self, g: GroupRef, mut changes: Vec<GroupChange>) -> Result<()> {
         let (row, cur) = self.current(g)?;
         if row.state != GroupState::Joined {

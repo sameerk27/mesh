@@ -869,7 +869,11 @@ A random key per file means the same photo sent twice produces different chunk I
 
   Restore checks the hash before opening anything, refuses KDF parameters above 1 GiB / 16 passes / 8 lanes, then re-keys the copy under the new device's Keystore-wrapped key. It runs only on a fresh install. It drops the old phone's push endpoint and marks every mailbox account for re-registration. Media chunks are left out unless the user asks for them.
 
-  **Restoring rolls the Olm sessions back** to when the backup was made. Messages received afterwards still decrypt, since the receiving chain moves forward. But a message sent before hearing from a contact again reuses a sending-chain position that contact has already seen, and the contact can't decrypt it. Backups are therefore for moving phones (restore once, on the new phone, and stop using the old one), not for keeping two devices in sync. This is listed for the external review (§11, weakness 6).
+  **Restoring rolls the Olm sessions back** to when the backup was made. Sending on them again would reuse message keys, so restore marks every session receive-only and makes every group's sender session (§5.5.5) start anew. When the core first opens it sends our card to every contact, which opens a new session with each, and asks the members of our groups for the commits since the backup (`GroupSync`, §5.5.3). Until that arrives, people go on writing on the old sessions: what they send there can be read only if the old phone hadn't moved the ratchet on after the backup. The weekly fallback key rotation, which commits to every group, waits a day, since a commit on an old state could undo newer ones.
+
+  What a restore can't bring back: messages and contacts from after the backup, and first messages from people who claimed a one-time key (§7.4) that the old phone uploaded after the backup. Backups are for moving to a new phone or replacing a lost one (restore once, and stop using the old phone), not for keeping two devices in sync. This is listed for the external review (§11, weakness 6).
+
+  **Automatic backups** (Settings) write the same file every day or week to a folder the user picks and keep the last few. The passphrase is stored for this, wrapped by a Keystore key of its own; whoever can read the app's memory or use its Keystore keys has the messages anyway, but the stored passphrase would also open copies of the file kept elsewhere.
 
 ---
 
@@ -942,7 +946,7 @@ From Android 14, every foreground service must declare a type. None of them fits
 3. Fallback-key first messages have weaker replay protection (§5.2).
 4. No post-quantum protection.
 5. The sealed-sender scheme and the rest of this design are **unreviewed**. Get an external review before calling this secure.
-6. A restored backup rolls Olm sessions back (§9). The first message to a contact after a restore may not decrypt until that contact writes first.
+6. A restored backup rolls Olm sessions back (§9). What people wrote on the old sessions after the backup may not decrypt; new sessions replace them as soon as the restored phone is online.
 7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
 8. Running a phone node publishes your home IP to its users, and a `friends`-scope node learns its users' IKs (§7.6.4, §7.6.8).
 9. Groups (§5.5): Megolm has no post-compromise security within a sender session; members apply a removal at different times; concurrent membership changes fork briefly before the deterministic rule settles them (§5.5.12).

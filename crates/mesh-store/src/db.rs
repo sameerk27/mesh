@@ -491,6 +491,13 @@ impl<'c> Db<'c> {
         Ok(self.conn.execute("UPDATE sessions SET receive_only = 1 WHERE receive_only = 0", [])?)
     }
 
+    /// Start a new sender session in every group before the next message.
+    /// Called after a restore, for the same reason; and members drop a
+    /// message index they have seen before.
+    pub fn retire_group_senders(&self) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE megolm_outbound SET rotate = 1", [])?)
+    }
+
     /// The same for one contact: what we send next opens a new session, with
     /// our card in it. Late messages on the old ones can still be read.
     pub fn retire_contact_sessions(&self, contact: ContactId) -> Result<()> {

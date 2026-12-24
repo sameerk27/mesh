@@ -89,9 +89,12 @@ pub enum Inbound {
 }
 
 /// What this app understands, for the `features` of our cards.
-const FEATURES: u32 = card_features::GROUPS | card_features::CHANGES;
+pub(crate) const FEATURES: u32 = card_features::GROUPS | card_features::CHANGES;
 /// Settings key: the `features` in the cards that people have from us.
-const FEATURES_SENT: &str = "features_sent";
+pub(crate) const FEATURES_SENT: &str = "features_sent";
+
+/// Settings key: this database came from a backup and nobody knows yet (§9).
+pub(crate) const RESTORED: &str = "restored";
 
 /// Settings key for the UnifiedPush endpoint.
 pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
@@ -734,9 +737,36 @@ impl Inner {
             Ok(())
         });
         self.tidy_changes(now);
+        if let Err(e) = self.settle_after_restore() {
+            tracing::warn!(error = %e, "could not tell people about the restored backup; will retry");
+        }
         if let Err(e) = self.rotate_fallback_key(false) {
             tracing::warn!(error = %e, "fallback key rotation failed; will retry");
         }
+    }
+
+    /// Once after a restore (§9). Until we write to them, people go on using
+    /// sessions that may have moved on since the backup, and that we then
+    /// can't read. So our card goes to every contact now, which opens a new
+    /// session with each, and the members of our groups are asked for the
+    /// changes we missed.
+    fn settle_after_restore(&self) -> Result<()> {
+        let mut events = Vec::new();
+        let mut st = self.lock();
+        let State { store, me, groups } = &mut *st;
+        let Some(me) = me.as_mut() else { return Ok(()) };
+        if store.db().setting(RESTORED)?.is_none() {
+            return Ok(());
+        }
+        store.write(|db| {
+            db.set_setting(RESTORED, None)?;
+            send_card_to_contacts(db, me)?;
+            Cx::new(db, me, groups, &mut events).ask_for_missed()
+        })?;
+        for e in events.drain(..) {
+            let _ = self.events.send(e);
+        }
+        Ok(())
     }
 
     /// §5.2: rotate our fallback key once it is a week old (or now, with
@@ -797,7 +827,7 @@ impl Inner {
 }
 
 /// Settings key: when our fallback key was last rotated (ms).
-const FALLBACK_ROTATED_AT: &str = "fallback_rotated_ms";
+pub(crate) const FALLBACK_ROTATED_AT: &str = "fallback_rotated_ms";
 /// §5.2: the fallback key rotates weekly.
 pub(crate) const FALLBACK_ROTATE_MS: u64 = 7 * 24 * 3600 * 1000;
 
