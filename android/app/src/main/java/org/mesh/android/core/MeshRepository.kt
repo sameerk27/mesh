@@ -5,6 +5,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.util.Log
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,14 @@ class MeshRepository(context: Context) : EventListener {
 
     private val _me = MutableStateFlow<MyIdentity?>(null)
 
+    private val _drafts = MutableStateFlow<Map<Long, String>>(emptyMap())
+    /** Text typed and not sent, by chat key ([groupKey] for groups). */
+    val drafts: StateFlow<Map<Long, String>> = _drafts.asStateFlow()
+
+    private val _mutedContacts = MutableStateFlow<Set<Long>>(emptySet())
+    /** Contacts whose messages don't notify; a group carries its own flag. */
+    val mutedContacts: StateFlow<Set<Long>> = _mutedContacts.asStateFlow()
+
     private val _uiVisible = MutableStateFlow(false)
     /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
     var uiVisible: Boolean
@@ -89,6 +98,7 @@ class MeshRepository(context: Context) : EventListener {
     }.also { c ->
         c.setTorDialing(settings.torDialing.value)
         _me.value = runCatching { c.me() }.getOrNull()
+        loadChatState(c)
     }
 
     val me: StateFlow<MyIdentity?> = _me.asStateFlow()
@@ -164,14 +174,15 @@ class MeshRepository(context: Context) : EventListener {
     /**
      * Send a text, also in the app's scope: while the core restarts this waits
      * for it, and leaving the chat meanwhile must not lose the message.
-     * [onFailed] gives the screen, if still there, its text back.
+     * If it fails the text is the chat's draft again, and [onFailed] gives it
+     * to the screen, if still there.
      */
-    fun sendTextInBackground(chat: Long, text: String, onFailed: () -> Unit) {
+    fun sendTextInBackground(chat: Long, text: String, replyTo: String?, onFailed: (String) -> Unit) {
         _sendErrors.update { it - chat }
         scope.launch {
             try {
                 io {
-                    if (chat < 0) sendGroupText(-chat, text) else sendText(chat, text)
+                    if (chat < 0) sendGroupText(-chat, text, replyTo) else sendText(chat, text, replyTo)
                     Unit
                 }
                 refresh()
@@ -179,10 +190,59 @@ class MeshRepository(context: Context) : EventListener {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "text send failed", e)
-                onFailed()
+                val draft = restoredDraft(text, _drafts.value[chat].orEmpty())
+                setDraft(chat, draft)
+                onFailed(draft)
                 _sendErrors.update { it + (chat to e.userMessage()) }
             }
         }
+    }
+
+    private fun loadChatState(c: MeshClient) {
+        runCatching { c.drafts().associate { it.chat to it.text } }
+            .onSuccess { _drafts.value = it }.onFailure { Log.w(TAG, "could not load drafts", it) }
+        runCatching { c.mutedContacts().toSet() }
+            .onSuccess { _mutedContacts.value = it }.onFailure { Log.w(TAG, "could not load mutes", it) }
+    }
+
+    private val draftWrites = ConcurrentHashMap<Long, Job>()
+
+    /**
+     * Keep what's typed in a chat, into the encrypted store once typing
+     * pauses. In the app's scope: leaving the chat right away must not lose it.
+     */
+    fun setDraft(chat: Long, text: String) {
+        _drafts.update { if (text.isBlank()) it - chat else it + (chat to text) }
+        val write = scope.launch {
+            delay(DRAFT_SAVE_MS)
+            try {
+                io { this.setDraft(chat, _drafts.value[chat].orEmpty()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "draft not saved", e)
+            }
+        }
+        draftWrites.put(chat, write)?.cancel()
+    }
+
+    /** The core deleted this chat, and its draft with it. */
+    fun chatDeleted(chat: Long) {
+        draftWrites.remove(chat)?.cancel()
+        _drafts.update { it - chat }
+    }
+
+    /** The core removed this contact and everything it kept about them. */
+    fun contactRemoved(contact: Long) {
+        chatDeleted(contact)
+        _mutedContacts.update { it - contact }
+        settings.forgetContact(contact)
+        notifier.clear(contact)
+    }
+
+    suspend fun muteContact(contact: Long, muted: Boolean) {
+        io { setContactMuted(contact, muted) }
+        _mutedContacts.update { if (muted) it + contact else it - contact }
     }
 
     fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
@@ -334,6 +394,7 @@ class MeshRepository(context: Context) : EventListener {
             input.use { i -> tmp.outputStream().use { i.copyTo(it) } }
             val me = client.restoreBackup(tmp.absolutePath, passphrase)
             _me.value = me
+            loadChatState(client)
             Wake.schedulePeriodic(app)
             Push.refresh(app) // this phone's own endpoint, if push is set up
             refresh()
@@ -583,12 +644,12 @@ class MeshRepository(context: Context) : EventListener {
                 val g = runCatching { client.group(group) }.getOrNull()
                 if (g != null && !g.muted) {
                     val who = message.senderName ?: "Someone"
-                    notifier.message(key, g.name, "$who: ${preview(message)}")
+                    notifier.message(key, g.name, "$who: ${messagePreview(message)}")
                 }
             }
-        } else if (!message.outgoing && !(uiVisible && openChat == message.contact)) {
+        } else if (!message.outgoing && !(uiVisible && openChat == message.contact) && message.contact !in _mutedContacts.value) {
             val name = runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
-            notifier.message(message.contact, name, preview(message))
+            notifier.message(message.contact, name, messagePreview(message))
         }
         refresh()
     }
@@ -616,16 +677,6 @@ class MeshRepository(context: Context) : EventListener {
 
     /** A contact's new card: their name or keys changed. */
     override fun onContactChanged(contact: Long) = guard("onContactChanged") { refresh() }
-
-    private fun preview(m: MessageItem): String {
-        m.text?.let { return it }
-        val mime = m.media?.mime.orEmpty()
-        return when {
-            mime.startsWith("image/") -> "Photo"
-            mime.startsWith("video/") -> "Video"
-            else -> "File"
-        }
-    }
 
     override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) = guard("onTransferProgress") {
         val finished = done >= total
@@ -665,6 +716,7 @@ class MeshRepository(context: Context) : EventListener {
         }
 
         private const val TAG = "Mesh"
+        private const val DRAFT_SAVE_MS = 500L
         private const val STARTING_WAIT_MS = 15_000L
         private const val START_RETRY_MIN_MS = 5_000L
         private const val START_RETRY_MAX_MS = 5 * 60_000L
@@ -676,6 +728,20 @@ class MeshRepository(context: Context) : EventListener {
  * [MeshRepository.pendingChat]: contacts are positive ids, groups negative.
  */
 fun groupKey(group: Long): Long = -group
+
+/** A message in one line: its text, or what kind of media it is. */
+fun messagePreview(m: MessageItem): String {
+    m.text?.let { return it }
+    val mime = m.media?.mime.orEmpty()
+    return when {
+        mime.startsWith("image/") -> "Photo"
+        mime.startsWith("video/") -> "Video"
+        else -> "File"
+    }
+}
+
+/** The input after [failed] couldn't be sent: keep what was [typed] meanwhile, too. */
+internal fun restoredDraft(failed: String, typed: String): String = if (typed.isBlank()) failed else "$failed\n$typed"
 
 /** The core is between sessions (see `STARTING` in mesh-ffi): retry shortly. */
 fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is starting")

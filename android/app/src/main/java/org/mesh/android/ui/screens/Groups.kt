@@ -54,6 +54,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
@@ -328,7 +331,10 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     val net by repo.net.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
     val transfers by repo.transfers.collectAsState()
-    var draft by remember { mutableStateOf("") }
+    var draft by remember(groupId) { mutableStateOf(repo.drafts.value[groupKey(groupId)].orEmpty()) }
+    var answering by remember(groupId) { mutableStateOf<MessageItem?>(null) }
+    var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
+    val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
@@ -365,12 +371,33 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     LoadOlderNearTop(window, listState)
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
 
+    fun edit(text: String) {
+        draft = text
+        repo.setDraft(groupKey(groupId), text)
+    }
+
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        draft = ""
-        repo.sendTextInBackground(groupKey(groupId), text) { draft = text }
+        val answered = answering
+        edit("")
+        answering = null
+        repo.sendTextInBackground(groupKey(groupId), text, answered?.id) {
+            draft = it
+            if (answering == null) answering = answered
+        }
     }
+
+    fun jumpTo(id: String) {
+        scope.launch {
+            if (scrollToMessage(window, listState, id, before = 0)) {
+                flashed = id
+                delay(FLASH_MS)
+                if (flashed == id) flashed = null
+            }
+        }
+    }
+    LaunchedEffect(answering) { if (answering != null) runCatching { focus.requestFocus() } }
 
     fun sendMedia(p: PendingMedia, original: Boolean) {
         pending = null
@@ -405,13 +432,14 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         HorizontalDivider(color = Mesh.Line)
         if (g?.outOfSync == true) OutOfSyncBanner()
 
+        val reversed = list.asReversed()
+        val held = remember(list) { list.associateBy { it.id } }
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
             state = listState,
             reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val reversed = list.asReversed()
             items(reversed.size, key = { reversed[it].id }) { i ->
                 val m = reversed[i]
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -427,6 +455,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     } else {
                         // The previous message by the same author needs no name above it.
                         val sameAuthor = older != null && !older.isSystem && !older.outgoing && older.contact == m.contact
+                        val quote = rememberQuote(repo, m, held, "")
                         Bubble(
                             m, "a member", transfers[m.id],
                             onOpen = { nav.navigate(Routes.groupMedia(groupId, m.id)) },
@@ -435,6 +464,10 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                             onInfo = if (m.outgoing) ({ info = m.id }) else null,
                             // "Send again" is in the info sheet: it can fail for some members only.
                             onDelete = { deleting = m },
+                            onReply = if (canSend) ({ answering = m }) else null,
+                            quote = quote,
+                            onQuote = quote?.id?.let { id -> { jumpTo(id) } },
+                            flash = flashed == m.id,
                         )
                     }
                 }
@@ -465,6 +498,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         deleting?.let { m ->
             DeleteMessageDialog("The other members keep theirs.", onDismiss = { deleting = null }, onDelete = {
                 deleting = null
+                if (answering?.id == m.id) answering = null
                 scope.launch {
                     runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
                 }
@@ -473,15 +507,17 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         info?.let { id -> ReceiptsDialog(repo, id) { info = null } }
 
         HorizontalDivider(color = Mesh.Line)
+        answering?.let { m -> ReplyBar(quoteOf(m, "")) { answering = null } }
         Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AttachButton(enabled = canSend && preparing == null) { pending = it; error = null }
+            // A photo can't answer a message yet, so don't look as if it would.
+            AttachButton(enabled = canSend && preparing == null && answering == null) { pending = it; error = null }
             TextField(
-                value = draft,
-                onValueChange = { draft = it; error = null },
+                value = if (g != null && !canSend) "" else draft,
+                onValueChange = { edit(it); error = null },
                 enabled = canSend,
                 placeholder = {
                     Text(
@@ -494,7 +530,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                         },
                     )
                 },
-                modifier = Modifier.weight(1f).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
+                modifier = Modifier.weight(1f).focusRequester(focus).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
                 shape = RoundedCornerShape(22.dp),
                 maxLines = 5,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -658,7 +694,10 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
-                    act { repo.io { deleteGroupChat(groupId) } }
+                    act {
+                        repo.io { deleteGroupChat(groupId) }
+                        repo.chatDeleted(groupKey(groupId))
+                    }
                 }) { Text("Delete", color = Mesh.Red) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },

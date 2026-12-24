@@ -32,6 +32,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -247,7 +248,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     confirmDelete = false
                     act {
                         repo.io { removeContact(id) }
-                        repo.notifier.clear(id)
+                        repo.contactRemoved(id)
                         repo.refresh()
                         nav.popBackStack()
                     }
@@ -325,6 +326,14 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Mesh.Muted)
                 }
                 HorizontalDivider(color = Mesh.LineSoft)
+                if (c.status == ContactStatus.ACCEPTED) {
+                    val muted = id in repo.mutedContacts.collectAsState().value
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Mute notifications", fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Switch(checked = muted, enabled = !working, onCheckedChange = { on -> act { repo.muteContact(id, on) } })
+                    }
+                    HorizontalDivider(color = Mesh.LineSoft)
+                }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
                     Text(
                         "Messages with ${c.displayName} are end-to-end encrypted. Community nodes only ever hold scrambled envelopes.",
@@ -406,7 +415,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     confirmRemove = false
                     act {
                         repo.io { removeContact(id) }
-                        repo.notifier.clear(id)
+                        repo.contactRemoved(id)
                         repo.refresh()
                         // Back to the list they were opened from.
                         if (!nav.popBackStack(Routes.CONTACTS, false)) nav.popBackStack(Routes.CHATS, false)
@@ -426,6 +435,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     confirmDelete = false
                     act {
                         repo.io { deleteChat(id) }
+                        repo.chatDeleted(id)
                         repo.refresh()
                         nav.popBackStack(Routes.CHATS, false)
                     }

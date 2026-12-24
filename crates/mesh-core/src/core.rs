@@ -1863,6 +1863,36 @@ impl MeshCore {
         })
     }
 
+    /// Keep what the user typed in a chat until it is sent; empty drops it.
+    /// `chat` is a contact, or a group's reference negated. This phone only.
+    pub fn set_draft(&self, chat: i64, text: &str) -> Result<()> {
+        self.inner.lock().store.write(|db| {
+            if chat < 0 {
+                db.group(-chat)?.ok_or(CoreError::NoSuchGroup)?;
+            } else {
+                db.contact(chat)?.ok_or(CoreError::NoSuchContact)?;
+            }
+            Ok::<_, CoreError>(db.set_draft(chat, Some(text))?)
+        })
+    }
+
+    /// Every draft, by chat as in [`MeshCore::set_draft`].
+    pub fn drafts(&self) -> Result<Vec<(i64, String)>> {
+        Ok(self.inner.lock().store.db().drafts()?)
+    }
+
+    /// Whether a contact's messages notify. This phone only; they aren't told.
+    pub fn set_contact_muted(&self, id: ContactId, muted: bool) -> Result<()> {
+        self.inner.lock().store.write(|db| {
+            db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
+            Ok::<_, CoreError>(db.set_contact_muted(id, muted)?)
+        })
+    }
+
+    pub fn muted_contacts(&self) -> Result<Vec<ContactId>> {
+        Ok(self.inner.lock().store.db().muted_contacts()?)
+    }
+
     /// Mark incoming messages up to `up_to` read and send a read receipt.
     pub fn mark_read(&self, contact: ContactId, up_to: MessageId) -> Result<()> {
         self.inner.lock().store.write(|db| {

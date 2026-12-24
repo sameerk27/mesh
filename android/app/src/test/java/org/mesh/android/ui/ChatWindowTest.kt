@@ -101,6 +101,29 @@ class ChatWindowTest {
     }
 
     @Test
+    fun aQuotedMessageIsLoadedIfTheChatHasIt() = runTest {
+        val store = Store(180)
+        val w = store.window()
+        w.reload()
+        assertTrue(w.loadUntil(message(100).id))
+        assertEquals("only as far as needed", (80 until 180).toList(), ids(w))
+        val calls = store.pageCalls
+        assertTrue(w.loadUntil(message(150).id))
+        assertEquals("already held", calls, store.pageCalls)
+        assertFalse(w.loadUntil(message(999).id))
+        assertEquals((0 until 180).toList(), ids(w))
+    }
+
+    @Test
+    fun aFailedLoadEndsTheSearch() = runTest {
+        val store = Store(180)
+        val w = store.window()
+        w.reload()
+        store.fail = true
+        assertFalse(w.loadUntil(message(1).id))
+    }
+
+    @Test
     fun aFailedLoadKeepsWhatIsShown() = runTest {
         val store = Store(60)
         val w = store.window()
@@ -125,6 +148,7 @@ class ChatWindowTest {
             isSystem = false,
             isMedia = false,
             media = null,
+            replyTo = null,
             sentAtMs = n.toULong(),
             receivedAtMs = null,
             status = MessageStatus.DELIVERED,

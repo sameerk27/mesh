@@ -90,6 +90,9 @@ class AppSettings(context: Context) {
 
     fun setHoldOfferAnswered(contact: Long) = prefs.edit().putBoolean(HOLD_OFFER + contact, true).apply()
 
+    /** The contact was removed; one added again may keep the same id. */
+    fun forgetContact(contact: Long) = prefs.edit().remove(HOLD_OFFER + contact).apply()
+
     fun setAlwaysOn(on: Boolean) {
         prefs.edit().putBoolean(ALWAYS_ON, on).apply()
         _alwaysOn.value = on

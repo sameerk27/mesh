@@ -1208,6 +1208,25 @@ impl MeshClient {
         self.core(|c| c.delete_group_chat(group)).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
+    /// Keep what's typed in a chat (a contact, or a group's id negated) until
+    /// it is sent; empty drops it. It stays in the encrypted store.
+    pub fn set_draft(&self, chat: i64, text: String) -> Result<()> {
+        self.core(|c| c.set_draft(chat, &text))
+    }
+
+    pub fn drafts(&self) -> Result<Vec<DraftItem>> {
+        self.core(|c| c.drafts()).map(|v| v.into_iter().map(|(chat, text)| DraftItem { chat, text }).collect())
+    }
+
+    /// Whether a contact's messages notify; on this phone only.
+    pub fn set_contact_muted(&self, id: i64, muted: bool) -> Result<()> {
+        self.core(|c| c.set_contact_muted(id, muted))
+    }
+
+    pub fn muted_contacts(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.muted_contacts())
+    }
+
     pub fn set_verified(&self, id: i64, verified: bool) -> Result<()> {
         self.core(|c| c.set_verified(id, verified))
     }
@@ -1307,13 +1326,15 @@ impl MeshClient {
     }
 
     /// Queue a text message; it goes out in the background.
-    pub fn send_text(&self, contact: i64, text: String) -> Result<MessageItem> {
+    /// `reply_to` is the message this one answers, if any.
+    pub fn send_text(&self, contact: i64, text: String, reply_to: Option<String>) -> Result<MessageItem> {
+        let reply_to = reply_to.as_deref().map(parse_message_id).transpose()?;
         let text = text.trim();
         if text.is_empty() {
             return Err(MeshError::invalid("message is empty"));
         }
         self.core(|c| {
-            let id = c.send_text(contact, text, None)?;
+            let id = c.send_text(contact, text, reply_to)?;
             c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
         })
     }
@@ -1477,13 +1498,14 @@ impl MeshClient {
             .map(|v| v.iter().map(MessageItem::from).collect())
     }
 
-    pub fn send_group_text(&self, group: i64, text: String) -> Result<MessageItem> {
+    pub fn send_group_text(&self, group: i64, text: String, reply_to: Option<String>) -> Result<MessageItem> {
+        let reply_to = reply_to.as_deref().map(parse_message_id).transpose()?;
         let text = text.trim();
         if text.is_empty() {
             return Err(MeshError::invalid("message is empty"));
         }
         self.core(|c| {
-            let id = c.send_group_text(group, text, None)?;
+            let id = c.send_group_text(group, text, reply_to)?;
             c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
         })
     }
@@ -1745,10 +1767,11 @@ mod tests {
             other => panic!("expected InvalidInput, got {other:?}"),
         }
 
-        let sent = a.send_text(bob.id, "hello".into()).unwrap();
+        let sent = a.send_text(bob.id, "hello".into(), None).unwrap();
+        assert_eq!(sent.reply_to, None);
         assert_eq!(sent.text.as_deref(), Some("hello"));
         assert!(sent.outgoing);
-        assert!(a.send_text(bob.id, "   ".into()).is_err());
+        assert!(a.send_text(bob.id, "   ".into(), None).is_err());
         let chats = a.chats().unwrap();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].last.as_ref().unwrap().id, sent.id);
@@ -1766,6 +1789,15 @@ mod tests {
         assert_eq!(a.thumbnail(pic.id.clone()).unwrap(), vec![1, 2]);
         assert_eq!(a.message(pic.id.clone()).unwrap(), pic);
         assert!(matches!(a.message("00".repeat(16)), Err(MeshError::NotFound { .. })));
+
+        let answer = a.send_text(bob.id, "see above".into(), Some(pic.id.clone())).unwrap();
+        assert_eq!(answer.reply_to, Some(pic.id.clone()));
+        assert_eq!(a.message(answer.id.clone()).unwrap().reply_to, Some(pic.id.clone()));
+        assert!(a.send_text(bob.id, "x".into(), Some("zz".into())).is_err());
+        a.set_contact_muted(bob.id, true).unwrap();
+        assert_eq!(a.muted_contacts().unwrap(), [bob.id]);
+        a.set_draft(bob.id, "later".into()).unwrap();
+        assert_eq!(a.drafts().unwrap(), [DraftItem { chat: bob.id, text: "later".into() }]);
 
         // Pages (P11-a) join up with the whole chat, and a cursor from
         // another chat is refused.
@@ -1849,11 +1881,15 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert!(members[0].is_me && members[0].role == MemberRole::Admin);
         // Nobody else is in it yet, so there is no one to send to.
-        assert!(a.send_group_text(g, "hi".into()).is_err());
-        assert!(a.send_group_text(g, "  ".into()).is_err());
+        assert!(a.send_group_text(g, "hi".into(), None).is_err());
+        assert!(a.send_group_text(g, "  ".into(), None).is_err());
         assert!(matches!(a.group(9999), Err(MeshError::NotFound { .. })));
         assert!(matches!(a.remove_group_member(g, "zz".into()), Err(MeshError::InvalidInput { .. })));
         assert!(a.contacts().unwrap().iter().all(|c| c.status != ContactStatus::GroupPeer));
+        a.set_draft(-g, "to all".into()).unwrap();
+        assert_eq!(a.drafts().unwrap(), [DraftItem { chat: -g, text: "to all".into() }]);
+        a.delete_group_chat(g).unwrap();
+        assert!(a.drafts().unwrap().is_empty());
         a.set_group_muted(g, true).unwrap();
         assert!(a.group(g).unwrap().muted);
         a.mark_group_read(g).unwrap();

@@ -750,10 +750,15 @@ async fn a_removed_contact_can_be_added_again() {
     let alice = Peer::mem(&net, "Alice");
     let bob = Peer::mem(&net, "Bob");
     let (bob_id, alice_id) = pair(&alice, &bob);
-    alice.core.send_text(bob_id, "hi", None).unwrap();
+    let hi = alice.core.send_text(bob_id, "hi", None).unwrap();
     until("hi", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
-    bob.core.send_text(alice_id, "hello", None).unwrap();
+    bob.core.send_text(alice_id, "hello", Some(hi)).unwrap();
     until("hello", 10, || texts(&alice.core, bob_id, false).len() == 1).await;
+    let hello = alice.core.messages(bob_id).unwrap().into_iter().find(|m| !m.outgoing).unwrap();
+    assert_eq!(hello.reply_to, Some(hi), "both sides know a message by the same id");
+    alice.core.set_draft(bob_id, "typing").unwrap();
+    alice.core.set_contact_muted(bob_id, true).unwrap();
+    assert_eq!(alice.core.muted_contacts().unwrap(), [bob_id]);
 
     alice.core.block_contact(bob_id).unwrap();
     assert!(matches!(alice.core.remove_contact(bob_id), Err(CoreError::ContactBlocked)), "that would undo the block");
@@ -763,6 +768,8 @@ async fn a_removed_contact_can_be_added_again() {
 
     assert!(!alice.core.remove_contact(bob_id).unwrap(), "we used no node of his");
     assert!(alice.core.contacts().unwrap().is_empty());
+    assert!(alice.core.drafts().unwrap().is_empty() && alice.core.muted_contacts().unwrap().is_empty());
+    assert!(matches!(alice.core.set_draft(bob_id, "late"), Err(CoreError::NoSuchContact)));
     assert!(matches!(alice.core.contact(bob_id), Err(CoreError::NoSuchContact)));
     assert!(matches!(alice.core.remove_contact(bob_id), Err(CoreError::NoSuchContact)));
     assert!(!alice.core.retired_locator_secrets().unwrap().is_empty(), "Bob's card no longer finds us");

@@ -236,6 +236,9 @@ pub struct MessageItem {
     pub is_system: bool,
     pub is_media: bool,
     pub media: Option<MediaItem>,
+    /// The message this one answers. The sender chose it: it may not exist
+    /// here, or be in another chat, which the app must not quote.
+    pub reply_to: Option<String>,
     pub sent_at_ms: u64,
     pub received_at_ms: Option<u64>,
     pub status: MessageStatus,
@@ -278,6 +281,7 @@ impl From<&MessageView> for MessageItem {
             is_system: matches!(m.body, MessageBody::System(_)),
             is_media: media.is_some(),
             media,
+            reply_to: m.reply_to.map(|r| hex(&r)),
             sent_at_ms: m.sent_at_ms,
             received_at_ms: m.received_at_ms,
             status: m.status.into(),
@@ -399,6 +403,14 @@ pub struct MemberReceipt {
     pub contact: i64,
     pub display_name: String,
     pub status: MessageStatus,
+}
+
+/// Text typed in a chat and not sent yet.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DraftItem {
+    /// A contact, or a group's id negated.
+    pub chat: i64,
+    pub text: String,
 }
 
 /// One row of the chats list (screen 2).

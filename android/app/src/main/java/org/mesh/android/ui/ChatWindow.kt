@@ -70,6 +70,17 @@ class ChatWindow(
             .onFailure { Log.w("ChatWindow", "older page failed", it) }
     }
 
+    /** Load older pages until message [id] is held; false if it isn't in the chat. */
+    suspend fun loadUntil(id: String): Boolean {
+        while (messages.none { it.id == id }) {
+            val oldest = messages.firstOrNull()?.id
+            if (!hasOlder || messages.size >= WINDOW) return false
+            loadOlder()
+            if (messages.firstOrNull()?.id == oldest) return false // the load failed
+        }
+        return true
+    }
+
     companion object {
         const val PAGE = 50
         /** The most a window holds; a reload past it keeps the newest. */

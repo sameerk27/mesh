@@ -1,0 +1,82 @@
+package org.mesh.android.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.mesh.android.core.restoredDraft
+import org.mesh.android.ui.screens.MISSING_QUOTE
+import org.mesh.android.ui.screens.Quote
+import org.mesh.android.ui.screens.findLinks
+import org.mesh.android.ui.screens.quoteFor
+import org.mesh.ffi.MessageItem
+import org.mesh.ffi.MessageStatus
+
+/** Links, quotes and drafts in a chat: the parts that need no screen. */
+class ChatBasicsTest {
+    /** What is underlined in [text], and what it opens. */
+    private fun links(text: String) = findLinks(text).map { text.substring(it.start, it.end) to it.url }
+
+    @Test
+    fun addressesAreFoundWithoutThePunctuationAroundThem() {
+        assertEquals(
+            listOf("https://example.org/a?b=c#d" to "https://example.org/a?b=c#d"),
+            links("Look: https://example.org/a?b=c#d, it's good."),
+        )
+        assertEquals(listOf("http://a.org/x" to "http://a.org/x"), links("(see http://a.org/x)."))
+        assertEquals(listOf("https://a.org/x_(y)" to "https://a.org/x_(y)"), links("https://a.org/x_(y)"))
+        assertEquals(listOf("www.example.org" to "https://www.example.org"), links("www.example.org!"))
+        assertEquals("Android only knows lowercase schemes", "https://A.org/B", links("HTTPS://A.org/B").single().second)
+        assertEquals(2, links("https://a.org\nhttps://b.org").size)
+    }
+
+    @Test
+    fun otherTextIsNoLink() {
+        for (text in listOf("ok.so what", "https://", "http://...", "www.what", "www.", "javascript:alert(1)", "xhttps://a.org", "")) {
+            assertTrue(text, links(text).isEmpty())
+        }
+        // An invisible character ends the address: it could disguise the rest.
+        assertEquals("https://a.org", links("https://a.org\u202Egro.b").single().second)
+        // Someone's idea of a joke must not hang the chat.
+        assertEquals("https://a.org", links("https://a.org" + ")".repeat(60_000)).single().second)
+    }
+
+    @Test
+    fun aQuoteNamesWhoSaidIt() {
+        val reply = message("r", contact = 1)
+        assertEquals(Quote("o", "Bob", "text of o"), quoteFor(reply, message("o", contact = 1), "Bob"))
+        assertEquals(Quote("o", "You", "text of o"), quoteFor(reply, message("o", contact = 1, outgoing = true), "Bob"))
+        val inGroup = message("r", contact = 1, group = 5)
+        assertEquals("Carol", quoteFor(inGroup, message("o", contact = 2, group = 5, sender = "Carol"), "").author)
+    }
+
+    @Test
+    fun aReplyCannotQuoteAnotherChat() {
+        val reply = message("r", contact = 1)
+        assertEquals(MISSING_QUOTE, quoteFor(reply, null, "Bob"))
+        assertEquals(MISSING_QUOTE, quoteFor(reply, message("o", contact = 2), "Bob"))
+        assertEquals(MISSING_QUOTE, quoteFor(reply, message("o", contact = 1, group = 5), "Bob"))
+        assertEquals(MISSING_QUOTE, quoteFor(message("r", contact = 1, group = 6), message("o", contact = 1, group = 5), ""))
+    }
+
+    @Test
+    fun textThatCouldNotBeSentComesBack() {
+        assertEquals("hello", restoredDraft("hello", ""))
+        assertEquals("hello\nnext", restoredDraft("hello", "next"))
+    }
+
+    private fun message(id: String, contact: Long, outgoing: Boolean = false, group: Long? = null, sender: String? = null) = MessageItem(
+        id = id,
+        contact = contact,
+        outgoing = outgoing,
+        text = "text of $id",
+        group = group,
+        senderName = sender,
+        isSystem = false,
+        isMedia = false,
+        media = null,
+        replyTo = null,
+        sentAtMs = 1u,
+        receivedAtMs = null,
+        status = MessageStatus.DELIVERED,
+    )
+}

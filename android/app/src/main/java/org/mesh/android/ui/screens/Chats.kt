@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.GroupAdd
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -43,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.groupKey
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.go
 import org.mesh.android.ui.components.Avatar
@@ -64,6 +66,8 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     val requests by rememberLoad(repo) { contacts().count { it.status == org.mesh.ffi.ContactStatus.REQUEST } }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
+    val drafts by repo.drafts.collectAsState()
+    val muted by repo.mutedContacts.collectAsState()
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -108,8 +112,8 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                 LazyColumn(Modifier.weight(1f)) {
                     items(list, key = { it.key }) { e ->
                         when (e) {
-                            is ChatEntry.Direct -> ChatRow(e.s) { nav.navigate(Routes.chat(e.s.contact.id)) }
-                            is ChatEntry.Group -> GroupChatRow(e.g) {
+                            is ChatEntry.Direct -> ChatRow(e.s, drafts[e.s.contact.id], e.s.contact.id in muted) { nav.navigate(Routes.chat(e.s.contact.id)) }
+                            is ChatEntry.Group -> GroupChatRow(e.g, drafts[groupKey(e.g.id)].takeIf { _ -> e.g.status == GroupStatus.JOINED }) {
                                 nav.navigate(if (e.g.status == GroupStatus.INVITED) Routes.groupInvite(e.g.id) else Routes.group(e.g.id))
                             }
                         }
@@ -187,7 +191,7 @@ fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ChatRow(s: ChatSummary, onClick: () -> Unit) {
+private fun ChatRow(s: ChatSummary, draft: String?, muted: Boolean, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -215,15 +219,31 @@ private fun ChatRow(s: ChatSummary, onClick: () -> Unit) {
                         else -> "You: $body"
                     }
                 } ?: if (s.contact.verified) "Verified · say hello" else "Say hello"
-                Text(preview, fontSize = 14.sp, color = Mesh.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (s.unread > 0u) {
-                    Box(
-                        Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp).background(Mesh.Teal, CircleShape).padding(horizontal = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) { Text("${s.unread}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                }
+                ChatPreview(draft, preview, Modifier.weight(1f))
+                ChatBadges(s.unread, muted)
             }
         }
+    }
+}
+
+/** Under a chat's name: the unsent draft, or else the last message. */
+@Composable
+private fun ChatPreview(draft: String?, last: String, modifier: Modifier) {
+    Text(
+        if (draft != null) "Draft: $draft" else last, fontSize = 14.sp, color = if (draft != null) Mesh.TealDark else Mesh.Muted,
+        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = modifier,
+    )
+}
+
+/** A muted chat still counts its unread messages, but quietly. */
+@Composable
+private fun ChatBadges(unread: UInt, muted: Boolean) {
+    if (muted) Icon(Icons.Outlined.NotificationsOff, contentDescription = "Muted", tint = Mesh.Muted, modifier = Modifier.size(16.dp))
+    if (unread > 0u) {
+        Box(
+            Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp).background(if (muted) Mesh.Muted2 else Mesh.Teal, CircleShape).padding(horizontal = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text("$unread", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
     }
 }
 
@@ -244,7 +264,7 @@ private sealed class ChatEntry {
 }
 
 @Composable
-private fun GroupChatRow(g: GroupItem, onClick: () -> Unit) {
+private fun GroupChatRow(g: GroupItem, draft: String?, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -279,13 +299,8 @@ private fun GroupChatRow(g: GroupItem, onClick: () -> Unit) {
                         }
                     } ?: "${g.memberCount} members · say hello"
                 }
-                Text(preview, fontSize = 14.sp, color = Mesh.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (g.unread > 0u && !g.muted) {
-                    Box(
-                        Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp).background(Mesh.Teal, CircleShape).padding(horizontal = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) { Text("${g.unread}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                }
+                ChatPreview(draft, preview, Modifier.weight(1f))
+                ChatBadges(g.unread, g.muted)
             }
         }
     }

@@ -11,6 +11,10 @@ use crate::{Result, StoreError};
 /// phone that tried an experimental build out of every older one.
 const NODE_MORE_ADDRS: &str = "node_more_addrs.";
 const NODE_FROM: &str = "node_from.";
+/// What the user typed in a chat and hasn't sent, by chat (see [`Db::set_draft`]).
+const DRAFT: &str = "draft.";
+/// Contacts whose messages don't notify.
+const MUTED: &str = "muted.";
 /// Setting: the highest contact id a removed contact had.
 const LAST_CONTACT_ID: &str = "last_contact_id";
 
@@ -303,6 +307,7 @@ impl<'c> Db<'c> {
     pub fn remove_contact(&self, id: ContactId) -> Result<()> {
         let Some(c) = self.contact(id)? else { return Ok(()) };
         self.delete_conversation(id)?;
+        self.set_contact_muted(id, false)?;
         // Whoever removes them also decides about the nodes we have from them;
         // any left is nobody's.
         self.conn.execute(
@@ -671,11 +676,13 @@ impl<'c> Db<'c> {
     /// Delete a whole 1:1 conversation on this phone, as [`Db::delete_message`]
     /// does for one. The contact stays. Returns how many messages went.
     pub fn delete_conversation(&self, contact: ContactId) -> Result<usize> {
+        self.set_draft(contact, None)?;
         self.delete_where("contact_id = ?1 AND group_ref IS NULL", contact)
     }
 
     /// [`Db::delete_conversation`] for a group; the group itself stays.
     pub fn delete_group_conversation(&self, group: GroupRef) -> Result<usize> {
+        self.set_draft(-group, None)?;
         self.delete_where("group_ref = ?1", group)
     }
 
@@ -1304,6 +1311,41 @@ impl<'c> Db<'c> {
     pub fn reregister_all(&self) -> Result<()> {
         self.conn.execute("UPDATE mailbox_accounts SET registered = 0", [])?;
         Ok(())
+    }
+
+    // ───────────── drafts and mutes ─────────────
+
+    /// Keep the text typed in a chat until it is sent; `None` or empty drops
+    /// it. `chat` is a contact, or a group's reference negated.
+    pub fn set_draft(&self, chat: i64, text: Option<&str>) -> Result<()> {
+        self.set_setting(&format!("{DRAFT}{chat}"), text.filter(|t| !t.is_empty()))
+    }
+
+    /// Every draft, by chat as in [`Db::set_draft`].
+    pub fn drafts(&self) -> Result<Vec<(i64, String)>> {
+        self.settings_by_chat(DRAFT)
+    }
+
+    pub fn set_contact_muted(&self, id: ContactId, muted: bool) -> Result<()> {
+        self.set_setting(&format!("{MUTED}{id}"), muted.then_some("1"))
+    }
+
+    pub fn muted_contacts(&self) -> Result<Vec<ContactId>> {
+        Ok(self.settings_by_chat(MUTED)?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The settings named `prefix` and a chat's number.
+    fn settings_by_chat(&self, prefix: &str) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            if let Some(chat) = key.strip_prefix(prefix).and_then(|n| n.parse().ok()) {
+                out.push((chat, value));
+            }
+        }
+        Ok(out)
     }
 
     // ───────────── settings ─────────────
@@ -1969,6 +2011,29 @@ mod tests {
         db.remove_node(n).unwrap();
         assert!(db.nodes().unwrap().is_empty());
         assert!(db.inboxes().unwrap().is_empty(), "inboxes go with their node");
+    }
+
+    #[test]
+    fn drafts_and_mutes_are_kept_by_chat() {
+        let s = store();
+        let db = s.db();
+        assert!(db.drafts().unwrap().is_empty());
+        db.set_draft(7, Some("half a thou")).unwrap();
+        db.set_draft(7, Some("half a thought")).unwrap();
+        // A group with the same number is another chat.
+        db.set_draft(-7, Some("to all")).unwrap();
+        let mut drafts = db.drafts().unwrap();
+        drafts.sort();
+        assert_eq!(drafts, [(-7, "to all".to_owned()), (7, "half a thought".to_owned())]);
+        db.delete_conversation(7).unwrap();
+        assert_eq!(db.drafts().unwrap(), [(-7, "to all".to_owned())]);
+        db.set_draft(-7, Some("")).unwrap();
+        assert!(db.drafts().unwrap().is_empty());
+
+        db.set_contact_muted(3, true).unwrap();
+        db.set_contact_muted(4, true).unwrap();
+        db.set_contact_muted(3, false).unwrap();
+        assert_eq!(db.muted_contacts().unwrap(), [4]);
     }
 
     #[test]

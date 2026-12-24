@@ -1,5 +1,6 @@
 package org.mesh.android.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -54,10 +55,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
@@ -88,6 +96,9 @@ import org.mesh.ffi.MessageStatus
 /** Say that messages are still waiting once the oldest did for this long. */
 private const val QUEUED_SLOW_MS = 30_000L
 
+/** How long the message a tapped quote led to stands out. */
+internal const val FLASH_MS = 1_500L
+
 /** The banner over messages that haven't gone out: what they wait for (P13-b). */
 internal fun waitingLine(net: NetKind, connected: Boolean, name: String, queued: Int): String {
     val messages = "$queued message${if (queued == 1) "" else "s"}"
@@ -116,7 +127,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     var takingOffer by remember { mutableStateOf(false) }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
-    var draft by remember { mutableStateOf("") }
+    var draft by remember(contactId) { mutableStateOf(repo.drafts.value[contactId].orEmpty()) }
+    var answering by remember(contactId) { mutableStateOf<MessageItem?>(null) }
+    var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
+    val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingMedia?>(null) }
@@ -164,12 +178,33 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         repo.sendMediaInBackground(contactId, p.uri, p.kind, original)
     }
 
+    fun edit(text: String) {
+        draft = text
+        repo.setDraft(contactId, text)
+    }
+
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        draft = ""
-        repo.sendTextInBackground(contactId, text) { draft = text }
+        val answered = answering
+        edit("")
+        answering = null
+        repo.sendTextInBackground(contactId, text, answered?.id) {
+            draft = it
+            if (answering == null) answering = answered
+        }
     }
+
+    fun jumpTo(id: String) {
+        scope.launch {
+            if (scrollToMessage(window, listState, id, before = if (window.messages.any { it.outgoing && it.status == MessageStatus.QUEUED }) 1 else 0)) {
+                flashed = id
+                delay(FLASH_MS)
+                if (flashed == id) flashed = null
+            }
+        }
+    }
+    LaunchedEffect(answering) { if (answering != null) runCatching { focus.requestFocus() } }
 
     Column(Modifier.fillMaxSize().imePadding()) {
         // Header
@@ -194,6 +229,13 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Safety number") }, onClick = { menu = false; nav.navigate(Routes.safety(contactId)) })
+                    if (c?.status == ContactStatus.ACCEPTED) {
+                        val muted = contactId in repo.mutedContacts.collectAsState().value
+                        DropdownMenuItem(text = { Text(if (muted) "Unmute notifications" else "Mute notifications") }, onClick = {
+                            menu = false
+                            scope.launch { runCatching { repo.muteContact(contactId, !muted) }.onFailure { error = it.userMessage() } }
+                        })
+                    }
                     DropdownMenuItem(text = { Text("Contact info") }, onClick = { menu = false; nav.navigate(Routes.contact(contactId)) })
                 }
             }
@@ -254,6 +296,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             }
         }
 
+        val reversed = list.asReversed()
+        val held = remember(list) { list.associateBy { it.id } }
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
             state = listState,
@@ -269,7 +313,6 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     )
                 }
             }
-            val reversed = list.asReversed()
             items(reversed.size, key = { reversed[it].id }) { i ->
                 val m = reversed[i]
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -280,6 +323,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                             textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         )
                     }
+                    val quote = rememberQuote(repo, m, held, c?.displayName ?: "")
                     Bubble(
                         m, c?.displayName ?: "", transfers[m.id],
                         onOpen = { nav.navigate(Routes.media(contactId, m.id)) },
@@ -290,6 +334,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                             }
                         }) else null,
                         onDelete = { deleting = m },
+                        onReply = if (c?.status == ContactStatus.ACCEPTED) ({ answering = m }) else null,
+                        quote = quote,
+                        onQuote = quote?.id?.let { id -> { jumpTo(id) } },
+                        flash = flashed == m.id,
                     )
                 }
             }
@@ -330,25 +378,28 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         deleting?.let { m ->
             DeleteMessageDialog("${c?.displayName ?: "They"} keeps their copy.", onDismiss = { deleting = null }, onDelete = {
                 deleting = null
+                if (answering?.id == m.id) answering = null
                 scope.launch {
                     runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
                 }
             })
         }
         HorizontalDivider(color = Mesh.Line)
+        answering?.let { m -> ReplyBar(quoteOf(m, c?.displayName ?: "")) { answering = null } }
         Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val blocked = c?.status == org.mesh.ffi.ContactStatus.BLOCKED
-            AttachButton(enabled = !blocked && preparing == null) { pending = it; error = null }
+            // A photo can't answer a message yet, so don't look as if it would.
+            AttachButton(enabled = !blocked && preparing == null && answering == null) { pending = it; error = null }
             TextField(
-                value = draft,
-                onValueChange = { draft = it; error = null },
+                value = if (blocked) "" else draft,
+                onValueChange = { edit(it); error = null },
                 enabled = !blocked,
                 placeholder = { Text(if (blocked) "You blocked this contact" else if (offline) "Message (sends when online)" else "Message") },
-                modifier = Modifier.weight(1f).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
+                modifier = Modifier.weight(1f).focusRequester(focus).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
                 shape = RoundedCornerShape(22.dp),
                 maxLines = 5,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -388,6 +439,7 @@ private fun Subtitle(c: ContactItem?, path: DeliveryPath?) {
 /**
  * One message bubble. In a group, [sender] names the author of an incoming
  * message and [onInfo] opens the per-member status sheet of our own.
+ * [quote] is the message it answers; [flash] sets it off after a jump to it.
  */
 @OptIn(ExperimentalFoundationApi::class) // combinedClickable, on older foundation versions
 @Composable
@@ -401,6 +453,10 @@ internal fun Bubble(
     onInfo: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
+    onReply: (() -> Unit)? = null,
+    quote: Quote? = null,
+    onQuote: (() -> Unit)? = null,
+    flash: Boolean = false,
 ) {
     val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
@@ -410,8 +466,16 @@ internal fun Bubble(
     @Suppress("DEPRECATION") // LocalClipboard is suspend-only; setText is all this needs
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val text = m.text?.takeIf { m.media == null }
-    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null)
-    Box(Modifier.fillMaxWidth()) {
+    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null)
+    val links = remember(text) { text?.let(::findLinks).orEmpty() }
+    val uris = LocalUriHandler.current
+    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    fun openLink(link: Link) {
+        runCatching { uris.openUri(link.url) }
+            .onFailure { Toast.makeText(context, "No app here can open this link", Toast.LENGTH_SHORT).show() }
+    }
+    Box(Modifier.fillMaxWidth().then(if (flash) Modifier.clip(RoundedCornerShape(18.dp)).background(Mesh.TealTint) else Modifier)) {
     Column(
         Modifier.fillMaxWidth().combinedClickable(
             enabled = onInfo != null || hasMenu,
@@ -443,8 +507,16 @@ internal fun Bubble(
                 .then(if (border != null) Modifier.border(border, shape) else Modifier)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
+            if (quote != null) {
+                QuoteBox(quote, if (m.outgoing && !queued) Color.White else Mesh.TealDark, fg, Modifier.padding(bottom = 6.dp), onQuote)
+            }
             if (m.media != null) {
                 MediaContent(m, progress, fg, onOpen, onDownload)
+            } else if (links.isNotEmpty()) {
+                LinkedText(
+                    m.text ?: "", links, fg, ::openLink, onTap = onInfo,
+                    onLongPress = if (hasMenu) ({ haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }) else null,
+                )
             } else {
                 Text(m.text ?: "", color = fg, fontSize = 15.sp, lineHeight = 21.sp)
             }
@@ -480,6 +552,16 @@ internal fun Bubble(
         }
     }
     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        if (onReply != null) {
+            DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; onReply() })
+        }
+        // Also the way to a link with a screen reader, which sees the bubble as one.
+        links.distinctBy { it.url }.take(3).forEach { link ->
+            DropdownMenuItem(
+                text = { Text("Open ${link.url.substringAfter("://")}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                onClick = { menu = false; openLink(link) },
+            )
+        }
         if (text != null) {
             DropdownMenuItem(text = { Text("Copy") }, onClick = {
                 menu = false
