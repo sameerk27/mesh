@@ -1,5 +1,7 @@
 # P12 · Nodes that just work
 
+> **2026-12-25:** no project servers, so default nodes (P12-a, D22) will not ship. Tor takes their place: see [P13_PLAN.md](P13_PLAN.md).
+
 Goal, as asked: install the app and it **works over the internet on Wi-Fi or mobile data, with no setup**. Adding a contact **shows which nodes they offer**, and you choose whether to use them. Read against `master` at `e071d9c` and PROTOCOL.md v0.1.
 Sizes as in [BUILD_PLAN.md](BUILD_PLAN.md): S = 1–2 days, M = 3–5 days, L = 1–2 weeks (one developer).
 
