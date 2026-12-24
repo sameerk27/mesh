@@ -86,11 +86,9 @@ async fn arrives(what: &str, text: &str, rx: &mut Receiver<Event>) {
 async fn two_phones_and_no_node() {
     let dir = tempfile::tempdir().unwrap();
     let home = |name: &str| dir.path().join(name);
-    let (alice, bob, carol) = tokio::join!(
-        new_phone(&home("alice"), "Alice"),
-        new_phone(&home("bob"), "Bob"),
-        new_phone(&home("carol"), "Carol"),
-    );
+    let alice = new_phone(&home("alice"), "Alice").await;
+    let bob = new_phone(&home("bob"), "Bob").await;
+    let carol = new_phone(&home("carol"), "Carol").await;
     tokio::join!(reachable("Alice", &alice), reachable("Bob", &bob), reachable("Carol", &carol));
 
     let code = |a: &Agent| a.core().my_contact_card_qr().expect("a code without any node");

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use mesh_net::{NetConfig, NetEvent, ONION_NAME, TorConfig, TorState, is_onion, spawn};
-use mesh_proto::{Envelope, MsgAck};
+use mesh_proto::{MailboxRequest, MailboxResponse};
 use tokio::time::{sleep, timeout};
 
 /// For one step. Most take a minute or two; a bad circuit, far more.
@@ -42,8 +42,8 @@ async fn reaches_a_helper_through_its_onion_address() {
     let (host, mut events) = spawn(&[51; 32], helper(&dir)).unwrap();
     let answering = tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
-            if let NetEvent::Envelope { reply, .. } = ev {
-                reply.send(MsgAck::default());
+            if let NetEvent::Mailbox { reply, .. } = ev {
+                reply.send(MailboxResponse::default());
             }
         }
     });
@@ -81,7 +81,7 @@ async fn reaches_a_helper_through_its_onion_address() {
 
     let conns = phone.connections(host.peer_id()).await.unwrap();
     assert!(conns.iter().any(|c| is_onion(&c.remote) && !c.relayed), "{conns:?}");
-    timeout(PATIENCE, phone.send_envelope(host.peer_id(), Vec::new(), Envelope::default()))
+    timeout(PATIENCE, phone.mailbox(host.peer_id(), Vec::new(), MailboxRequest::default()))
         .await
         .expect("no answer through Tor")
         .unwrap();
