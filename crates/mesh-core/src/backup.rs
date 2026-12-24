@@ -291,7 +291,7 @@ mod tests {
         }
         let net = FakeNet::new(7, Faults::default());
         let dir = tempfile::tempdir().unwrap();
-        let (alice, alice_pump) = online(&net, Store::open(&dir.path().join("a.db"), &[1; 32]).unwrap(), "Alice", None);
+        let (alice, alice_pump) = online(&net, Store::open(dir.path().join("a.db"), &[1; 32]).unwrap(), "Alice", None);
         let (bob, bob_pump) = online(&net, Store::open_in_memory(&[2; 32]).unwrap(), "Bob", None);
         let to_bob = alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
         let to_alice = bob.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
