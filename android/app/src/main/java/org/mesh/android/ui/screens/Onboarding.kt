@@ -108,7 +108,7 @@ fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit, onUseAsNode: () -
             listOf(
                 "Messages are end-to-end encrypted, even while they wait for an offline phone.",
                 "Add people by scanning their QR code in person.",
-                "Community-run nodes help phones find each other. They only see scrambled data.",
+                "Your phones talk to each other directly or through Tor, with no Mesh server in between.",
             ).forEach { Point(it) }
         }
         error?.let { Text(it, color = Mesh.Red, style = MaterialTheme.typography.bodySmall) }

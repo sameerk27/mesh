@@ -104,7 +104,11 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                     when {
                         r == null -> CircularProgressIndicator(color = Mesh.Teal)
                         r.isSuccess -> QrCode(r.getOrThrow(), Modifier.size(232.dp), "Your contact QR code")
-                        else -> NoCard(r.exceptionOrNull()!!, hasTor && !torDialing, onScan = { nav.navigate(Routes.scan(ScanMode.CONTACT)) }) { nav.navigate(Routes.NETWORK) }
+                        else -> NoCard(
+                            r.exceptionOrNull()!!, hasTor = hasTor, torOff = hasTor && !torDialing,
+                            onScan = { nav.navigate(Routes.scan(ScanMode.CONTACT)) },
+                            onSettings = { nav.navigate(Routes.SETTINGS) },
+                        )
                     }
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -125,7 +129,7 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                 Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
                 Text("  Scan their code", style = MaterialTheme.typography.labelLarge)
             }
-            // Without a card (no node yet, or still loading) there is nothing to share.
+            // Without a card (no address yet, or still loading) there is nothing to share.
             SecondaryButton("Share as text instead", enabled = card?.isSuccess == true, onClick = {
                 card?.getOrNull()?.let {
                     repo.lock.leavingOnPurpose()
@@ -157,21 +161,21 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
 private const val CARD_TRIES = 6
 
 @Composable
-private fun NoCard(e: Throwable, torOff: Boolean, onScan: () -> Unit, onAddNode: () -> Unit) {
+private fun NoCard(e: Throwable, hasTor: Boolean, torOff: Boolean, onScan: () -> Unit, onSettings: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (e is MeshException.NoNode) {
-            // P12-e: no dead end. Scanning a friend who has a node takes it
-            // (P12-c, D23), and then this code works.
+            // P12-e: no dead end. The code appears by itself once Tor has
+            // started; a friend's code can be scanned meanwhile.
             Text(
-                if (torOff) {
-                    "Your code needs a way to reach this phone. Turn on \u201cUse Tor when needed\u201d in Settings, or scan a friend who has a node."
-                } else {
-                    "Your code needs a node. Scan a friend's code first: if they have a node, you can use it."
+                when {
+                    torOff -> "Your code needs a way to reach this phone. Turn on \u201cUse Tor when needed\u201d in Settings."
+                    hasTor -> "Your code isn't ready: Tor hasn't started on this phone yet. You can scan a friend's code meanwhile."
+                    else -> "Your code isn't ready yet. Scan a friend's code first."
                 },
                 textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp, lineHeight = 20.sp,
             )
-            PrimaryButton("Scan a friend's code", onScan, height = 44.dp)
-            TextButton(onClick = onAddNode) { Text("Or add a node", color = Mesh.TealDark) }
+            if (torOff) PrimaryButton("Open Settings", onSettings, height = 44.dp)
+            else PrimaryButton("Scan a friend's code", onScan, height = 44.dp)
         } else {
             Text(e.userMessage(), textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp)
         }

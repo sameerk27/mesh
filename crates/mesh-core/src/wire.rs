@@ -127,6 +127,9 @@ struct Shared {
     paths: Mutex<HashMap<[u8; 32], Path>>,
     unreachable: Failures,
     onion_unreachable: Failures,
+    /// Counts [`NetTransport::clear_cache`]: a dial that began on the network
+    /// before says nothing about this one.
+    network: AtomicUsize,
     /// How many [`TorSend`]s there are.
     tor_sends: AtomicUsize,
 }
@@ -151,6 +154,7 @@ impl NetTransport {
                 paths: Mutex::new(HashMap::new()),
                 unreachable: Mutex::new(HashMap::new()),
                 onion_unreachable: Mutex::new(HashMap::new()),
+                network: AtomicUsize::new(0),
                 tor_sends: AtomicUsize::new(0),
             }),
         }
@@ -193,9 +197,15 @@ impl NetTransport {
         }
     }
 
+    /// Changes with every [`Self::clear_cache`].
+    pub(crate) fn network(&self) -> usize {
+        self.shared.network.load(Ordering::Relaxed)
+    }
+
     /// Forget cached locators (the network changed).
     pub fn clear_cache(&self) {
         self.shared.locators.lock().expect("locator lock").clear();
+        self.shared.network.fetch_add(1, Ordering::Relaxed);
         self.shared.onion_unreachable.lock().expect("failures lock").clear();
         self.forget_failures();
     }
@@ -322,6 +332,7 @@ impl Shared {
         if recently(&self.onion_unreachable, &ik, ONION_BACKOFF) {
             return Err("onion: recently unreachable".into());
         }
+        let network = self.network.load(Ordering::Relaxed);
         let dial = async {
             let mut why = String::from("no address");
             for addr in addrs {
@@ -346,7 +357,9 @@ impl Shared {
             },
             () = they_came => Ok(peer),
         };
-        note(&self.onion_unreachable, ik, result.is_ok());
+        if result.is_ok() || self.network.load(Ordering::Relaxed) == network {
+            note(&self.onion_unreachable, ik, result.is_ok());
+        }
         result
     }
 

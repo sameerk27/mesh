@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -163,6 +164,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmBlock by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
     val c = contact?.getOrNull() ?: return
 
     // One action at a time: a double tap must not accept twice or pop the back stack twice.
@@ -230,7 +232,29 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 SecondaryButton("Verify first", { nav.navigate(Routes.safety(id)) }, Modifier.weight(1f))
                 SecondaryButton("Block", { confirmBlock = true }, Modifier.weight(1f), danger = true, enabled = !busy)
             }
+            SecondaryButton("Delete request", { confirmDelete = true }, danger = true, enabled = !busy)
         }
+    }
+    if (confirmDelete) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete this request?") },
+            text = {
+                Text("The request and what ${c.displayName} wrote are deleted from this phone. They aren't told, and can ask again. To stop that, block them instead.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    act {
+                        repo.io { removeContact(id) }
+                        repo.notifier.clear(id)
+                        repo.refresh()
+                        nav.popBackStack()
+                    }
+                }) { Text("Delete", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
     }
     // As on Contact info: blocking drops their messages from now on, so ask first.
     if (confirmBlock) {
@@ -258,11 +282,13 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     var blocking by remember { mutableStateOf(false) }
     var blockError by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmRemove by remember { mutableStateOf(false) }
     var confirmUnblock by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
     // Nodes this contact offers (P12-c), and which we use.
     val offered by rememberLoad(repo, id) { offeredNodes(id) }
+    val connection by repo.connection.collectAsState()
     val c = contact?.getOrNull() ?: return
 
     /** One call at a time; a failure stays on screen (P11-d). */
@@ -277,7 +303,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState())) {
-        Row(Modifier.padding(start = 4.dp, top = 8.dp)) { BackButton("Back to conversation") { nav.popBackStack() } }
+        Row(Modifier.padding(start = 4.dp, top = 8.dp)) { BackButton("Back") { nav.popBackStack() } }
         Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Avatar(c.id, c.displayName, 84.dp)
             Text(c.displayName, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 24.sp, modifier = Modifier.padding(top = 4.dp))
@@ -285,6 +311,9 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             VerifiedLabel(c)
         }
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            if (c.status == ContactStatus.ACCEPTED) {
+                PrimaryButton("Message", { nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) } })
+            }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
                 Row(
                     Modifier.fillMaxWidth().clickable { nav.navigate(Routes.safety(id)) }.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -319,8 +348,16 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 Text("You blocked ${c.displayName}.", color = Mesh.Red, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                 // P11-d, D19: they get your current card again, so they can reach you.
                 SecondaryButton("Unblock ${c.displayName}", { confirmUnblock = true }, enabled = !working)
+                Text(
+                    "To delete this contact, unblock them first: deleting would also forget the block.",
+                    fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 17.sp, modifier = Modifier.fillMaxWidth(),
+                )
             }
             SecondaryButton("Delete chat", { confirmDelete = true }, danger = true, enabled = !working)
+            // Not while blocked: removing them would forget the block.
+            if (c.status != ContactStatus.BLOCKED) {
+                SecondaryButton("Delete contact", { confirmRemove = true }, danger = true, enabled = !working)
+            }
             actionError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
         }
     }
@@ -338,6 +375,39 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 }) { Text("Unblock") }
             },
             dismissButton = { TextButton(onClick = { confirmUnblock = false }) { Text("Cancel") } },
+        )
+    }
+    if (confirmRemove) {
+        val usesTheirNode = offered?.getOrNull().orEmpty().any { it.nodeId != null }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            title = { Text("Delete ${c.displayName}?") },
+            text = {
+                Text(
+                    "They leave your contacts, and your chat is deleted from this phone. They can no longer reach you, and aren't told. " +
+                        "Groups you share stay. " +
+                        when {
+                            !usesTheirNode -> ""
+                            connection?.nodes == 1u ->
+                                "If your node is theirs, Mesh stops using it, and messages can't wait for you while this phone is off until you add another. "
+                            else -> "If one of your nodes is theirs, Mesh stops using it. "
+                        } +
+                        "To talk again, scan their code. They could still scan yours and send you a request; to stop that, block them instead.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemove = false
+                    act {
+                        repo.io { removeContact(id) }
+                        repo.notifier.clear(id)
+                        repo.refresh()
+                        // Back to the list they were opened from.
+                        if (!nav.popBackStack(Routes.CONTACTS, false)) nav.popBackStack(Routes.CHATS, false)
+                    }
+                }) { Text("Delete", color = Mesh.Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } },
         )
     }
     if (confirmDelete) {
@@ -407,12 +477,12 @@ private fun OfferedNodes(
     ) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                if (nodes.size == 1) "$name offers a node" else "$name offers ${nodes.size} nodes",
+                "$name can hold messages for you",
                 fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(
-                "Use one to keep a mailbox there: messages wait on it while your phone is off. " +
-                    "$name's node sees your internet address, never what you send.",
+                "Messages wait there while your phone is off. " +
+                    "$name's device may see your internet address, never what you send.",
                 fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
             )
         }

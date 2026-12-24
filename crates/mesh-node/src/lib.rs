@@ -267,6 +267,15 @@ impl RunningNode {
         self.net.addresses().await.map(|a| a.reachability).unwrap_or_default()
     }
 
+    /// Whether devices on other networks can leave mail here: at a public
+    /// address, through a relay, or through Tor.
+    pub async fn reachable_from_outside(&self) -> bool {
+        let Ok(a) = self.net.addresses().await else { return false };
+        a.reachability == Reachability::Public
+            || !a.relayed.is_empty()
+            || a.tor.is_some_and(|t| t.state == mesh_net::TorState::Reachable)
+    }
+
     /// Reachability, accounts, storage, uptime, scope and addresses.
     pub async fn stats(&self) -> NodeStats {
         let base = self.shared.service().stats().unwrap_or_default();

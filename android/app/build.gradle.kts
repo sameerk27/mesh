@@ -5,7 +5,7 @@ plugins {
 }
 
 val meshAbis = (findProperty("meshAbis") as String).split(",").map { it.trim() }.filter { it.isNotEmpty() }
-// Cargo features for mesh-ffi, e.g. -PmeshFeatures=tor (docs/TOR_PLAN.md).
+// Cargo features for mesh-ffi: Tor, unless switched off (gradle.properties).
 val meshFeatures = (findProperty("meshFeatures") as String?).orEmpty().trim()
 
 android {

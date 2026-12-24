@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -266,20 +267,19 @@ fun MeshNav(repo: MeshRepository) {
     val pending by repo.pendingChat.collectAsState()
     LaunchedEffect(pending) {
         val id = pending ?: return@LaunchedEffect
-        repo.chatShown()
-        if (repo.me.value == null) return@LaunchedEffect
-        if (id < 0) {
-            // A group (negative key, see groupKey).
-            val g = runCatching { repo.io { group(-id) } }.getOrNull() ?: return@LaunchedEffect
-            nav.navigate(if (g.status == GroupStatus.INVITED) Routes.groupInvite(g.id) else Routes.group(g.id)) {
-                launchSingleTop = true
+        val route = if (repo.me.value == null) null else attempt {
+            if (id < 0) {
+                // A group (negative key, see groupKey).
+                val g = repo.io { group(-id) }
+                if (g.status == GroupStatus.INVITED) Routes.groupInvite(g.id) else Routes.group(g.id)
+            } else {
+                val c = repo.io { contact(id) }
+                if (c.status == ContactStatus.REQUEST) Routes.request(id) else Routes.chat(id)
             }
-            return@LaunchedEffect
-        }
-        val c = runCatching { repo.io { contact(id) } }.getOrNull() ?: return@LaunchedEffect
-        nav.navigate(if (c.status == ContactStatus.REQUEST) Routes.request(id) else Routes.chat(id)) {
-            launchSingleTop = true
-        }
+        }.getOrNull()
+        if (route != null) nav.navigate(route) { launchSingleTop = true }
+        // Last: this changes `pending`, which cancels what still runs here.
+        repo.chatShown(id)
     }
 
     AskNotificationsOnce(repo)
@@ -300,7 +300,9 @@ fun MeshNav(repo: MeshRepository) {
                 repo.chatOpened(id)
                 onDispose { repo.chatClosed(id) }
             }
-            ConversationScreen(repo, nav, id)
+            // A tapped notification swaps the id in place: without the key,
+            // a draft for one person would stay in the box and go to the next.
+            key(id) { ConversationScreen(repo, nav, id) }
         }
         composable(Routes.NEW_GROUP) { NewGroupScreen(repo, nav) }
         composable("group/{id}", idArg) {
@@ -309,15 +311,21 @@ fun MeshNav(repo: MeshRepository) {
                 repo.chatOpened(groupKey(id))
                 onDispose { repo.chatClosed(groupKey(id)) }
             }
-            GroupConversationScreen(repo, nav, id)
+            key(id) { GroupConversationScreen(repo, nav, id) }
         }
         composable("group-info/{id}", idArg) { GroupInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
-        composable("group-invite/{id}", idArg) { GroupInviteScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("group-invite/{id}", idArg) {
+            val id = it.arguments!!.getLong("id")
+            key(id) { GroupInviteScreen(repo, nav, id) }
+        }
         composable("group-add/{id}", idArg) { AddGroupMembersScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable(Routes.SETTINGS) { SettingsScreen(repo, nav) }
         composable(Routes.NODE_SETUP) { NodeSetupScreen(repo, nav) }
         composable(Routes.NODE_STATUS) { NodeStatusScreen(repo, nav) }
-        composable("request/{id}", idArg) { RequestScreen(repo, nav, it.arguments!!.getLong("id")) }
+        composable("request/{id}", idArg) {
+            val id = it.arguments!!.getLong("id")
+            key(id) { RequestScreen(repo, nav, id) }
+        }
         composable("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable(
@@ -371,7 +379,24 @@ private fun TopLevel(nav: NavHostController, current: String, content: @Composab
     }
 }
 
-private fun go(nav: NavHostController, route: String) {
+/**
+ * Switch to a tab. Links to a tab from inside another one (the connection
+ * strip, say) must use this too, not a plain navigate.
+ *
+ * Chats is the bottom of the back stack, so going there is going back.
+ * Navigating to it with `restoreState` would restore whatever was opened on
+ * top of it last: after the strip opened Network, the Chats tab led straight
+ * back to Network.
+ */
+internal fun go(nav: NavHostController, route: String) {
+    if (route == Routes.CHATS) {
+        val back = nav.popBackStack(Routes.CHATS, inclusive = false, saveState = true)
+        // False also when Chats is already showing: then there is nothing to do.
+        if (!back && nav.currentDestination?.route != Routes.CHATS) {
+            nav.navigate(Routes.CHATS) { launchSingleTop = true }
+        }
+        return
+    }
     nav.navigate(route) {
         popUpTo(Routes.CHATS) { saveState = true }
         launchSingleTop = true

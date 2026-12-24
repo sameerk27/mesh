@@ -302,7 +302,7 @@ mod imp {
     const DIAL_TIMEOUT: Duration = Duration::from_secs(180);
     /// Handshake with a caller. Its circuit is already up by then, so this is
     /// a few slow round trips. Kept short because a caller that stalls holds
-    /// one of `ConnLimits::max_pending_incoming`, shared with direct callers.
+    /// one of `ConnLimits::max_pending_tor`.
     const ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
     /// Between attempts to connect to the Tor network.
     const BOOTSTRAP_RETRY: Duration = Duration::from_secs(60);

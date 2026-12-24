@@ -44,6 +44,7 @@ import androidx.navigation.NavHostController
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
 import org.mesh.android.ui.Routes
+import org.mesh.android.ui.go
 import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.timeLabel
 import org.mesh.android.ui.rememberLoad
@@ -52,6 +53,7 @@ import org.mesh.ffi.ChatSummary
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.GroupItem
 import org.mesh.ffi.GroupStatus
+import org.mesh.ffi.HelperState
 import org.mesh.ffi.TorState
 
 /** Screen 2: chats list with the connection strip. */
@@ -77,12 +79,12 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                     Icon(Icons.Outlined.QrCode2, contentDescription = "My QR code", tint = Mesh.Ink)
                 }
             }
-            ConnectionStrip(connection, net) { nav.navigate(Routes.NETWORK) }
+            ConnectionStrip(connection, net) { go(nav, Routes.NETWORK) }
             val pending = requests?.getOrNull() ?: 0
             if (pending > 0) {
                 Row(
                     Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                        .background(Mesh.AmberBg).clickable { nav.navigate(Routes.CONTACTS) }.padding(12.dp),
+                        .background(Mesh.AmberBg).clickable { go(nav, Routes.CONTACTS) }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -126,27 +128,44 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     }
 }
 
-@Composable
-fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
-    val (text, good) = when {
+/**
+ * Whether this phone is connected to anything beyond its own Wi-Fi: a node
+ * elsewhere, a relay, or contacts themselves. Our own helper runs on this very
+ * phone, so it counts only if contacts can get to it from other networks, and
+ * not while Tor still starts: what we send waits for that.
+ */
+internal val ConnectionInfo.connected: Boolean
+    get() = online && (
+        nodesConnected > 0u || relays > 0u || direct || tor == TorState.REACHABLE ||
+            (helper == HelperState.REACHABLE && tor != TorState.STARTING)
+        )
+
+/** The connection strip's text, and whether it is good news. */
+internal fun stripLine(c: ConnectionInfo?, net: NetKind): Pair<String, Boolean> =
+    when {
         c == null -> "Starting…" to false
-        c.nodes == 0u && c.tor == null -> "No community node yet · tap to add one" to false
         net == NetKind.NONE -> "No internet connection" to false
         !c.online -> "Offline" to false
-        c.nodes == 0u -> when (c.tor) {
-            TorState.REACHABLE -> "Connected · through Tor" to true
-            TorState.STARTING -> "Starting Tor…" to false
-            else -> "Same Wi-Fi only · tap for details" to false
-        }
-        c.nodesConnected == 0u -> "Connecting to ${if (c.nodes == 1u) "your node" else "${c.nodes} nodes"}…" to false
-        else -> {
+        c.connected -> {
             val parts = buildList {
                 if (c.direct) add("direct")
                 if (c.relays > 0u) add("${c.relays} relay${if (c.relays == 1u) "" else "s"}")
+                if (c.tor == TorState.REACHABLE) add("through Tor")
+                if (isEmpty()) add(if (c.nodesConnected > 0u) "via mailbox" else "through this phone's helper")
             }
-            (if (parts.isEmpty()) "Connected · via mailbox" else "Connected · ${parts.joinToString(" + ")}") to true
+            "Connected · ${parts.joinToString(" + ")}" to true
         }
+        c.nodes > 0u -> "Connecting to ${if (c.nodes == 1u) "your node" else "${c.nodes} nodes"}…" to false
+        c.tor == TorState.STARTING -> "Connecting to Tor…" to false
+        c.tor == null && c.helper == HelperState.OFF -> "This phone's helper is off · tap for details" to false
+        c.tor != null || c.helper != null ->
+            (if (net == NetKind.WIFI) "Same Wi-Fi only · tap for details" else "Not connected · tap for details") to false
+        else -> "Contacts can't reach you yet · tap for details" to false
     }
+
+@Composable
+fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
+    val (text, good) = stripLine(c, net)
     val netLabel = when (net) {
         NetKind.WIFI -> "Wi-Fi"
         NetKind.MOBILE -> "Mobile data"

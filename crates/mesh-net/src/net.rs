@@ -92,6 +92,10 @@ pub struct Addresses {
     /// How that service is doing. Set whenever [`crate::TorConfig::onion_port`]
     /// is, also when the service failed and `onion` is `None`.
     pub tor: Option<crate::TorStatus>,
+    /// Another device dialled one of our public addresses back (AutoNAT).
+    /// `external` alone doesn't say so: the helper node on this same phone
+    /// can confirm an address that nobody outside can reach.
+    pub direct: bool,
     pub reachability: Reachability,
 }
 
@@ -312,6 +316,13 @@ pub fn is_lan_dialable(addr: &Multiaddr) -> bool {
     }
 }
 
+/// Whether a peer connected at `remote` runs on another device: its IP is
+/// neither loopback nor one of the addresses we listen on.
+fn is_other_device<'a>(remote: &Multiaddr, listen: impl IntoIterator<Item = &'a Multiaddr>) -> bool {
+    let Some(ip) = ip_of(remote) else { return true }; // a DNS name or an onion service
+    !ip.is_loopback() && !listen.into_iter().any(|a| ip_of(a) == Some(ip))
+}
+
 /// The libp2p PeerId for a 32-byte Ed25519 device key.
 pub fn peer_id_from_device_key(dk: &[u8]) -> Result<PeerId> {
     let pk = identity::ed25519::PublicKey::try_from_bytes(dk).map_err(|_| NetError::InvalidKey)?;
@@ -343,6 +354,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         gets: HashMap::new(),
         replies: FuturesUnordered::new(),
         conns: HashMap::new(),
+        confirmed_outside: HashSet::new(),
         inbound: InboundCaps::new(&config.limits),
         onion: None,
         tor: tor.monitor,
@@ -414,6 +426,8 @@ struct Driver {
     gets: HashMap<kad::QueryId, PendingGet>,
     replies: FuturesUnordered<BoxFuture<'static, Option<ReplyReady>>>,
     conns: HashMap<PeerId, HashMap<ConnectionId, ConnInfo>>,
+    /// External addresses that a server on another device confirmed.
+    confirmed_outside: HashSet<Multiaddr>,
     /// Caps on direct inbound connections per IP address, and through Tor.
     inbound: InboundCaps,
     /// Our onion service's listener and address.
@@ -525,6 +539,7 @@ impl Driver {
                     relayed: self.reservations.values().cloned().collect(),
                     onion: self.onion.as_ref().map(|(_, a)| a.clone()),
                     tor: self.tor.as_ref().map(|status| status()),
+                    direct: self.confirmed_outside.iter().any(is_public_addr),
                     reachability: self.reachability,
                 });
             }
@@ -622,6 +637,7 @@ impl Driver {
             }
             SwarmEvent::ExternalAddrExpired { address } => {
                 tracing::info!(%address, "external address expired");
+                self.confirmed_outside.remove(&address);
                 self.update_reachability(false);
                 self.emit(NetEvent::AddressesChanged);
             }
@@ -676,8 +692,11 @@ impl Driver {
                 }
                 self.update_reachability(false);
             }
-            BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, result, .. }) => {
-                tracing::debug!(%tested_addr, ok = result.is_ok(), "AutoNAT probe");
+            BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, server, result, .. }) => {
+                tracing::debug!(%tested_addr, %server, ok = result.is_ok(), "AutoNAT probe");
+                if result.is_ok() && self.on_other_device(&server) {
+                    self.confirmed_outside.insert(tested_addr);
+                }
             }
             BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
                 // Nodes serve the DHT; learn their addresses for routing.
@@ -783,6 +802,14 @@ impl Driver {
 }
 
 impl Driver {
+    /// Whether `peer` is connected, and surely not from this same device. A
+    /// relayed connection shows the relay's address, so it can't tell.
+    fn on_other_device(&self, peer: &PeerId) -> bool {
+        self.conns.get(peer).is_some_and(|conns| {
+            !conns.is_empty() && conns.values().all(|c| !c.relayed && is_other_device(&c.remote, self.swarm.listeners()))
+        })
+    }
+
     /// Work out reachability from the confirmed external addresses (§7.6.3):
     /// AutoNAT-confirmed ones (public IPv6, or a mapped port seen by peers)
     /// and UPnP mappings on a router with a global address. `deadline`: the
@@ -1005,6 +1032,22 @@ mod tests {
         b.dial(a.peer_id(), vec![addr]).await.unwrap();
         let conns = b.connections(a.peer_id()).await.unwrap();
         assert!(conns.iter().any(|c| is_ip6(&c.remote) && !c.relayed), "{conns:?}");
+    }
+
+    /// The helper node on this phone answers AutoNAT too, at one of our own
+    /// addresses. That is no proof that others can reach us.
+    #[test]
+    fn our_own_helper_is_not_another_device() {
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let listen = [m("/ip6/2409:40c1:2c:259a::1/tcp/46091"), m("/ip4/192.168.1.5/tcp/45595")];
+        let other = |remote: &str| is_other_device(&m(remote), &listen);
+        assert!(!other("/ip6/2409:40c1:2c:259a::1/tcp/4001"), "our IP, the helper's port");
+        assert!(!other("/ip4/192.168.1.5/udp/4001/quic-v1"));
+        assert!(!other("/ip4/127.0.0.1/tcp/4001"));
+        assert!(!other("/ip6/::1/tcp/4001"));
+        assert!(other("/ip4/203.0.113.9/tcp/4001"));
+        assert!(other("/ip6/2409:40c1:2c:259a::2/tcp/4001"));
+        assert!(other("/dns4/node.example.org/tcp/4001"));
     }
 
     /// §7.6.4: a `friends`-scoped relay takes reservations only from
