@@ -68,6 +68,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.ToSend
+import org.mesh.android.core.canForward
 import org.mesh.android.core.groupKey
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
@@ -473,6 +475,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                             // "Send again" is in the info sheet: it can fail for some members only.
                             onDelete = { deleting = m },
                             onReply = if (canSend) ({ answering = m }) else null,
+                            onForward = if (m.canForward) ({ repo.pickChatsFor(ToSend.Forward(m)) }) else null,
                             quote = quote,
                             onQuote = quote?.id?.let { id -> { jumpTo(id) } },
                             flash = flashed == m.id,

@@ -6,6 +6,7 @@ import android.net.wifi.WifiManager
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -160,24 +161,90 @@ class MeshRepository(context: Context) : EventListener {
      * a while, and leaving the chat must not cancel a send the user confirmed.
      */
     fun sendMediaInBackground(chat: Long, uri: Uri, kind: MediaKind, original: Boolean, replyTo: String?) {
-        _preparing.update { it + (chat to kind) }
         _sendErrors.update { it - chat }
-        scope.launch {
+        scope.launch { sendMediaTo(listOf(chat), kind, replyTo) { MediaPrep.prepare(app, uri, kind, original) } }
+    }
+
+    /** Prepare one photo, video or file, and send it to each of [chats]; one that can't get it says so. */
+    private suspend fun sendMediaTo(chats: List<Long>, kind: MediaKind, replyTo: String?, prepare: suspend () -> PreparedMedia) {
+        fun failed(chat: Long, e: Exception) {
+            Log.w(TAG, "media send failed", e)
+            _sendErrors.update { it + (chat to e.userMessage()) }
+        }
+        _preparing.update { it + chats.associateWith { kind } }
+        try {
+            val p = prepare()
             try {
-                val p = MediaPrep.prepare(app, uri, kind, original)
-                try {
-                    sendPrepared(chat, p, replyTo)
-                } finally {
-                    p.file.delete()
+                for (chat in chats) {
+                    try {
+                        sendPrepared(chat, p, replyTo)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed(chat, e)
+                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "media send failed", e)
-                _sendErrors.update { it + (chat to e.userMessage()) }
             } finally {
-                _preparing.update { it - chat }
+                p.file.delete()
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            chats.forEach { failed(it, e) }
+        } finally {
+            _preparing.update { it - chats.toSet() }
+        }
+    }
+
+    private val _toSend = MutableStateFlow<ToSend?>(null)
+    /** Waits for the user to pick chats: the "Send to" screen is open for it, then [sendDone]. */
+    val toSend: StateFlow<ToSend?> = _toSend.asStateFlow()
+
+    fun pickChatsFor(item: ToSend) {
+        _toSend.value = item
+    }
+
+    fun sendDone() {
+        _toSend.value = null
+    }
+
+    /** Send [item] to each of [chats] (contacts, or [groupKey] for groups), in the app's scope. */
+    fun sendToChats(item: ToSend, chats: List<Long>) {
+        _sendErrors.update { it - chats.toSet() }
+        fun text(text: String) = chats.forEach { sendTextInBackground(it, text, null) {} }
+        when (item) {
+            is ToSend.Forward -> {
+                val media = item.message.media
+                if (media == null) text(item.message.text.orEmpty())
+                else scope.launch {
+                    val kind = when {
+                        media.mime.startsWith("image/") -> MediaKind.IMAGE
+                        media.mime.startsWith("video/") -> MediaKind.VIDEO
+                        else -> MediaKind.FILE
+                    }
+                    sendMediaTo(chats, kind, null) { forwarded(item.message.id, media) }
+                }
+            }
+            is ToSend.Shared -> scope.launch {
+                for (uri in item.files) {
+                    val kind = withContext(Dispatchers.IO) { runCatching { MediaPrep.kindOf(app, uri) }.getOrDefault(MediaKind.FILE) }
+                    sendMediaTo(chats, kind, null) { MediaPrep.prepare(app, uri, kind, original = false) }
+                }
+                item.text?.let { text(it) }
+            }
+        }
+    }
+
+    /** A decrypted copy of a message's media, as it was: it is encrypted anew, with another key, for each chat. */
+    private suspend fun forwarded(id: String, media: org.mesh.ffi.MediaItem): PreparedMedia {
+        val file = File(MediaPrep.outDir(app), UUID.randomUUID().toString())
+        try {
+            io { exportMedia(id, file.absolutePath) }
+            val preview = if (media.hasThumbnail) io { thumbnail(id) } else ByteArray(0)
+            return PreparedMedia(file, media.mime, media.width.toInt(), media.height.toInt(), media.durationMs.toInt(), preview, media.fileName)
+        } catch (e: Exception) {
+            file.delete()
+            throw e
         }
     }
 
@@ -320,7 +387,7 @@ class MeshRepository(context: Context) : EventListener {
 
     /** Returns once the core has encrypted [p] into its store; its file can go then. */
     private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?) {
-        if (chat < 0) client.sendGroupMedia(-chat, p.outgoing(replyTo)) else client.sendMedia(chat, p.outgoing(replyTo))
+        io { if (chat < 0) sendGroupMedia(-chat, p.outgoing(replyTo)) else sendMedia(chat, p.outgoing(replyTo)) }
         refresh()
     }
 

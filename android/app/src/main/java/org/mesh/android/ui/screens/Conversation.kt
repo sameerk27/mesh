@@ -75,7 +75,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.ToSend
 import org.mesh.android.core.TransferProgress
+import org.mesh.android.core.canForward
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
@@ -344,6 +346,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                         }) else null,
                         onDelete = { deleting = m },
                         onReply = if (c?.status == ContactStatus.ACCEPTED) ({ answering = m }) else null,
+                        onForward = if (m.canForward) ({ repo.pickChatsFor(ToSend.Forward(m)) }) else null,
                         quote = quote,
                         onQuote = quote?.id?.let { id -> { jumpTo(id) } },
                         flash = flashed == m.id,
@@ -470,6 +473,7 @@ internal fun Bubble(
     onRetry: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     onReply: (() -> Unit)? = null,
+    onForward: (() -> Unit)? = null,
     quote: Quote? = null,
     onQuote: (() -> Unit)? = null,
     flash: Boolean = false,
@@ -482,7 +486,7 @@ internal fun Bubble(
     @Suppress("DEPRECATION") // LocalClipboard is suspend-only; setText is all this needs
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val text = m.text?.takeIf { m.media == null }
-    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null)
+    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null || onForward != null)
     val links = remember(text) { text?.let(::findLinks).orEmpty() }
     val uris = LocalUriHandler.current
     val haptics = LocalHapticFeedback.current
@@ -572,6 +576,9 @@ internal fun Bubble(
     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
         if (onReply != null) {
             DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; onReply() })
+        }
+        if (onForward != null) {
+            DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; onForward() })
         }
         // Also the way to a link with a screen reader, which sees the bubble as one.
         links.distinctBy { it.url }.take(3).forEach { link ->

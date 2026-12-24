@@ -28,6 +28,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.ToSend
+import org.mesh.android.core.sharedOut
 import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.MeshNav
 import org.mesh.android.ui.screens.SplashScreen
@@ -43,6 +45,9 @@ class MainActivity : ComponentActivity() {
 
     /** A notification tap that came before start-up finished. */
     private var pendingChat = 0L
+
+    /** Something shared from another app that came before start-up finished. */
+    private var pendingShare: ToSend? = null
 
     /** Android 8–9: the device's own PIN/pattern/password screen. */
     private val confirmCredential = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -98,6 +103,8 @@ class MainActivity : ComponentActivity() {
                 repo.openChatLater(pendingChat)
                 pendingChat = 0L
             }
+            pendingShare?.let(repo::pickChatsFor)
+            pendingShare = null
         }
         // The chats stay composed under the lock (navigation state survives),
         // so hide them from TalkBack and drop the focus: a hardware keyboard
@@ -129,9 +136,18 @@ class MainActivity : ComponentActivity() {
      * A notification tap carries the chat to open. Only through the
      * non-exported [OPEN_CHAT] alias (A7): MainActivity itself is exported
      * for the launcher, and another app must not open a chat (which would
-     * send read receipts) by starting it with this extra.
+     * send read receipts) by starting it with this extra. The same goes for
+     * what [ShareActivity] took from another app, through [SHARED].
      */
     private fun openFrom(intent: Intent?) {
+        // Reopened from the recent apps, the old intent comes again: that was dealt with.
+        val again = intent != null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (intent?.component?.className == SHARED && !again) {
+            val item = sharedOut(intent) ?: return
+            val r = repo
+            if (r != null) r.pickChatsFor(item) else pendingShare = item
+            return
+        }
         if (intent?.component?.className != OPEN_CHAT) return
         // Contacts are positive ids, groups negative (groupKey); 0 means none.
         val contact = intent.getLongExtra(EXTRA_CONTACT, 0L)
@@ -218,5 +234,7 @@ class MainActivity : ComponentActivity() {
 
         /** The notification alias in the manifest (a class name, not tied to the debug package suffix). */
         const val OPEN_CHAT = "org.mesh.android.OpenChat"
+        /** The alias [ShareActivity] uses. */
+        const val SHARED = "org.mesh.android.Shared"
     }
 }

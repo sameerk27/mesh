@@ -82,6 +82,7 @@ import org.mesh.android.ui.screens.NetworkScreen
 import org.mesh.android.ui.screens.OnboardingScreen
 import org.mesh.android.ui.screens.RequestScreen
 import org.mesh.android.ui.screens.SafetyNumberScreen
+import org.mesh.android.ui.screens.SendToScreen
 import org.mesh.android.ui.screens.SettingsScreen
 import org.mesh.android.ui.screens.ScanMode
 import org.mesh.android.ui.screens.ScanScreen
@@ -106,6 +107,7 @@ object Routes {
     const val SETTINGS = "settings"
     const val NODE_SETUP = "node-setup"
     const val NODE_STATUS = "node-status"
+    const val SEND_TO = "send-to"
     fun chat(id: Long) = "chat/$id"
     fun request(id: Long) = "request/$id"
     fun contact(id: Long) = "contact/$id"
@@ -282,6 +284,14 @@ fun MeshNav(repo: MeshRepository) {
         repo.chatShown(id)
     }
 
+    // A message to forward, or something shared from another app: pick the chats.
+    val toSend by repo.toSend.collectAsState()
+    LaunchedEffect(toSend) {
+        if (toSend == null) return@LaunchedEffect
+        // Nobody to send to before there is an identity, or on a dedicated node.
+        if (repo.me.value == null) repo.sendDone() else nav.navigate(Routes.SEND_TO) { launchSingleTop = true }
+    }
+
     AskNotificationsOnce(repo)
     HelperOfferDialog(repo)
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
@@ -304,6 +314,7 @@ fun MeshNav(repo: MeshRepository) {
             // a draft for one person would stay in the box and go to the next.
             key(id) { ConversationScreen(repo, nav, id) }
         }
+        composable(Routes.SEND_TO) { SendToScreen(repo, nav) }
         composable(Routes.NEW_GROUP) { NewGroupScreen(repo, nav) }
         composable("group/{id}", idArg) {
             val id = it.arguments!!.getLong("id")
