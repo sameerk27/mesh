@@ -251,7 +251,11 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             AppLockSettings(repo)
         }
         Heading("BACKUP")
-        Card { BackupSettings(repo) }
+        Card {
+            BackupSettings(repo)
+            HorizontalDivider(color = Mesh.LineSoft)
+            AutoBackupSettings(repo)
+        }
     }
 }
 

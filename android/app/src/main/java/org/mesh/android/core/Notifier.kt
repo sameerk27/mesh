@@ -186,6 +186,20 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         post(REQUEST_ID_BASE + (contact % 100_000).toInt(), b)
     }
 
+    /** Automatic backups keep failing. */
+    fun backupFailed(why: String) {
+        if (!allowed()) return
+        post(
+            BACKUP_ID,
+            base(BACKUPS, null)
+                .setContentTitle(context.getString(R.string.notify_backup_failed))
+                .setContentText(why)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(why))
+                .setCategory(NotificationCompat.CATEGORY_ERROR)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT),
+        )
+    }
+
     /** The user is looking at this chat: its notification has done its job. */
     @Synchronized
     fun clear(contact: Long) {
@@ -254,9 +268,11 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         const val MESSAGES = "messages"
         const val REQUESTS = "requests"
         const val CONNECTION = "connection"
+        const val BACKUPS = "backups"
         private const val MAX_LINES = 6
         private const val REPLIED_MS = 4_000L
         private const val HIDDEN_ID = 10
+        private const val BACKUP_ID = 11
         private const val CHAT_ID_BASE = 1_000_000
         private const val REQUEST_ID_BASE = 2_000_000
 
@@ -267,6 +283,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
                 listOf(
                     NotificationChannel(MESSAGES, context.getString(R.string.channel_messages), NotificationManager.IMPORTANCE_HIGH),
                     NotificationChannel(REQUESTS, context.getString(R.string.channel_requests), NotificationManager.IMPORTANCE_DEFAULT),
+                    NotificationChannel(BACKUPS, context.getString(R.string.channel_backups), NotificationManager.IMPORTANCE_DEFAULT),
                     NotificationChannel(CONNECTION, context.getString(R.string.service_channel), NotificationManager.IMPORTANCE_MIN),
                 ),
             )

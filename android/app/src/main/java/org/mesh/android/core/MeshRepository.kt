@@ -642,7 +642,7 @@ class MeshRepository(context: Context) : EventListener {
      * Write an encrypted backup (screen 14) to a file the user picked. The
      * core writes into the app cache first; the copy is deleted afterwards.
      */
-    suspend fun exportBackup(dest: Uri, passphrase: String, media: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun exportBackup(dest: Uri, passphrase: String, media: Boolean): Unit = withContext(Dispatchers.IO) {
         val tmp = File(app.cacheDir, "backup-${System.nanoTime()}.meshbackup")
         try {
             client.exportBackup(tmp.absolutePath, passphrase, media)
@@ -652,6 +652,9 @@ class MeshRepository(context: Context) : EventListener {
             tmp.delete()
         }
     }
+
+    /** Backups by themselves, if the user turned them on. */
+    val autoBackup = AutoBackup(app, notifier) { dest, passphrase, media -> exportBackup(dest, passphrase, media) }
 
     /** Restore a backup on a fresh install (screen 1), then go online as that identity. */
     suspend fun restoreBackup(src: Uri, passphrase: String): MyIdentity = withContext(Dispatchers.IO) {

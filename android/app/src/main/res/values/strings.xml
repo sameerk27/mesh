@@ -9,6 +9,7 @@
     <string name="node_text_helper">Helping the network while plugged in</string>
     <string name="channel_messages">Messages</string>
     <string name="channel_requests">Contact requests</string>
+    <string name="channel_backups">Backups</string>
     <string name="unlock_title">Unlock Mesh</string>
     <string name="confirm_title">Confirm it\'s you</string>
     <string name="notify_new_message">New message</string>
@@ -19,6 +20,7 @@
     <string name="notify_request_title">Contact request</string>
     <string name="notify_request_text">%1$s wants to chat</string>
     <string name="notify_request_hidden">Someone wants to chat</string>
+    <string name="notify_backup_failed">Automatic backup failed</string>
     <plurals name="new_messages">
         <item quantity="one">%d new message</item>
         <item quantity="other">%d new messages</item>
