@@ -298,9 +298,9 @@ What differs from the T1 plan above, and why:
 
 **Still open:**
 
-- Unfinished inbound handshakes through Tor share `max_pending_incoming`
-  (512) with direct ones. Someone stalling enough of them could keep direct
-  callers out. Needs its own cap before the feature is on by default.
+- ~~Unfinished inbound handshakes through Tor share `max_pending_incoming`
+  (512) with direct ones.~~ Closed in P13-b: `max_pending_tor` (128) keeps
+  callers who stall through Tor from taking every place.
 - All Tor callers share one request allowance, so one abusive caller can
   use it up for the others. Direct callers are unaffected.
 - The Kademlia filter has no test, and nothing here has run against the

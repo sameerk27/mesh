@@ -126,7 +126,7 @@ impl Behaviour {
             .with_max_established_per_peer(l.max_per_peer);
         Ok(Self {
             limits: connection_limits::Behaviour::new(limits),
-            onion_gate: Doorkeeper(cfg.onion_gate.clone()),
+            onion_gate: Doorkeeper::new(cfg.onion_gate.clone(), l.max_pending_tor),
             relay_client,
             relay: relay.into(),
             autonat_client: cfg.autonat.then(autonat::v2::client::Behaviour::default).into(),

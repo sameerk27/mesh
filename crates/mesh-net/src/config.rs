@@ -115,6 +115,9 @@ pub struct ConnLimits {
     /// Inbound connections through our onion service, all callers together:
     /// Tor hides who they are, so there is no per-caller count.
     pub max_tor: Option<u32>,
+    /// Callers through our onion service still in the handshake. They count
+    /// towards `max_pending_incoming` as well.
+    pub max_pending_tor: Option<u32>,
     /// Concurrent request streams per `/mesh/*` protocol per connection.
     pub max_streams: usize,
 }
@@ -130,6 +133,7 @@ impl ConnLimits {
             max_per_peer: None,
             max_per_ip: None,
             max_tor: None,
+            max_pending_tor: None,
             max_streams: 64,
         }
     }
@@ -147,6 +151,9 @@ impl ConnLimits {
             // Far below max_incoming, so connections held open through Tor
             // can't crowd out direct ones.
             max_tor: Some(256),
+            // A quarter of max_pending_incoming: the rest stays free for
+            // direct callers however many stall through Tor.
+            max_pending_tor: Some(128),
             max_streams: 64,
         }
     }

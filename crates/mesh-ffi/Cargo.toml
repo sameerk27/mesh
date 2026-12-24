@@ -18,7 +18,7 @@ required-features = ["bindgen"]
 [features]
 # Only for generating the Kotlin bindings on the build host.
 bindgen = ["uniffi/cli"]
-# The helper hosts an onion service (docs/TOR_PLAN.md T0).
+# Reach contacts through Tor (docs/TOR_PLAN.md). The Android build turns it on.
 tor = ["mesh-net/tor"]
 
 [dependencies]

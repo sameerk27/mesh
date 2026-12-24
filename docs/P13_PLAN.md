@@ -49,6 +49,13 @@ If battery is far worse, "Always connected" can't be suggested to everyone, and 
 
 ### P13-b · Tor in the main build (J2) · M
 
+**Status (2026-12-25):** on `tor-spike`, not in `master` yet. Done: Tor in
+every Android build, the handshake cap, the wording, and what waiting
+messages say. Open: the merge, one shared Tor client, and the "Always
+connected" offer, which waits for the battery cost from P13-a. Delivery
+between two phones is still untested. CI builds arm64 only, so Tor on
+armeabi-v7a and x86_64 has never been built.
+
 | Task | Area | Size |
 |---|---|---|
 | Commit and merge `tor-spike` into `master`; build the APK with `tor` by default. About +11 MB. | CI, android | S |

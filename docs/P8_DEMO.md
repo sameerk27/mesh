@@ -161,19 +161,25 @@ Run each phone through the three modes, 30 minutes each, screen off.
 6. Move Alice to another Wi-Fi, plugged in, and wait for "reachable through Tor". Don't scan anything again. Repeat steps 4 and 5.
 7. Leave the phone on the charger for at least an hour. The line "Tor data: … in …" gives the data and the time. The first start also downloads Tor's network directory, so note the figure after 10 minutes and at the end. The difference is the running cost.
 
-**Results** (fill in):
+**Results** (partial, one phone, 2026-12-25). Delivery between two phones is still untested.
+
+- **Works:** on mobile data (5G), the chats screen said "Connected · through Tor". The app process had been running for 32 hours.
+- **Data:** 246 MB for the whole app in about 32 hours (131 MB received, 116 MB sent), or roughly 8 MB an hour. The helper was running for at least part of that time, so this isn't the cost of Tor alone.
+- **Battery:** Android put 2.8 mAh on Mesh in 23 minutes off the charger, with the mobile radio active 41% of that time. Too short to judge; the overnight test is still needed.
+- **One failed call:** a dial to a contact's onion address gave up after 31 s ("Onion Service not found"). That fits a contact who was offline, but wasn't checked.
+- **Build:** `e04dad1` with Tor. The newer `4e532e4` couldn't be installed over it, because CI has no fixed signing key ([ANDROID_SIGNING.md](ANDROID_SIGNING.md)) and signs every build differently.
 
 | What | Result |
 |---|---|
-| Phones (model, Android version) | [TBC] |
-| Time to connect to Tor | [TBC] |
+| Phones (model, Android version) | Nothing A059, Android 16; second phone [TBC] |
+| Time to connect to Tor | [TBC]: the app was already running, and older log lines were gone |
 | Time until published | [TBC] |
 | 5.1 step 5: first message, each way | [TBC] |
 | 5.1 step 6: arrived after opening the app | [TBC] |
 | 5.1 step 7: the stranger was refused | [TBC] |
 | 5.1 step 8: block and unblock | [TBC] |
 | 5.1 step 9: arrived on a locked phone | [TBC] |
-| 5.1 step 10: battery and data in a night | [TBC] |
+| 5.1 step 10: battery and data in a night | Data about 8 MB/h, helper included; battery [TBC] |
 | 5.2 step 5: message arrived | [TBC] |
 | 5.2 step 6: arrived after the network change | [TBC] |
 | 5.2 step 7: data in 10 minutes, then per hour | [TBC] |

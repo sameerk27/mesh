@@ -32,7 +32,7 @@ class ReachLineTest {
     fun problemsComeFirstAndAreNotGoodNews() {
         assertTrue(line(conn(online = false)).first.startsWith("Offline"))
         assertTrue(line(conn(), net = NetKind.NONE).first.startsWith("No internet"))
-        assertTrue(line(conn(nodes = 0u, connected = 0u)).first.startsWith("No node yet"))
+        assertTrue(line(conn(nodes = 0u, connected = 0u)).first.startsWith("Contacts can't reach you yet"))
         assertTrue(line(conn(connected = 0u)).first.startsWith("Connecting"))
         listOf(conn(online = false), conn(nodes = 0u, connected = 0u), conn(connected = 0u)).forEach {
             assertFalse(line(it).second)
@@ -103,6 +103,25 @@ class ReachLineTest {
         assertTrue(helperOffLine(NodeRole.OFF, mobileData = true).contains("Settings"))
         assertTrue(helperOffLine(NodeRole.HELPER, mobileData = false).endsWith("the charger and Wi-Fi"))
         assertTrue(helperOffLine(NodeRole.HELPER, mobileData = true).endsWith("the charger and a connection"))
+    }
+
+    /** Nobody has to add a node (P13-b): with none, no line asks for one. */
+    @Test
+    fun nobodyIsAskedForANode() {
+        (TorState.entries + null).forEach { tor ->
+            val c = conn(nodes = 0u, connected = 0u, tor = tor)
+            listOf(NetKind.WIFI, NetKind.MOBILE).forEach { net ->
+                assertFalse(line(c, net = net).first.contains("node", ignoreCase = true))
+                assertFalse(stripLine(c, net).first.contains("node", ignoreCase = true))
+            }
+        }
+    }
+
+    @Test
+    fun waitingMessagesSayWhatTheyWaitFor() {
+        assertEquals("Waiting for Bob to come online · 1 message", waitingLine(NetKind.WIFI, true, "Bob", 1))
+        assertEquals("Not connected yet · 2 messages waiting to send", waitingLine(NetKind.MOBILE, false, "Bob", 2))
+        assertEquals("You're offline · 1 message waiting to send", waitingLine(NetKind.NONE, false, "Bob", 1))
     }
 
     @Test

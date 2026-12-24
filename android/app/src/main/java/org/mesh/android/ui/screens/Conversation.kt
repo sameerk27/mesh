@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.AlertDialog
@@ -85,6 +86,16 @@ import org.mesh.ffi.MessageStatus
 
 /** Say that messages are still waiting once the oldest did for this long. */
 private const val QUEUED_SLOW_MS = 30_000L
+
+/** The banner over messages that haven't gone out: what they wait for (P13-b). */
+internal fun waitingLine(net: NetKind, connected: Boolean, name: String, queued: Int): String {
+    val messages = "$queued message${if (queued == 1) "" else "s"}"
+    return when {
+        net == NetKind.NONE -> "You're offline · $messages waiting to send"
+        !connected -> "Not connected yet · $messages waiting to send"
+        else -> "Waiting for $name to come online · $messages"
+    }
+}
 
 /** Screens 3 and 11: a conversation, with the offline/queued banner. */
 @Composable
@@ -201,13 +212,9 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(Icons.Outlined.WifiOff, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Icon(if (offline) Icons.Outlined.WifiOff else Icons.Outlined.Schedule, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                 Text(
-                    when {
-                        net == NetKind.NONE -> "You're offline · "
-                        offline -> "Not connected yet · "
-                        else -> ""
-                    } + "$queued message${if (queued == 1) "" else "s"} waiting to send",
+                    waitingLine(net, connected = !offline, c?.displayName ?: "your contact", queued),
                     color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = { repo.retryNow() }) {
@@ -225,7 +232,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             if (queued > 0) {
                 item(key = "queued-note") {
                     Text(
-                        "Queued messages send automatically when you reconnect, either directly or through ${c?.displayName ?: "their"}'s mailbox.",
+                        "Queued messages send by themselves once you and ${c?.displayName ?: "your contact"} have added each other and are both online, or sooner if they use a node.",
                         fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 18.sp,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 8.dp),
                     )

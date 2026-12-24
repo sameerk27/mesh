@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -189,6 +190,7 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
     var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
 
     fun add() {
         if (busy || code.isBlank()) return
@@ -218,22 +220,28 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                     net == NetKind.NONE -> "No internet"
                     c.connected -> "Online"
                     c.nodes > 0u || c.tor == TorState.STARTING -> "Connecting…"
-                    c.tor == null && c.helper == null -> "No node yet"
+                    c.tor == null && c.helper == null -> "Not reachable"
                     else -> "Not connected"
                 })
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Phone network", when (net) { NetKind.WIFI -> "Wi-Fi"; NetKind.MOBILE -> "Mobile data"; NetKind.OTHER -> "Connected"; NetKind.NONE -> "None" })
                 HorizontalDivider(color = Mesh.LineSoft)
-                Stat("Nodes connected", if (c.nodes == 0u) "None yet" else "${c.nodesConnected} of ${c.nodes}")
-                c.helper?.let { h ->
+                if (c.tor != null) {
+                    Stat("Contacts through Tor", torStatus(c.tor))
                     HorizontalDivider(color = Mesh.LineSoft)
+                }
+                if (c.nodes > 0u) {
+                    Stat("Nodes connected", "${c.nodesConnected} of ${c.nodes}")
+                    HorizontalDivider(color = Mesh.LineSoft)
+                }
+                c.helper?.let { h ->
                     Stat("This phone's helper", when (h) {
                         HelperState.OFF -> "Off"
                         HelperState.RUNNING -> "On"
                         HelperState.REACHABLE -> "On · reachable"
                     })
+                    HorizontalDivider(color = Mesh.LineSoft)
                 }
-                HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Relay reservations", "${c.relays}")
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Reachable directly", when (localReach) {
@@ -242,25 +250,16 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                     Reachability.UNKNOWN -> "Checking…"
                     null -> if (c.direct) "Yes" else "Not confirmed"
                 })
-                if (c.tor != null) {
-                    HorizontalDivider(color = Mesh.LineSoft)
-                    Stat("Contacts through Tor", torStatus(c.tor))
-                }
                 HorizontalDivider(color = Mesh.LineSoft)
                 Stat("Waiting to send", "${c.outbox}")
             }
         }
-        Text(
-            "COMMUNITY NODES", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
-            modifier = Modifier.padding(start = 20.dp, top = 24.dp, bottom = 8.dp),
-        )
         // Default nodes (P12-a) last: they are the fallback, used only when needed.
         val list = nodes.orEmpty().sortedBy { it.kind == NodeKind.DEFAULT }
-        if (list.isEmpty()) {
+        if (list.isNotEmpty()) {
             Text(
-                "A community node holds your mailbox while your phone is off, and helps phones find each other. It only ever sees scrambled data." +
-                    if (torSupported()) " Without one, messages go from phone to phone while Mesh runs on both." else " Mesh needs at least one.",
-                fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 20.dp),
+                "YOUR NODES", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+                modifier = Modifier.padding(start = 20.dp, top = 24.dp, bottom = 8.dp),
             )
         }
         var removing by remember { mutableStateOf<NodeStatus?>(null) }
@@ -296,18 +295,33 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel", color = Mesh.Muted) } },
             )
         }
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Outside the section below: removing a node reports here too.
+        message?.let { (text, isError) ->
+            Text(
+                text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            )
+        }
+        // Nodes are optional (docs/P13_PLAN.md): contacts reach each other
+        // without one, so nobody has to understand them first.
+        TextButton(onClick = { advanced = !advanced }, modifier = Modifier.padding(start = 8.dp, top = 12.dp)) {
+            Text(if (advanced) "Hide advanced" else "Advanced: use a node", color = Mesh.TealDark)
+        }
+        if (advanced) Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "A node is optional. It holds your messages while your phone is off, and groups need one. It only ever sees scrambled data.",
+                fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp,
+            )
             OutlinedTextField(
                 value = code, onValueChange = { code = it; message = null },
                 label = { Text("Node code (MESHNODE1:… or /ip4/…/p2p/…)") },
                 modifier = Modifier.fillMaxWidth(), maxLines = 4, shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Mesh.Teal, unfocusedBorderColor = Mesh.Field, focusedContainerColor = Mesh.Surface, unfocusedContainerColor = Mesh.Surface),
             )
-            message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
             PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
             SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
         }
-        RunANode { nav.navigate(Routes.SETTINGS) }
+        if (advanced) RunANode { nav.navigate(Routes.SETTINGS) }
         AutoDownloadRules(repo)
     }
 }
@@ -446,9 +460,9 @@ internal fun reachLine(c: ConnectionInfo, net: NetKind, localReach: Reachability
     c.tor != null || c.helper != null -> {
         val who = if (c.tor != null) "Tor doesn't work here right now, so contacts" else "Contacts"
         val where = if (net == NetKind.WIFI) "reach you on the same Wi-Fi only" else "can't reach you on this network"
-        "$who $where. A node below would help." to false
+        "$who $where." to false
     }
-    else -> "No node yet, so contacts can't reach you. Scan a friend's code or add a node below." to false
+    else -> "Contacts can't reach you yet. Turn on \u201cUse Tor when needed\u201d in Settings." to false
 }
 
 @Composable

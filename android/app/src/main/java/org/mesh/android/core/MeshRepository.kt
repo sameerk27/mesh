@@ -687,7 +687,7 @@ fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is start
  */
 fun Throwable.userMessage(): String = when (this) {
     is MeshException.NoIdentity -> msg
-    is MeshException.NoNode -> "Add a community node first, so others can leave messages for you."
+    is MeshException.NoNode -> "This phone can't be reached yet. Wait for Tor to connect. Groups also need a node to hold their mail: see Network, Advanced."
     is MeshException.InvalidInput -> msg
     is MeshException.NotFound -> msg
     is MeshException.Network -> "Network problem: $msg"

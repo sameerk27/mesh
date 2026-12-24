@@ -160,7 +160,7 @@ internal fun stripLine(c: ConnectionInfo?, net: NetKind): Pair<String, Boolean> 
         c.tor == null && c.helper == HelperState.OFF -> "This phone's helper is off · tap for details" to false
         c.tor != null || c.helper != null ->
             (if (net == NetKind.WIFI) "Same Wi-Fi only · tap for details" else "Not connected · tap for details") to false
-        else -> "No community node yet · tap to add one" to false
+        else -> "Contacts can't reach you yet · tap for details" to false
     }
 
 @Composable
