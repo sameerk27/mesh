@@ -1,6 +1,7 @@
 package org.mesh.android.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,21 +19,23 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WifiOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -40,8 +43,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -51,19 +52,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,9 +78,14 @@ import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
 import org.mesh.android.core.ToSend
 import org.mesh.android.core.TransferProgress
+import org.mesh.android.core.canChange
+import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
 import org.mesh.android.core.isVoice
+import org.mesh.android.core.messagePreview
+import org.mesh.android.core.ownReaction
 import org.mesh.android.core.userMessage
+import org.mesh.android.core.words
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.BackButton
@@ -112,9 +118,12 @@ internal fun waitingLine(net: NetKind, connected: Boolean, name: String, queued:
     }
 }
 
-/** Screens 3 and 11: a conversation, with the offline/queued banner. */
+/** A search result that is past what a chat keeps loaded. */
+internal const val TOO_FAR_BACK = "That message is further back than Mesh can show here."
+
+/** Screens 3 and 11: a conversation, with the offline/queued banner; [at] is a message to show first. */
 @Composable
-fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: Long) {
+fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: Long, at: String? = null) {
     val scope = rememberCoroutineScope()
     val contact by rememberLoad(repo, contactId) { contact(contactId) }
     // Paged (P11-a): the newest messages, and older ones as the user scrolls up.
@@ -135,6 +144,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
+    val actions = remember(contactId) { ChatActions(repo, scope) { error = it } }
     val player = rememberVoicePlayer(repo, contactId) { error = it }
     val note = repo.voice.notes.collectAsState().value[contactId]
     var menu by remember { mutableStateOf(false) }
@@ -146,6 +156,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     LaunchedEffect(sendError) {
         if (sendError != null) {
             error = sendError
+            draft = repo.drafts.value[contactId].orEmpty() // what couldn't be sent is in there
             repo.sendErrorShown(contactId)
         }
     }
@@ -178,9 +189,9 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         repo.io { repo.autoDownload(list) }
     }
 
-    fun sendMedia(p: List<PendingMedia>, original: Boolean) {
+    fun sendMedia(p: List<PendingMedia>, original: Boolean, caption: String?) {
         pending = null
-        repo.sendMediaInBackground(contactId, p.map { it.uri to it.kind }, original, answering?.id)
+        repo.sendMediaInBackground(contactId, p.map { it.uri to it.kind }, original, answering?.id, caption)
         answering = null
     }
 
@@ -206,16 +217,29 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         }
     }
 
-    fun jumpTo(id: String) {
+    fun jumpTo(id: String, missing: String? = null) {
         scope.launch {
             if (scrollToMessage(window, listState, id, before = if (window.messages.any { it.outgoing && it.status == MessageStatus.QUEUED }) 1 else 0)) {
                 flashed = id
                 delay(FLASH_MS)
                 if (flashed == id) flashed = null
+            } else if (missing != null) {
+                error = missing
             }
         }
     }
-    LaunchedEffect(answering) { if (answering != null) runCatching { focus.requestFocus() } }
+    // Opened from a search result. Once: coming back from a photo stays where one was.
+    var arrived by rememberSaveable(at) { mutableStateOf(at == null) }
+    LaunchedEffect(at, window.loaded) {
+        if (at != null && !arrived && window.loaded) {
+            arrived = true
+            jumpTo(at, TOO_FAR_BACK)
+        }
+    }
+    LaunchedEffect(answering, actions.editing) {
+        if (answering != null || actions.editing != null) runCatching { focus.requestFocus() }
+    }
+    BackHandler(enabled = actions.editing != null) { actions.stopEditing() }
 
     Column(Modifier.fillMaxSize().imePadding()) {
         // Header
@@ -239,6 +263,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     Icon(Icons.Filled.MoreVert, contentDescription = "Conversation options", tint = Mesh.Ink)
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Search") }, onClick = { menu = false; nav.navigate(Routes.search(contactId)) })
                     DropdownMenuItem(text = { Text("Safety number") }, onClick = { menu = false; nav.navigate(Routes.safety(contactId)) })
                     if (c?.status == ContactStatus.ACCEPTED) {
                         val muted = contactId in repo.mutedContacts.collectAsState().value
@@ -307,6 +332,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             }
         }
 
+        // What is done to a message afterwards goes out like a message, and only to an app that knows it.
+        val canChange = c?.status == ContactStatus.ACCEPTED && c.supportsChanges
         val reversed = list.asReversed()
         val held = remember(list) { list.associateBy { it.id } }
         LazyColumn(
@@ -335,21 +362,24 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                         )
                     }
                     val quote = rememberQuote(repo, m, held, c?.displayName ?: "")
-                    Bubble(
+                    if (m.isSystem) SystemLine(m) else Bubble(
                         m, c?.displayName ?: "", transfers[m.id], player,
                         onOpen = { nav.navigate(Routes.media(contactId, m.id)) },
                         onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
-                        onRetry = if (m.outgoing && m.status == MessageStatus.FAILED) ({
+                        onRetry = if (m.outgoing && m.status == MessageStatus.FAILED && !m.isDeleted) ({
                             scope.launch {
                                 runCatching { repo.io { resend(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
                             }
                         }) else null,
                         onDelete = { deleting = m },
-                        onReply = if (c?.status == ContactStatus.ACCEPTED) ({ answering = m }) else null,
+                        onReply = if (c?.status == ContactStatus.ACCEPTED && !m.isDeleted) ({ actions.stopEditing(); answering = m }) else null,
                         onForward = if (m.canForward) ({ repo.pickChatsFor(ToSend.Forward(m)) }) else null,
                         quote = quote,
                         onQuote = quote?.id?.let { id -> { jumpTo(id) } },
                         flash = flashed == m.id,
+                        onReact = if (canChange && !m.isDeleted) ({ actions.react(m, it) }) else null,
+                        onReactions = { actions.reactionsOf = m.id },
+                        onEdit = if (canChange && note == null && m.canEdit(System.currentTimeMillis())) ({ answering = null; actions.edit(m) }) else null,
                     )
                 }
             }
@@ -385,20 +415,32 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             }
         }
         pending?.let { p ->
-            SendMediaDialog(p, c?.displayName ?: "", onSend = { sendMedia(p, it) }, onDismiss = { pending = null })
+            SendMediaDialog(p, c?.displayName ?: "", onSend = { original, caption -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
         }
         deleting?.let { m ->
-            DeleteMessageDialog("${c?.displayName ?: "They"} keeps their copy.", onDismiss = { deleting = null }, onDelete = {
+            fun letGo() {
                 deleting = null
                 if (answering?.id == m.id) answering = null
+                if (actions.editing?.id == m.id) actions.stopEditing()
                 if (player.current == m.id) player.stop()
-                scope.launch {
-                    runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
-                }
-            })
+            }
+            DeleteMessageDialog(
+                "${c?.displayName ?: "They"} keeps their copy.",
+                onDismiss = { deleting = null },
+                onDelete = {
+                    letGo()
+                    scope.launch {
+                        runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
+                    }
+                },
+                onEveryone = if (canChange && m.canChange(System.currentTimeMillis())) ({ letGo(); actions.deleteForEveryone(m) }) else null,
+            )
         }
+        ReactionsShown(actions, list)
         HorizontalDivider(color = Mesh.Line)
         answering?.let { m -> ReplyBar(quoteOf(m, c?.displayName ?: "")) { answering = null } }
+        val editing = actions.editing
+        if (editing != null) ReplyBar(Quote(null, "Editing", messagePreview(editing)), cancel = "Stop editing") { actions.stopEditing() }
         if (note != null) VoiceBar(note, onDiscard = { repo.voice.discard(contactId) }, onSend = ::sendVoice)
         else Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
@@ -406,27 +448,32 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val blocked = c?.status == org.mesh.ffi.ContactStatus.BLOCKED
-            AttachButton(enabled = !blocked && preparing == null) { pending = it; error = null }
-            TextField(
-                value = if (blocked) "" else draft,
-                onValueChange = { edit(it); repo.typed(contactId, it); error = null },
+            AttachButton(enabled = !blocked && preparing == null && editing == null) { pending = it; error = null }
+            MessageField(
+                if (blocked) "" else if (editing != null) actions.editText else draft,
+                onChange = {
+                    if (editing != null) {
+                        actions.editText = it
+                    } else {
+                        edit(it)
+                        repo.typed(contactId, it)
+                    }
+                    error = null
+                },
                 enabled = !blocked,
-                placeholder = { Text(if (blocked) "You blocked this contact" else if (offline) "Message (sends when online)" else "Message") },
-                modifier = Modifier.weight(1f).focusRequester(focus).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
-                shape = RoundedCornerShape(22.dp),
-                maxLines = 5,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Mesh.Ground, unfocusedContainerColor = Mesh.Ground, disabledContainerColor = Mesh.Ground,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
-                ),
+                placeholder = when {
+                    blocked -> "You blocked this contact"
+                    editing != null -> "Edit message"
+                    offline -> "Message (sends when online)"
+                    else -> "Message"
+                },
+                focus, Modifier.weight(1f),
             )
-            if (draft.isBlank() && !blocked) MicButton(repo, contactId, player) { error = it }
-            else IconButton(
-                onClick = ::send,
-                enabled = draft.isNotBlank() && !blocked,
-                modifier = Modifier.size(44.dp).clip(CircleShape).background(if (draft.isNotBlank()) Mesh.Teal else Mesh.Outline),
-            ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp)) }
+            when {
+                editing != null -> RoundButton(Icons.Filled.Check, "Save", enabled = actions.canSave && !blocked, onClick = actions::save)
+                draft.isBlank() && !blocked -> MicButton(repo, contactId, player) { error = it }
+                else -> RoundButton(Icons.AutoMirrored.Filled.Send, "Send", enabled = draft.isNotBlank() && !blocked, onClick = ::send)
+            }
         }
     }
 }
@@ -458,6 +505,7 @@ private fun Subtitle(c: ContactItem?, path: DeliveryPath?, typing: Boolean) {
  * One message bubble. In a group, [sender] names the author of an incoming
  * message and [onInfo] opens the per-member status sheet of our own.
  * [quote] is the message it answers; [flash] sets it off after a jump to it.
+ * [onReact] gets an emoji, [onReactions] shows who reacted.
  */
 @OptIn(ExperimentalFoundationApi::class) // combinedClickable, on older foundation versions
 @Composable
@@ -477,16 +525,20 @@ internal fun Bubble(
     quote: Quote? = null,
     onQuote: (() -> Unit)? = null,
     flash: Boolean = false,
+    onReact: ((String) -> Unit)? = null,
+    onReactions: () -> Unit = {},
+    onEdit: (() -> Unit)? = null,
 ) {
     val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
-    // Long press (P11-d): copy the text, send a failed message again, or
-    // delete it from this phone. System lines have no menu.
+    // Long press (P11-d): react, copy the text, change it, send a failed
+    // message again, or delete it. System lines have no menu.
     var menu by remember { mutableStateOf(false) }
+    var moreReactions by remember { mutableStateOf(false) }
     @Suppress("DEPRECATION") // LocalClipboard is suspend-only; setText is all this needs
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    val text = m.text?.takeIf { m.media == null }
-    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null || onForward != null)
+    val text = m.words
+    val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null || onForward != null || onReact != null)
     val links = remember(text) { text?.let(::findLinks).orEmpty() }
     val uris = LocalUriHandler.current
     val haptics = LocalHapticFeedback.current
@@ -530,17 +582,26 @@ internal fun Bubble(
             if (quote != null) {
                 QuoteBox(quote, if (m.outgoing && !queued) Color.White else Mesh.TealDark, fg, Modifier.padding(bottom = 6.dp), onQuote)
             }
-            if (m.media?.isVoice == true) {
+            if (m.isDeleted) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Outlined.Block, contentDescription = null, tint = meta, modifier = Modifier.size(15.dp))
+                    Text(messagePreview(m), color = meta, fontSize = 14.sp, fontStyle = FontStyle.Italic)
+                }
+            } else if (m.media?.isVoice == true) {
                 VoiceContent(m, player, progress, fg, onDownload)
             } else if (m.media != null) {
                 MediaContent(m, progress, fg, onOpen, onDownload)
-            } else if (links.isNotEmpty()) {
-                LinkedText(
-                    m.text ?: "", links, fg, ::openLink, onTap = onInfo,
-                    onLongPress = if (hasMenu) ({ haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }) else null,
-                )
-            } else {
-                Text(m.text ?: "", color = fg, fontSize = 15.sp, lineHeight = 21.sp)
+            }
+            // A photo's caption is as wide as the photo.
+            if (text != null) Box(if (m.media != null) Modifier.width(240.dp).padding(top = 6.dp) else Modifier) {
+                if (links.isNotEmpty()) {
+                    LinkedText(
+                        text, links, fg, ::openLink, onTap = onInfo,
+                        onLongPress = if (hasMenu) ({ haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }) else null,
+                    )
+                } else {
+                    Text(text, color = fg, fontSize = 15.sp, lineHeight = 21.sp)
+                }
             }
             Row(
                 Modifier.align(Alignment.End).padding(top = 4.dp),
@@ -554,11 +615,13 @@ internal fun Bubble(
                     m.status == MessageStatus.FAILED -> "$time · Not sent"
                     else -> time
                 }
-                Text(label, fontSize = 11.sp, color = meta)
-                if (m.outgoing) StatusIcon(m.status, meta, if (queued) meta else Color.White)
+                if (m.expiresAtMs != null) Icon(Icons.Outlined.Timer, contentDescription = "Disappears", tint = meta, modifier = Modifier.size(12.dp))
+                Text(if (m.edited && !m.isDeleted) "Edited · $label" else label, fontSize = 11.sp, color = meta)
+                if (m.outgoing && !m.isDeleted) StatusIcon(m.status, meta, if (queued) meta else Color.White)
             }
         }
-        if (m.outgoing && m.status == MessageStatus.FAILED) {
+        if (m.reactions.isNotEmpty()) ReactionPill(m.reactions, onReactions)
+        if (m.outgoing && m.status == MessageStatus.FAILED && !m.isDeleted) {
             Row(
                 Modifier.padding(top = 2.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -574,6 +637,9 @@ internal fun Bubble(
         }
     }
     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        if (onReact != null) {
+            ReactionBar(m.ownReaction, onPick = { menu = false; onReact(it) }, onMore = { menu = false; moreReactions = true })
+        }
         if (onReply != null) {
             DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; onReply() })
         }
@@ -593,6 +659,9 @@ internal fun Bubble(
                 clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
             })
         }
+        if (onEdit != null) {
+            DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; onEdit() })
+        }
         if (onRetry != null) {
             DropdownMenuItem(text = { Text("Send again") }, onClick = { menu = false; onRetry() })
         }
@@ -601,16 +670,7 @@ internal fun Bubble(
         }
     }
     }
-}
-
-/** Ask before deleting a message from this phone (P11-d, D18). */
-@Composable
-internal fun DeleteMessageDialog(othersKeep: String, onDelete: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Delete this message?") },
-        text = { Text("It's deleted from this phone only. $othersKeep") },
-        confirmButton = { TextButton(onClick = onDelete) { Text("Delete", color = Mesh.Red) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+    if (moreReactions && onReact != null) {
+        MoreReactionsDialog(m.ownReaction, onPick = { moreReactions = false; onReact(it) }, onDismiss = { moreReactions = false })
+    }
 }

@@ -96,15 +96,15 @@ internal fun QuoteBox(quote: Quote, accent: Color, fg: Color, modifier: Modifier
     }
 }
 
-/** Above the input while answering a message. */
+/** Above the input while answering a message, or changing one. */
 @Composable
-internal fun ReplyBar(quote: Quote, onCancel: () -> Unit) {
+internal fun ReplyBar(quote: Quote, cancel: String = "Cancel reply", onCancel: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Mesh.Surface).padding(start = 12.dp, end = 4.dp, top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         QuoteBox(quote, Mesh.TealDark, Mesh.Ink, Modifier.weight(1f))
-        IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = "Cancel reply", tint = Mesh.Muted) }
+        IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = cancel, tint = Mesh.Muted) }
     }
 }
 

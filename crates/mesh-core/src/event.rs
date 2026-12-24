@@ -10,7 +10,7 @@ use crate::{CoreError, Result};
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageBody {
     Text(String),
-    Media(MediaManifest),
+    Media(Box<MediaManifest>),
     /// A system line made on this device ("Alice added Bob", §5.5.4 step 8).
     System(String),
     /// Its author deleted it for everyone (§5.6).
@@ -79,7 +79,7 @@ impl TryFrom<MessageRow> for MessageView {
             MessageKind::Text => MessageBody::Text(
                 String::from_utf8(m.body).map_err(|_| CoreError::Rejected("stored text is not UTF-8"))?,
             ),
-            MessageKind::Media => MessageBody::Media(MediaManifest::decode(m.body.as_slice())?),
+            MessageKind::Media => MessageBody::Media(Box::new(MediaManifest::decode(m.body.as_slice())?)),
             MessageKind::System => MessageBody::System(
                 String::from_utf8(m.body).map_err(|_| CoreError::Rejected("stored text is not UTF-8"))?,
             ),

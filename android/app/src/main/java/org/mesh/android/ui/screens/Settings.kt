@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,9 +51,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
+import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.userMessage
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Push
+import org.mesh.android.ui.attempt
+import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
@@ -101,14 +105,18 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             Text("Settings", style = MaterialTheme.typography.headlineSmall)
         }
 
-        // ───── Your name (R6) ─────
+        // ───── Your name (R6) and photo ─────
         val me by repo.me.collectAsState()
         var renaming by remember { mutableStateOf(false) }
-        Heading("YOUR NAME")
+        Heading("YOU")
         Card {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(me?.displayName ?: "", Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = { renaming = true }, enabled = me != null) { Text("Change") }
+                TextButton(onClick = { renaming = true }, enabled = me != null) { Text("Change name") }
+            }
+            if (me != null) {
+                HorizontalDivider(color = Mesh.LineSoft)
+                MyPhoto(repo, me?.displayName ?: "")
             }
         }
         if (renaming) RenameDialog(repo, me?.displayName ?: "") { renaming = false }
@@ -235,6 +243,43 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
         }
         Heading("BACKUP")
         Card { BackupSettings(repo) }
+    }
+}
+
+/** The photo people see next to our name. */
+@Composable
+private fun MyPhoto(repo: MeshRepository, name: String) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val has = 0L in repo.photos.collectAsState().value
+    var working by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun change(photo: suspend () -> ByteArray?) {
+        working = true
+        error = null
+        scope.launch {
+            attempt { repo.changePhoto(photo()) }.onFailure { error = it.userMessage() }
+            working = false
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) change { MediaPrep.profilePhoto(context, uri) }
+    }
+    Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Avatar(0L, name, 56.dp)
+            Column(Modifier.weight(1f)) {
+                Row {
+                    TextButton(enabled = !working, onClick = {
+                        repo.lock.leavingOnPurpose()
+                        pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }) { Text(if (working) "Saving…" else if (has) "Change photo" else "Add a photo") }
+                    if (has) TextButton(enabled = !working, onClick = { change { null } }) { Text("Remove", color = Mesh.Red) }
+                }
+            }
+        }
+        Body("Only your contacts get it, encrypted like a message. People you share a group with but haven't added see your first letter.")
+        error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
     }
 }
 

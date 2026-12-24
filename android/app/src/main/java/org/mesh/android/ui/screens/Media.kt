@@ -24,8 +24,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
@@ -44,6 +47,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -55,6 +59,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +75,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -277,13 +283,25 @@ internal fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
 /** A picked item waiting for confirmation (screen 10). */
 data class PendingMedia(val uri: Uri, val kind: MediaKind)
 
-/** Paperclip button: photo/video picker (no storage permission) or any files, several at once. */
+/** Paperclip button: the camera, the photo/video picker (no storage permission) or any files, several at once. */
 @Composable
 fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
     val context = LocalContext.current
     // Coming back from the picker must not trigger the app lock.
     val lock = (context.applicationContext as org.mesh.android.MeshApp).repo.lock
     var menu by remember { mutableStateOf(false) }
+    // Saved: turning the phone to take the photo starts the screen over.
+    var camera by rememberSaveable { mutableStateOf(false) }
+    val hasCamera = remember { context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY) }
+    val locked by lock.locked.collectAsState()
+    LaunchedEffect(locked) { if (locked) camera = false }
+    if (camera) CameraDialog(
+        onTaken = {
+            camera = false
+            onPicked(listOf(PendingMedia(it, MediaKind.IMAGE)))
+        },
+        onDismiss = { camera = false },
+    )
     fun picked(uris: List<Uri>) {
         // The file picker has no limit of its own.
         if (uris.isNotEmpty()) onPicked(uris.take(MAX_SHARED_FILES).map { PendingMedia(it, MediaPrep.kindOf(context, it)) })
@@ -298,6 +316,7 @@ fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
             Icon(Icons.Filled.AttachFile, contentDescription = "Attach", tint = if (enabled) Mesh.Muted else Mesh.Outline)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (hasCamera) DropdownMenuItem(text = { Text("Take a photo") }, onClick = { menu = false; camera = true })
             DropdownMenuItem(text = { Text("Photo or video") }, onClick = {
                 menu = false
                 lock.leavingOnPurpose()
@@ -330,9 +349,7 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 when (pending.kind) {
-                    MediaKind.IMAGE -> context.contentResolver.openInputStream(pending.uri).use { s ->
-                        BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = 8 })
-                    }
+                    MediaKind.IMAGE -> MediaPrep.preview(context, pending.uri)
                     MediaKind.VIDEO -> android.media.MediaMetadataRetriever().let { r ->
                         try {
                             r.setDataSource(context, pending.uri)
@@ -351,20 +368,25 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
 
 /** Screen 10: confirm photos, videos or files before they are prepared and sent. */
 @Composable
-fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean) -> Unit, onDismiss: () -> Unit) {
+fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean, caption: String?) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var original by remember { mutableStateOf(false) }
+    var caption by remember { mutableStateOf("") }
     val kinds = pending.map { it.kind }
     val seen = pending.filter { it.kind != MediaKind.FILE }
     val files by androidx.compose.runtime.produceState("", pending) {
         val picked = pending.filter { it.kind == MediaKind.FILE }
         value = withContext(Dispatchers.IO) { sharedSummary(null, picked.map { MediaPrep.fileName(context, it.uri) }) }
     }
+    fun drop() {
+        pending.forEach { MediaPrep.discard(context, it.uri) } // a photo just taken here
+        onDismiss()
+    }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::drop,
         title = { Text("Send ${mediaCount(kinds)} to $name?") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (seen.size == 1) {
                     rememberPreview(seen.single())?.let {
                         Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
@@ -381,6 +403,10 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                         }
                     }
                 }
+                OutlinedTextField(
+                    caption, { caption = it }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                )
                 if (files.isNotEmpty()) Text(files, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(
                     kinds.distinct().sorted().joinToString(" ") { kind ->
@@ -400,8 +426,8 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onSend(original) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Mesh.Muted) } },
+        confirmButton = { TextButton(onClick = { onSend(original, caption.trim().ifEmpty { null }) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
+        dismissButton = { TextButton(onClick = ::drop) { Text("Cancel", color = Mesh.Muted) } },
     )
 }
 
@@ -475,6 +501,14 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
                     Icon(Icons.Outlined.SaveAlt, contentDescription = "Save a copy", tint = Color.White)
                 }
             }
+        }
+        val caption = media?.caption
+        if (file != null && error == null && caption != null && media?.mime?.startsWith("image/") == true) {
+            Text(
+                caption, color = Color.White, fontSize = 15.sp, lineHeight = 21.sp, maxLines = 6, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
+                    .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+            )
         }
         if (file != null && error != null) {
             Text(error!!, color = Mesh.Red, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp))

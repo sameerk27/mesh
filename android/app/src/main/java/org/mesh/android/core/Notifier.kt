@@ -28,7 +28,15 @@ import org.mesh.android.R
  */
 class Notifier(private val context: Context, private val settings: AppSettings) {
     private val nm = NotificationManagerCompat.from(context)
-    private val lines = HashMap<Long, ArrayDeque<String>>()
+    private val lines = HashMap<Long, ArrayDeque<Line>>()
+
+    /** One line of a chat's notification, and the message it is about. */
+    private class Line(val id: String?, val text: String)
+
+    /** What it takes to show a chat's notification again without its last line. */
+    private class Shown(val name: String, val canReply: Boolean)
+
+    private val shown = HashMap<Long, Shown>()
     private var hiddenCount = 0
 
     /** Notifications are allowed (API 33+ asks at runtime). */
@@ -44,7 +52,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
      * on: they would let anyone holding the phone write as its owner.
      */
     @Synchronized
-    fun message(contact: Long, name: String, preview: String, canReply: Boolean = false) {
+    fun message(contact: Long, name: String, preview: String, canReply: Boolean = false, id: String? = null) {
         if (!allowed()) return
         if (settings.hidePreviews.value) {
             hiddenCount++
@@ -52,7 +60,33 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
             post(HIDDEN_ID, base(MESSAGES, null).setContentTitle(context.getString(R.string.app_name)).setContentText(text).setNumber(hiddenCount))
             return
         }
-        show(contact, name, preview, canReply)
+        show(contact, name, Line(id, preview), canReply)
+    }
+
+    /** The messages a chat's notification shows. */
+    @Synchronized
+    fun shownIn(contact: Long): List<String> = lines[contact].orEmpty().mapNotNull { it.id }
+
+    /** Message [id] was deleted, or its time was up: it must not stay readable here. */
+    @Synchronized
+    fun gone(contact: Long, id: String) = change(contact) { recent -> recent.filter { it.id != id } }
+
+    /** Message [id] says something else now. */
+    @Synchronized
+    fun edited(contact: Long, id: String, text: String) =
+        change(contact) { recent -> recent.map { if (it.id == id) Line(id, text) else it } }
+
+    private fun change(contact: Long, to: (List<Line>) -> List<Line>) {
+        val s = shown[contact] ?: return
+        val left = to(lines[contact] ?: return)
+        if (left.isEmpty()) {
+            lines.remove(contact)
+            shown.remove(contact)
+            nm.cancel(chatId(contact))
+        } else if (allowed() && !settings.hidePreviews.value) {
+            lines[contact] = ArrayDeque(left)
+            build(contact, s.name, s.canReply) { setSilent(true) }
+        }
     }
 
     /**
@@ -62,11 +96,12 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     @Synchronized
     fun replied(contact: Long, name: String, text: String) {
         if (allowed() && !settings.hidePreviews.value) {
-            show(contact, name, context.getString(R.string.notify_you, text), canReply = false) { setSilent(true).setTimeoutAfter(REPLIED_MS) }
+            show(contact, name, Line(null, context.getString(R.string.notify_you, text)), canReply = false) { setSilent(true).setTimeoutAfter(REPLIED_MS) }
         } else {
             nm.cancel(chatId(contact))
         }
         lines.remove(contact)
+        shown.remove(contact)
     }
 
     /** What the user answered from the notification waits in the chat as a draft. */
@@ -74,16 +109,23 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     fun notSent(contact: Long, name: String) {
         if (!allowed()) return
         if (settings.hidePreviews.value) nm.cancel(chatId(contact))
-        else show(contact, name, context.getString(R.string.notify_not_sent), canReply = false)
+        else show(contact, name, Line(null, context.getString(R.string.notify_not_sent)), canReply = false)
     }
 
     /** Add [line] to the chat's notification. */
-    private fun show(contact: Long, name: String, line: String, canReply: Boolean, more: NotificationCompat.Builder.() -> Unit = {}) {
+    private fun show(contact: Long, name: String, line: Line, canReply: Boolean, more: NotificationCompat.Builder.() -> Unit = {}) {
         val recent = lines.getOrPut(contact) { ArrayDeque() }
         recent.addLast(line)
         while (recent.size > MAX_LINES) recent.removeFirst()
+        shown[contact] = Shown(name, canReply)
+        build(contact, name, canReply, more)
+    }
+
+    /** Post a chat's notification with the [lines] it has. */
+    private fun build(contact: Long, name: String, canReply: Boolean, more: NotificationCompat.Builder.() -> Unit) {
+        val recent = lines[contact].orEmpty()
         val style = NotificationCompat.InboxStyle()
-        recent.forEach { style.addLine(it) }
+        recent.forEach { style.addLine(it.text) }
         val public = base(MESSAGES, contact)
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(context.getString(R.string.notify_new_message))
@@ -92,7 +134,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
             chatId(contact),
             base(MESSAGES, contact)
                 .setContentTitle(name)
-                .setContentText(line)
+                .setContentText(recent.lastOrNull()?.text)
                 .setStyle(style)
                 .setNumber(recent.size)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -148,6 +190,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     @Synchronized
     fun clear(contact: Long) {
         lines.remove(contact)
+        shown.remove(contact)
         nm.cancel(chatId(contact))
         nm.cancel(REQUEST_ID_BASE + (contact % 100_000).toInt())
         if (hiddenCount > 0) {
@@ -171,6 +214,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     @Synchronized
     fun hideShown() {
         lines.clear()
+        this.shown.clear()
         val shown = runCatching {
             context.getSystemService(NotificationManager::class.java).activeNotifications.map { it.id }
         }.getOrDefault(emptyList())

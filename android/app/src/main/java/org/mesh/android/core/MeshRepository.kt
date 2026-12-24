@@ -8,6 +8,7 @@ import android.util.Log
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +68,19 @@ class MeshRepository(context: Context) : EventListener {
     private val _mutedContacts = MutableStateFlow<Set<Long>>(emptySet())
     /** Contacts whose messages don't notify; a group carries its own flag. */
     val mutedContacts: StateFlow<Set<Long>> = _mutedContacts.asStateFlow()
+
+    private val _pinned = MutableStateFlow<List<Long>>(emptyList())
+    /** Chats kept at the top of the list, by chat key; the last one pinned first. */
+    val pinned: StateFlow<List<Long>> = _pinned.asStateFlow()
+
+    private val _archived = MutableStateFlow<Set<Long>>(emptySet())
+    /** Chats put away, by chat key. */
+    val archived: StateFlow<Set<Long>> = _archived.asStateFlow()
+
+    private val _photos = MutableStateFlow<Map<Long, Int>>(emptyMap())
+    private val photoSeq = AtomicInteger()
+    /** Contacts who have a photo (0 is us), each with a number that is another one once the photo is. */
+    val photos: StateFlow<Map<Long, Int>> = _photos.asStateFlow()
 
     private val _uiVisible = MutableStateFlow(false)
     /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
@@ -161,20 +175,37 @@ class MeshRepository(context: Context) : EventListener {
      * group) in the app's scope, not the screen's: converting a video takes
      * a while, and leaving the chat must not cancel a send the user confirmed.
      */
-    fun sendMediaInBackground(chat: Long, items: List<Pair<Uri, MediaKind>>, original: Boolean, replyTo: String?) {
+    fun sendMediaInBackground(chat: Long, items: List<Pair<Uri, MediaKind>>, original: Boolean, replyTo: String?, caption: String?) {
         _sendErrors.update { it - chat }
         scope.launch {
             items.forEachIndexed { i, (uri, kind) ->
                 // Only the first answers the message, or each would quote it.
-                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }) { MediaPrep.prepare(app, uri, kind, original) }
+                // The caption goes under the last, so that it stands below them all.
+                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }, caption.takeIf { i == items.lastIndex }) {
+                    try {
+                        MediaPrep.prepare(app, uri, kind, original)
+                    } finally {
+                        MediaPrep.discard(app, uri)
+                    }
+                }
             }
         }
     }
 
-    /** Prepare one photo, video or file, and send it to each of [chats]; one that can't get it says so. */
-    private suspend fun sendMediaTo(chats: List<Long>, kind: MediaKind, replyTo: String?, prepare: suspend () -> PreparedMedia) {
+    /**
+     * Prepare one photo, video or file, and send it to each of [chats]; one
+     * that can't get it says so, and has the [caption] as its draft.
+     */
+    private suspend fun sendMediaTo(
+        chats: List<Long>,
+        kind: MediaKind,
+        replyTo: String?,
+        caption: String?,
+        prepare: suspend () -> PreparedMedia,
+    ) {
         fun failed(chat: Long, e: Exception) {
             Log.w(TAG, "media send failed", e)
+            if (caption != null) setDraft(chat, restoredDraft(caption, _drafts.value[chat].orEmpty()))
             _sendErrors.update { it + (chat to e.userMessage()) }
         }
         _preparing.update { it + chats.associateWith { kind } }
@@ -183,7 +214,7 @@ class MeshRepository(context: Context) : EventListener {
             try {
                 for (chat in chats) {
                     try {
-                        sendPrepared(chat, p, replyTo)
+                        sendPrepared(chat, p, replyTo, caption)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -228,15 +259,17 @@ class MeshRepository(context: Context) : EventListener {
                         media.mime.startsWith("video/") -> MediaKind.VIDEO
                         else -> MediaKind.FILE
                     }
-                    sendMediaTo(chats, kind, null) { forwarded(item.message.id, media) }
+                    sendMediaTo(chats, kind, null, media.caption) { forwarded(item.message.id, media) }
                 }
             }
             is ToSend.Shared -> scope.launch {
+                // Words shared with one photo belong to it.
+                val caption = item.text.takeIf { item.files.size == 1 }
                 for (uri in item.files) {
                     val kind = withContext(Dispatchers.IO) { runCatching { MediaPrep.kindOf(app, uri) }.getOrDefault(MediaKind.FILE) }
-                    sendMediaTo(chats, kind, null) { MediaPrep.prepare(app, uri, kind, original = false) }
+                    sendMediaTo(chats, kind, null, caption) { MediaPrep.prepare(app, uri, kind, original = false) }
                 }
-                item.text?.let { text(it) }
+                if (caption == null) item.text?.let { text(it) }
             }
         }
     }
@@ -260,7 +293,7 @@ class MeshRepository(context: Context) : EventListener {
         _sendErrors.update { it - chat }
         scope.launch {
             try {
-                sendPrepared(chat, PreparedMedia(note.file, VOICE_MIME, 0, 0, (note.durationMs ?: 0L).toInt(), ByteArray(0)), replyTo)
+                sendPrepared(chat, PreparedMedia(note.file, VOICE_MIME, 0, 0, (note.durationMs ?: 0L).toInt(), ByteArray(0)), replyTo, null)
                 note.file.delete()
             } catch (e: CancellationException) {
                 throw e
@@ -342,6 +375,47 @@ class MeshRepository(context: Context) : EventListener {
             .onSuccess { _drafts.value = it }.onFailure { Log.w(TAG, "could not load drafts", it) }
         runCatching { c.mutedContacts().toSet() }
             .onSuccess { _mutedContacts.value = it }.onFailure { Log.w(TAG, "could not load mutes", it) }
+        loadPlaces(c)
+        loadPhotos(c)
+    }
+
+    private fun loadPlaces(c: MeshClient) {
+        runCatching { c.pinnedChats() to c.archivedChats().toSet() }.onSuccess { (pinned, archived) ->
+            _pinned.value = pinned
+            _archived.value = archived
+        }.onFailure { Log.w(TAG, "could not load pinned and archived chats", it) }
+    }
+
+    suspend fun pinChat(chat: Long, on: Boolean): Unit = io {
+        setPinned(chat, on)
+        loadPlaces(this)
+    }
+
+    suspend fun archiveChat(chat: Long, on: Boolean): Unit = io {
+        setArchived(chat, on)
+        loadPlaces(this)
+    }
+
+    /** A new message in an archived chat brings the chat back, unless it is muted. */
+    private fun bringBack(chat: Long, muted: Boolean) {
+        if (muted || chat !in _archived.value) return
+        scope.launch { runCatching { archiveChat(chat, false) }.onFailure { Log.w(TAG, "could not take a chat out of the archive", it) } }
+    }
+
+    /** See who has a photo now; [changed] may have another one than before. */
+    private fun loadPhotos(c: MeshClient, changed: Long? = null) {
+        runCatching { c.withPhoto() }.onSuccess { ids ->
+            _photos.update { old -> ids.associateWith { id -> old[id].takeIf { id != changed } ?: photoSeq.incrementAndGet() } }
+        }.onFailure { Log.w(TAG, "could not load who has a photo", it) }
+    }
+
+    /** Someone became a contact: the photo they sent may show now. */
+    suspend fun contactAccepted(): Unit = io { loadPhotos(this) }
+
+    /** Our photo, from [MediaPrep.profilePhoto]; null takes it away. Our contacts get it. */
+    suspend fun changePhoto(photo: ByteArray?): Unit = io {
+        setMyPhoto(photo)
+        loadPhotos(this, changed = 0L)
     }
 
     private val draftWrites = ConcurrentHashMap<Long, Job>()
@@ -376,6 +450,9 @@ class MeshRepository(context: Context) : EventListener {
     fun contactRemoved(contact: Long) {
         chatDeleted(contact)
         _mutedContacts.update { it - contact }
+        _pinned.update { it - contact }
+        _archived.update { it - contact }
+        _photos.update { it - contact }
         settings.forgetContact(contact)
         notifier.clear(contact)
     }
@@ -385,7 +462,7 @@ class MeshRepository(context: Context) : EventListener {
         _mutedContacts.update { if (muted) it + contact else it - contact }
     }
 
-    private fun PreparedMedia.outgoing(replyTo: String?) = OutgoingMedia(
+    private fun PreparedMedia.outgoing(replyTo: String?, caption: String?) = OutgoingMedia(
         path = file.absolutePath,
         mime = mime,
         width = width.toUInt(),
@@ -394,6 +471,7 @@ class MeshRepository(context: Context) : EventListener {
         thumbnail = thumbnail,
         fileName = name,
         replyTo = replyTo,
+        caption = caption,
     )
 
     private val _typing = MutableStateFlow<Set<Long>>(emptySet())
@@ -409,7 +487,21 @@ class MeshRepository(context: Context) : EventListener {
     }
 
     /** A message was edited, deleted, reacted to or disappeared, or the chat's timer was set. */
-    override fun onChatChanged(contact: Long, group: Long?, message: String?) = guard("onChatChanged") { refresh() }
+    override fun onChatChanged(contact: Long, group: Long?, message: String?) = guard("onChatChanged") {
+        val chat = if (group != null) groupKey(group) else contact
+        // What a notification still shows must follow.
+        val shown = notifier.shownIn(chat).filter { message == null || it == message }
+        if (shown.isNotEmpty()) scope.launch(Dispatchers.IO) {
+            for (id in shown) {
+                val now = runCatching { client.message(id) }
+                when {
+                    now.exceptionOrNull() is MeshException.NotFound || now.getOrNull()?.isDeleted == true -> notifier.gone(chat, id)
+                    now.getOrNull()?.edited == true -> now.getOrNull()?.let { notifier.edited(chat, id, notificationLine(it)) }
+                }
+            }
+        }
+        refresh()
+    }
 
     /** Whom we last told that we're typing, and when. */
     @Volatile private var typingTold: Pair<Long, Long>? = null
@@ -432,8 +524,9 @@ class MeshRepository(context: Context) : EventListener {
     fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
 
     /** Returns once the core has encrypted [p] into its store; its file can go then. */
-    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?) {
-        io { if (chat < 0) sendGroupMedia(-chat, p.outgoing(replyTo)) else sendMedia(chat, p.outgoing(replyTo)) }
+    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?, caption: String?) {
+        val media = p.outgoing(replyTo, caption)
+        io { if (chat < 0) sendGroupMedia(-chat, media) else sendMedia(chat, media) }
         refresh()
     }
 
@@ -811,23 +904,25 @@ class MeshRepository(context: Context) : EventListener {
     override fun onMessage(message: MessageItem) = guard("onMessage") {
         if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
         if (message.group == null && !message.outgoing) onTyping(message.contact, false)
+        // Groups share the per-chat notifications under a negative key.
         val group = message.group
-        if (group != null) {
-            // Groups share the per-chat notifications under a negative key.
-            val key = groupKey(group)
-            if (!message.outgoing && !message.isSystem && !(uiVisible && openChat == key)) {
-                val g = runCatching { client.group(group) }.getOrNull()
-                if (g != null && !g.muted) {
-                    val who = message.senderName ?: "Someone"
-                    notifier.message(key, g.name, "$who: ${messagePreview(message)}", canReply = !lock.enabled.value)
-                }
+        val chat = if (group != null) groupKey(group) else message.contact
+        // Deleted: that it was got here before the message did.
+        val news = !message.outgoing && !message.isSystem && !message.isDeleted
+        if (news && (chat in _archived.value || !(uiVisible && openChat == chat))) {
+            val g = group?.let { runCatching { client.group(it) }.getOrNull() }
+            val muted = if (group != null) g?.muted ?: true else message.contact in _mutedContacts.value
+            bringBack(chat, muted)
+            if (!muted && !(uiVisible && openChat == chat)) {
+                val name = g?.name ?: runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
+                notifier.message(chat, name, notificationLine(message), canReply = !lock.enabled.value, id = message.id)
             }
-        } else if (!message.outgoing && !(uiVisible && openChat == message.contact) && message.contact !in _mutedContacts.value) {
-            val name = runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
-            notifier.message(message.contact, name, messagePreview(message), canReply = !lock.enabled.value)
         }
         refresh()
     }
+
+    private fun notificationLine(m: MessageItem): String =
+        if (m.group == null) messagePreview(m) else "${m.senderName ?: "Someone"}: ${messagePreview(m)}"
 
     override fun onGroupInvite(group: Long, name: String, invitedBy: Long) = guard("onGroupInvite") {
         val who = runCatching { client.contact(invitedBy).displayName }.getOrDefault("A contact")
@@ -837,8 +932,11 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onGroupChanged(group: Long) = guard("onGroupChanged") { refresh() }
 
-    /** A contact's new card: their name or keys changed. */
-    override fun onContactChanged(contact: Long) = guard("onContactChanged") { refresh() }
+    /** A contact's new card or photo: their name, keys or looks changed. */
+    override fun onContactChanged(contact: Long) = guard("onContactChanged") {
+        scope.launch(Dispatchers.IO) { loadPhotos(client, changed = contact) }
+        refresh()
+    }
 
     override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) = guard("onTransferProgress") {
         val finished = done >= total
@@ -898,14 +996,16 @@ fun groupKey(group: Long): Long = -group
 
 /** A message in one line: its text, or what kind of media it is. */
 fun messagePreview(m: MessageItem): String {
+    if (m.isDeleted) return if (m.outgoing) "You deleted this message" else "This message was deleted"
     m.text?.let { return it }
     val mime = m.media?.mime.orEmpty()
-    return when {
+    val kind = when {
         mime.startsWith("image/") -> "Photo"
         mime.startsWith("video/") -> "Video"
         m.media?.isVoice == true -> "Voice message"
         else -> m.media?.fileName ?: "File"
     }
+    return m.media?.caption?.let { "$kind: $it" } ?: kind
 }
 
 /** The input after [failed] couldn't be sent: keep what was [typed] meanwhile, too. */

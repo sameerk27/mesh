@@ -32,6 +32,7 @@ import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -83,6 +84,10 @@ object MediaPrep {
     const val FILE_CAP = 25L * 1024 * 1024
     private const val THUMB_SIDE = 160
     private const val THUMB_CAP = 8 * 1024
+    private const val PREVIEW_SIDE = 1024
+    private const val PHOTO_SIDE = 384
+    /** What the core takes (`MAX_PHOTO`). */
+    private const val PHOTO_CAP = 32 * 1024
 
     internal fun outDir(context: Context) = File(context.cacheDir, "outgoing").apply { mkdirs() }
 
@@ -300,6 +305,37 @@ object MediaPrep {
             if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
         }
     }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    /** Where the camera in Mesh puts a photo until it is prepared; nothing goes to the gallery. */
+    fun cameraFile(context: Context) = File(outDir(context), "camera-${UUID.randomUUID()}.jpg")
+
+    /** Done with [uri]: if it is a [cameraFile], delete it. Anything else belongs to the user. */
+    fun discard(context: Context, uri: Uri) {
+        val file = uri.takeIf { it.scheme == "file" }?.path?.let(::File) ?: return
+        if (file.parentFile == outDir(context) && file.name.startsWith("camera-")) file.delete()
+    }
+
+    /** A picture the user picked, small, to look at before sending. */
+    fun preview(context: Context, uri: Uri): Bitmap = decodeImage(context, uri, PREVIEW_SIDE)
+
+    /**
+     * A person's photo (PROTOCOL.md §5.6): the middle of the picture, square,
+     * and small enough to travel inside a message. Without metadata, like
+     * every picture.
+     */
+    suspend fun profilePhoto(context: Context, uri: Uri): ByteArray = withContext(Dispatchers.Default) {
+        val whole = decodeImage(context, uri, PHOTO_SIDE * 3)
+        val side = min(whole.width, whole.height)
+        val square = Bitmap.createBitmap(whole, (whole.width - side) / 2, (whole.height - side) / 2, side, side)
+        for (px in intArrayOf(PHOTO_SIDE, 256, 128)) {
+            val small = Bitmap.createScaledBitmap(square, px, px, true)
+            for (q in intArrayOf(80, 60, 40)) {
+                val bytes = ByteArrayOutputStream().also { small.compress(webp(), q, it) }.toByteArray()
+                if (bytes.size <= PHOTO_CAP) return@withContext bytes
+            }
+        }
+        throw IllegalArgumentException("Can't use that picture. Try another one.")
+    }
 
     /** Remove prepared files left behind by a crash. */
     fun cleanUp(context: Context) {

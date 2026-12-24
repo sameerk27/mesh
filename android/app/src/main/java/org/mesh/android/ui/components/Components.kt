@@ -2,6 +2,7 @@ package org.mesh.android.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,8 +29,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import android.app.Activity
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +44,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.semantics.contentDescription
@@ -49,6 +60,11 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.mesh.android.MeshApp
+import org.mesh.android.ui.attempt
+import org.mesh.android.ui.screens.decodeUntrusted
 import org.mesh.ffi.MessageStatus
 import org.mesh.android.ui.theme.Mesh
 
@@ -68,8 +84,43 @@ fun DarkSystemBars() {
     }
 }
 
+/** Decoded photos of people, by who and which one. Each is at most 512 px a side. */
+private val photoCache = object : LruCache<String, ImageBitmap>(12 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+}
+private const val PHOTO_MAX_SIDE = 512
+
+/** The photo of contact [id], or ours for 0, if there is one. */
+@Composable
+internal fun rememberPhoto(id: Long): ImageBitmap? {
+    if (id < 0) return null // a group
+    val repo = (LocalContext.current.applicationContext as? MeshApp)?.readyRepo() ?: return null
+    val which = repo.photos.collectAsState().value[id] ?: return null
+    val cached = "$id:$which"
+    // Keyed, or someone else's photo would show until this one is loaded.
+    return key(cached) {
+        val decoded by produceState<ImageBitmap?>(photoCache.get(cached)) {
+            if (value != null) return@produceState
+            value = attempt {
+                val bytes = repo.io { photo(id) }
+                withContext(Dispatchers.Default) {
+                    bytes?.let { b -> decodeUntrusted(PHOTO_MAX_SIDE) { BitmapFactory.decodeByteArray(b, 0, b.size, it) }?.asImageBitmap() }
+                }
+            }.getOrNull()?.also { photoCache.put(cached, it) }
+        }
+        decoded
+    }
+}
+
+/** A person's photo, or their first letter; [id] is a contact, 0 for us, negative for a group. */
 @Composable
 fun Avatar(id: Long, name: String, size: Dp = 48.dp) {
+    val photo = rememberPhoto(id)
+    if (photo != null) {
+        // The name is right beside it.
+        Image(photo, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(size).clip(CircleShape))
+        return
+    }
     val (bg, fg) = Mesh.Avatars[Math.floorMod(id, Mesh.Avatars.size.toLong()).toInt()]
     Box(
         Modifier.size(size).clip(CircleShape).background(bg),
