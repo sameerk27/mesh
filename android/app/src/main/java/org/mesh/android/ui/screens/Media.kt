@@ -53,12 +53,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -103,6 +105,7 @@ import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
+import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.TransferStatus
 
@@ -185,7 +188,7 @@ private fun rememberThumbnail(id: String, has: Boolean): ImageBitmap? {
  * a progress ring while chunks move, play badge for video, or a file row.
  */
 @Composable
-fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen: () -> Unit, onDownload: () -> Unit) {
+fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onHold: (() -> Unit)?, onOpen: () -> Unit, onDownload: () -> Unit) {
     val media = m.media ?: return
     val size = media.size.toLong()
     val have = progress?.done ?: media.haveBytes.toLong()
@@ -199,7 +202,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
 
     if (!media.isImage && !media.isVideo) {
         Row(
-            Modifier.width(240.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = click).padding(vertical = 4.dp),
+            Modifier.width(240.dp).clip(RoundedCornerShape(12.dp)).tapOrHold(onHold, onClick = click).padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -225,7 +228,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
     val ratio = if (media.width > 0u && media.height > 0u) (media.width.toFloat() / media.height.toFloat()).coerceIn(0.5f, 2f) else 4f / 3f
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
-            Modifier.width(240.dp).aspectRatio(ratio).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)).clickable(onClick = click),
+            Modifier.width(240.dp).aspectRatio(ratio).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)).tapOrHold(onHold, onClick = click),
             contentAlignment = Alignment.Center,
         ) {
             if (thumb != null) {
@@ -282,6 +285,20 @@ internal fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
 
 /** A picked item waiting for confirmation (screen 10). */
 data class PendingMedia(val uri: Uri, val kind: MediaKind)
+
+/** What the user picked and may still send. Turning the phone back after taking a photo starts the screen over, and must not lose it. */
+@Composable
+internal fun rememberPendingMedia(): MutableState<List<PendingMedia>?> = rememberSaveable(stateSaver = PENDING_SAVER) { mutableStateOf(null) }
+
+private val PENDING_SAVER = listSaver<List<PendingMedia>?, String>(
+    save = { picked -> picked.orEmpty().flatMap { listOf(it.uri.toString(), it.kind.name) } },
+    restore = { saved ->
+        saved.chunked(2) { (uri, kind) -> PendingMedia(Uri.parse(uri), MediaKind.valueOf(kind)) }
+            // Photos taken in Mesh are gone if Android ended the app meanwhile.
+            .filter { it.uri.scheme != "file" || File(it.uri.path.orEmpty()).exists() }
+            .ifEmpty { null }
+    },
+)
 
 /** Paperclip button: the camera, the photo/video picker (no storage permission) or any files, several at once. */
 @Composable
@@ -370,8 +387,8 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
 @Composable
 fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean, caption: String?) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    var original by remember { mutableStateOf(false) }
-    var caption by remember { mutableStateOf("") }
+    var original by rememberSaveable { mutableStateOf(false) }
+    var caption by rememberSaveable { mutableStateOf("") }
     val kinds = pending.map { it.kind }
     val seen = pending.filter { it.kind != MediaKind.FILE }
     val files by androidx.compose.runtime.produceState("", pending) {
@@ -445,6 +462,14 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
     val media = m?.media
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    // Deleted, or its time was up: there is nothing left to show.
+    val gone = loaded?.fold({ it.media == null }, { it is MeshException.NotFound }) == true
+    val here = LocalLifecycleOwner.current
+    LaunchedEffect(gone) {
+        // Unless the user is on the way out already: that would close the chat too.
+        if (gone && nav.currentBackStackEntry == here) nav.popBackStack()
+    }
 
     LaunchedEffect(media?.download, m?.outgoing) {
         if (media != null && file == null && (m.outgoing || media.download == TransferStatus.DONE)) {

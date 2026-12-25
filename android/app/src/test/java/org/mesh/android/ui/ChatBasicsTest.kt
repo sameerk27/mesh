@@ -1,6 +1,8 @@
 package org.mesh.android.ui
 
+import android.view.Surface
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mesh.android.core.VOICE_MIME
@@ -10,6 +12,7 @@ import org.mesh.android.ui.screens.MISSING_QUOTE
 import org.mesh.android.ui.screens.Quote
 import org.mesh.android.ui.screens.findLinks
 import org.mesh.android.ui.screens.quoteFor
+import org.mesh.android.ui.screens.surfaceRotation
 import org.mesh.ffi.MediaItem
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
@@ -31,6 +34,15 @@ class ChatBasicsTest {
         assertEquals(listOf("www.example.org" to "https://www.example.org"), links("www.example.org!"))
         assertEquals("Android only knows lowercase schemes", "https://A.org/B", links("HTTPS://A.org/B").single().second)
         assertEquals(2, links("https://a.org\nhttps://b.org").size)
+    }
+
+    @Test
+    fun aPhotoIsUprightHoweverThePhoneIsHeld() {
+        assertEquals(listOf(0, 44, 315, 359).map { Surface.ROTATION_0 }, listOf(0, 44, 315, 359).map(::surfaceRotation))
+        assertEquals("turned right", Surface.ROTATION_270, surfaceRotation(90))
+        assertEquals("upside down", Surface.ROTATION_180, surfaceRotation(180))
+        assertEquals("turned left", Surface.ROTATION_90, surfaceRotation(270))
+        assertNull("lying flat: as it was", surfaceRotation(-1))
     }
 
     @Test

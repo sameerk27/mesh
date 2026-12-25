@@ -9,25 +9,28 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 
 ## 1. One phone: looks and settings
 
-1. Settings, Appearance: **Like the phone**, **Light**, **Dark**. Look at the chats list, a chat, a dialog, a QR code (dark on white, with a white edge) and the scanner in both. Close Mesh and open it again: no white flash in the dark.
+1. Settings, Appearance: **Like the phone**, **Light**, **Dark**. Look at the chats list, a chat, contact info, a dialog, a QR code (dark on white, with a white edge) and the scanner in both: every text is readable. Close Mesh and open it again: no white flash in the dark.
 2. Settings, You: add a photo, change it, remove it.
 3. Chats list, long press on a chat: **Pin to the top**, **Archive**, **Mute notifications**. Archived chats sit behind a row in the list, and a new message brings one back.
 4. Search, from the chats list and from a chat's menu: a result opens the chat at that message.
 5. Type something, leave the chat, come back: the draft is still there, and the chats list shows it.
+6. With the app lock on, leave a dialog open (Delete, for example), leave Mesh until it locks and come back: only the lock shows, and the dialog is still there after unlocking.
 
 ## 2. One phone: backup
 
 1. Settings, Backup, **Back up automatically**: confirm it's you, pick a folder, enter a passphrase twice. A file `mesh-auto-….meshbackup` appears within a minute or so, and the row says when.
-2. **How often** and **Change** (the folder) keep working after closing the app.
+2. **How often** and **Change** (the folder) keep working after closing the app. A change of either makes a backup right away.
 3. Delete or rename the folder in a file manager, then switch daily to weekly and back, or wait for the next backup: Mesh says what went wrong and, after three tries, notifies you.
 4. Restore one of the files (part 4, last item).
 
 ## 3. One phone: writing
 
-1. Photos: pick several at once, write a caption, send. Take one with **Take a photo** in the attachment menu.
-2. Voice: record, delete one, send one, play it. Leaving Mesh or the chat while recording keeps what there is, waiting to be sent.
+1. Photos: pick several at once, write a caption, send. Take one with **Take a photo** in the attachment menu, also with the phone on its side and rotation locked: it arrives upright.
+2. Voice: record, delete one, send one, play it. Leaving Mesh or the chat while recording keeps what there is, waiting to be sent. Turning the phone goes on recording.
 3. Share a photo, a file and a link from another app into Mesh.
 4. Links in a message are underlined and open in the browser; the message's menu shows the address.
+5. Press and hold on a photo, a file, a voice message's button and a quote: the message's menu opens.
+6. Scroll up in a long chat, open a photo and go back: the chat is where it was. The same after turning the phone, also in the middle of a reply or an edit.
 
 ## 4. Two phones
 
@@ -55,6 +58,8 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 - Lines such as "Alice changed the timer" are stored in English.
 - A search result very far back in a chat may say that it is too far back.
 - Automatic backups wait while the battery or the storage is low.
+- While a backup is being written, chats may load slowly; with photos and files in it, for longer.
+- Sharing several files into Mesh: on Android 11 and older, leaving Mesh with Back before they are sent may lose the ones it hadn't read yet. The chat says so.
 - A backup doesn't bring back messages and contacts from after it was made.
 
 ## 6. For the review

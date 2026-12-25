@@ -1,7 +1,8 @@
 package org.mesh.android.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -80,13 +81,30 @@ internal fun rememberQuote(repo: MeshRepository, m: MessageItem, held: Map<Strin
     }
 }
 
+/** A tap does [onClick]; press and hold does [onHold], as on the rest of the bubble it is in. */
+@OptIn(ExperimentalFoundationApi::class) // combinedClickable, on older foundation versions
+internal fun Modifier.tapOrHold(onHold: (() -> Unit)?, label: String? = null, onClick: () -> Unit): Modifier =
+    combinedClickable(
+        onClickLabel = label,
+        onLongClickLabel = if (onHold != null) "Message options" else null,
+        onLongClick = onHold,
+        onClick = onClick,
+    )
+
 /** A quoted message, with a bar on its left. */
 @Composable
-internal fun QuoteBox(quote: Quote, accent: Color, fg: Color, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
+internal fun QuoteBox(
+    quote: Quote,
+    accent: Color,
+    fg: Color,
+    modifier: Modifier = Modifier,
+    onHold: (() -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
+) {
     Column(
         modifier.clip(RoundedCornerShape(8.dp)).background(accent.copy(alpha = 0.14f))
             .drawBehind { drawRect(accent, size = Size(3.dp.toPx(), size.height)) }
-            .then(if (onClick != null) Modifier.clickable(onClickLabel = "Go to this message", onClick = onClick) else Modifier)
+            .then(if (onClick != null) Modifier.tapOrHold(onHold, "Go to this message", onClick) else Modifier)
             .padding(start = 11.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
     ) {
         quote.author?.let {

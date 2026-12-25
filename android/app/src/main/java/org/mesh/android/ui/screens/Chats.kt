@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -119,12 +121,14 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                 }
             }
             val (away, list) = chats.orEmpty().partition { it.chat in archived }
-            if (chats != null && chats.isEmpty()) {
-                Empty(Modifier.weight(1f)) { nav.navigate(Routes.ADD) }
-            } else {
-                ChatList(repo, nav, list, Modifier.weight(1f)) {
-                    if (away.isNotEmpty()) item(key = "archived") { ArchivedRow(away) { nav.navigate(Routes.ARCHIVED) } }
-                }
+            when {
+                // An empty list would forget how far it was scrolled.
+                chats == null -> Spacer(Modifier.weight(1f))
+                chats.isEmpty() -> Empty(Modifier.weight(1f)) { nav.navigate(Routes.ADD) }
+                else -> ChatList(
+                    repo, nav, list, Modifier.weight(1f),
+                    top = if (away.isEmpty()) null else ({ ArchivedRow(away) { nav.navigate(Routes.ARCHIVED) } }),
+                )
             }
         }
         FloatingActionButton(
@@ -152,7 +156,7 @@ fun ArchivedScreen(repo: MeshRepository, nav: NavHostController) {
             else "A new message brings a chat back to the list, unless you muted it.",
             fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
-        ChatList(repo, nav, list.orEmpty(), Modifier.weight(1f))
+        if (list != null) ChatList(repo, nav, list, Modifier.weight(1f))
     }
 }
 
@@ -184,16 +188,23 @@ private fun ChatList(
     nav: NavHostController,
     list: List<ChatEntry>,
     modifier: Modifier,
-    top: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {},
+    top: (@Composable () -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
+    // The list keeps the row that is first on screen in its place, and a chat
+    // that was just pinned or got a message would go above it, out of sight.
+    val state = rememberLazyListState()
+    DisposableEffect(list.map { it.key }, top != null) {
+        if (state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset == 0) state.requestScrollToItem(0)
+        onDispose {}
+    }
     val pinned by repo.pinned.collectAsState()
     val archived by repo.archived.collectAsState()
     val drafts by repo.drafts.collectAsState()
     val muted by repo.mutedContacts.collectAsState()
     val typing by repo.typing.collectAsState()
-    LazyColumn(modifier) {
-        top()
+    LazyColumn(modifier, state) {
+        if (top != null) item(key = "archived") { top() }
         items(list, key = { it.key }) { e ->
             val isPinned = e.chat in pinned
             when (e) {

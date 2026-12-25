@@ -38,6 +38,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -165,11 +168,18 @@ fun rememberChatWindow(
     page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
     from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
 ): ChatWindow {
+    // Opening a photo or turning the phone starts the screen over: go as far
+    // back as before, so that it can find its place again (KeepPlace).
+    var oldest by rememberSaveable(key) { mutableStateOf<String?>(null) }
     val window = remember(key) {
         ChatWindow(
             loadPage = { before, limit -> repo.io { this.page(before, limit.toUInt()) } },
             loadFrom = { fromId, limit -> repo.io { this.from(fromId, limit.toUInt()) } },
+            start = oldest,
         )
+    }
+    LaunchedEffect(window) {
+        snapshotFlow { window.messages.firstOrNull()?.id }.collect { if (it != null) oldest = it }
     }
     LaunchedEffect(window) {
         repo.version.collect {

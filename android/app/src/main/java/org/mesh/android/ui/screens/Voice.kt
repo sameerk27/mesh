@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.SystemClock
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -91,6 +92,7 @@ import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.VoiceNote
 import org.mesh.android.core.userMessage
+import org.mesh.android.ui.ChatWindow
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.TransferStatus
@@ -210,8 +212,9 @@ class VoicePlayer(
 /**
  * The [VoicePlayer] of a chat's screen. Like a video, a voice message stops
  * when Mesh leaves the screen or the app lock covers it (A2), and so does a
- * recording for [chat], which then waits to be sent. The screen stays on
- * meanwhile, or its timeout would end both.
+ * recording for [chat], which then waits to be sent. Turning the phone ends
+ * the playing, not the recording. The screen stays on meanwhile, or its
+ * timeout would end both.
  */
 @Composable
 fun rememberVoicePlayer(repo: MeshRepository, chat: Long, onError: (String) -> Unit): VoicePlayer {
@@ -219,10 +222,14 @@ fun rememberVoicePlayer(repo: MeshRepository, chat: Long, onError: (String) -> U
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(onError)
     val player = remember(chat) { VoicePlayer(context, repo, scope) { report(it) } }
+    val activity = LocalActivity.current
+    fun finishRecording() {
+        if (activity?.isChangingConfigurations != true) repo.voice.finish()
+    }
     DisposableEffect(player) {
         onDispose {
             player.stop()
-            repo.voice.finish()
+            finishRecording()
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -230,7 +237,7 @@ fun rememberVoicePlayer(repo: MeshRepository, chat: Long, onError: (String) -> U
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 player.pause()
-                repo.voice.finish()
+                finishRecording()
             }
         }
         lifecycle.addObserver(observer)
@@ -252,6 +259,16 @@ fun rememberVoicePlayer(repo: MeshRepository, chat: Long, onError: (String) -> U
         onDispose { view.keepScreenOn = false }
     }
     return player
+}
+
+/** Stop once the message that plays is gone from [window]: deleted, or its time was up. */
+@Composable
+internal fun StopWhenGone(player: VoicePlayer, window: ChatWindow) {
+    val list = window.messages
+    LaunchedEffect(player, list) {
+        val id = player.current
+        if (id != null && list.none { it.id == id && it.media != null }) player.stop()
+    }
 }
 
 /** Stands where Send does while nothing is typed. */
@@ -303,7 +320,7 @@ fun VoiceBar(note: VoiceNote, onDiscard: () -> Unit, onSend: () -> Unit) {
 
 /** A voice message in a bubble: play or pause, where it is, and how fast. */
 @Composable
-internal fun VoiceContent(m: MessageItem, player: VoicePlayer, progress: TransferProgress?, fg: Color, onDownload: () -> Unit) {
+internal fun VoiceContent(m: MessageItem, player: VoicePlayer, progress: TransferProgress?, fg: Color, onHold: (() -> Unit)?, onDownload: () -> Unit) {
     val media = m.media ?: return
     val size = media.size.toLong()
     val have = progress?.done ?: media.haveBytes.toLong()
@@ -321,7 +338,7 @@ internal fun VoiceContent(m: MessageItem, player: VoicePlayer, progress: Transfe
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(Modifier.size(42.dp).clip(CircleShape).background(Mesh.TealTint).clickable(onClick = click), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(42.dp).clip(CircleShape).background(Mesh.TealTint).tapOrHold(onHold, onClick = click), contentAlignment = Alignment.Center) {
             when (state) {
                 TransferStatus.PENDING -> CircularProgressIndicator(
                     progress = { if (size == 0L) 0f else (have.toFloat() / size).coerceIn(0f, 1f) },

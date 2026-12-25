@@ -72,7 +72,7 @@ import org.mesh.android.ui.theme.Mesh
 @Composable
 fun DarkSystemBars() {
     val view = LocalView.current
-    DisposableEffect(view) {
+    DisposableEffect(view, Mesh.dark) {
         val window = (view.context as? Activity)?.window
         val bars = window?.let { WindowCompat.getInsetsController(it, view) }
         bars?.isAppearanceLightStatusBars = false

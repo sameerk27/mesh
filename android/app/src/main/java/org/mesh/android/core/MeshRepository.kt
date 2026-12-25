@@ -122,6 +122,11 @@ class MeshRepository(context: Context) : EventListener {
         loadChatState(c)
     }
 
+    init {
+        // Messages whose time was up while Mesh was closed.
+        notifier.chatsShown().forEach { followShown(it) }
+    }
+
     val me: StateFlow<MyIdentity?> = _me.asStateFlow()
 
     private val _connection = MutableStateFlow<ConnectionInfo?>(null)
@@ -263,13 +268,14 @@ class MeshRepository(context: Context) : EventListener {
                 }
             }
             is ToSend.Shared -> scope.launch {
-                // Words shared with one photo belong to it.
+                // Words shared with one photo belong to it. Others go first:
+                // sending a text clears what the chat says went wrong.
                 val caption = item.text.takeIf { item.files.size == 1 }
+                if (caption == null) item.text?.let { text(it) }
                 for (uri in item.files) {
                     val kind = withContext(Dispatchers.IO) { runCatching { MediaPrep.kindOf(app, uri) }.getOrDefault(MediaKind.FILE) }
                     sendMediaTo(chats, kind, null, caption) { MediaPrep.prepare(app, uri, kind, original = false) }
                 }
-                if (caption == null) item.text?.let { text(it) }
             }
         }
     }
@@ -329,6 +335,27 @@ class MeshRepository(context: Context) : EventListener {
                 setDraft(chat, draft)
                 onFailed(draft)
                 _sendErrors.update { it + (chat to e.userMessage()) }
+            }
+        }
+    }
+
+    /**
+     * Something the user changed in [chat], also in the app's scope. [done]
+     * gets what went wrong, or null; the chat says it too, in case the user
+     * left the screen that asked.
+     */
+    fun change(chat: Long, done: (String?) -> Unit, what: suspend MeshClient.() -> Unit) {
+        scope.launch(Dispatchers.Main.immediate) {
+            try {
+                io(what)
+                refresh()
+                done(null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "a change in a chat failed", e)
+                _sendErrors.update { it + (chat to e.userMessage()) }
+                done(e.userMessage())
             }
         }
     }
@@ -444,6 +471,7 @@ class MeshRepository(context: Context) : EventListener {
         draftWrites.remove(chat)?.cancel()
         _drafts.update { it - chat }
         voice.discard(chat)
+        notifier.clear(chat)
     }
 
     /** The core removed this contact and everything it kept about them. */
@@ -454,7 +482,6 @@ class MeshRepository(context: Context) : EventListener {
         _archived.update { it - contact }
         _photos.update { it - contact }
         settings.forgetContact(contact)
-        notifier.clear(contact)
     }
 
     suspend fun muteContact(contact: Long, muted: Boolean) {
@@ -489,18 +516,22 @@ class MeshRepository(context: Context) : EventListener {
     /** A message was edited, deleted, reacted to or disappeared, or the chat's timer was set. */
     override fun onChatChanged(contact: Long, group: Long?, message: String?) = guard("onChatChanged") {
         val chat = if (group != null) groupKey(group) else contact
-        // What a notification still shows must follow.
-        val shown = notifier.shownIn(chat).filter { message == null || it == message }
-        if (shown.isNotEmpty()) scope.launch(Dispatchers.IO) {
+        followShown(chat, message)
+        refresh()
+    }
+
+    /** What a chat's notification still shows must not outlive the message, or say something else than it. */
+    private fun followShown(chat: Long, only: String? = null) {
+        val shown = notifier.shownIn(chat).filter { only == null || it == only }
+        if (shown.isNotEmpty()) scope.launch {
             for (id in shown) {
-                val now = runCatching { client.message(id) }
+                val now = runCatching { io { message(id) } }
                 when {
                     now.exceptionOrNull() is MeshException.NotFound || now.getOrNull()?.isDeleted == true -> notifier.gone(chat, id)
                     now.getOrNull()?.edited == true -> now.getOrNull()?.let { notifier.edited(chat, id, notificationLine(it)) }
                 }
             }
         }
-        refresh()
     }
 
     /** Whom we last told that we're typing, and when. */
@@ -654,7 +685,7 @@ class MeshRepository(context: Context) : EventListener {
     }
 
     /** Backups by themselves, if the user turned them on. */
-    val autoBackup = AutoBackup(app, notifier) { dest, passphrase, media -> exportBackup(dest, passphrase, media) }
+    val autoBackup = AutoBackup(app, notifier, scope) { dest, passphrase, media -> exportBackup(dest, passphrase, media) }
 
     /** Restore a backup on a fresh install (screen 1), then go online as that identity. */
     suspend fun restoreBackup(src: Uri, passphrase: String): MyIdentity = withContext(Dispatchers.IO) {
@@ -962,6 +993,7 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onResync() = guard("onResync") {
         _me.value = runCatching { client.me() }.getOrNull()
+        notifier.chatsShown().forEach { followShown(it) }
         refresh()
     }
 
@@ -975,7 +1007,8 @@ class MeshRepository(context: Context) : EventListener {
          */
         private fun sweepPlaintext(context: Context) {
             File(context.cacheDir, "media").listFiles()?.forEach { it.delete() }
-            context.cacheDir.listFiles { f -> f.name.endsWith(".meshbackup") }?.forEach { it.delete() }
+            // The core puts its own next to them, with a longer name.
+            context.cacheDir.listFiles { f -> ".meshbackup" in f.name }?.forEach { it.delete() }
         }
 
         private const val TAG = "Mesh"

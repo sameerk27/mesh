@@ -143,14 +143,15 @@ object MediaPrep {
         while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
         val decoded = cr.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
             ?: throw IllegalArgumentException("Can't read that image.")
-        val rotation = cr.openInputStream(uri).use { s -> s?.let { ExifInterface(it).rotationDegrees } ?: 0 }
-        return scaleAndRotate(decoded, maxSide, rotation)
+        val exif = cr.openInputStream(uri).use { s -> s?.let { ExifInterface(it) } }
+        return upright(decoded, maxSide, exif?.rotationDegrees ?: 0, exif?.isFlipped ?: false)
     }
 
-    private fun scaleAndRotate(b: Bitmap, maxSide: Int, rotation: Int): Bitmap {
+    /** Scaled down, mirrored if [flipped] (a photo of the front camera), then turned by [rotation]. */
+    private fun upright(b: Bitmap, maxSide: Int, rotation: Int, flipped: Boolean): Bitmap {
         val scale = (maxSide.toFloat() / max(b.width, b.height)).coerceAtMost(1f)
-        if (scale == 1f && rotation == 0) return b
-        val m = Matrix().apply { postScale(scale, scale); postRotate(rotation.toFloat()) }
+        if (scale == 1f && rotation == 0 && !flipped) return b
+        val m = Matrix().apply { postScale(if (flipped) -scale else scale, scale); postRotate(rotation.toFloat()) }
         return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true).also { if (it !== b) b.recycle() }
     }
 

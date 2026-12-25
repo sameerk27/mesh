@@ -21,10 +21,12 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -47,6 +49,7 @@ private class FolderGoneException(cause: Throwable?) :
 class AutoBackup(
     private val context: Context,
     private val notifier: Notifier,
+    private val scope: CoroutineScope,
     /** Writes a backup to a document: (where, passphrase, with media). */
     private val export: suspend (Uri, String, Boolean) -> Unit,
 ) {
@@ -91,12 +94,17 @@ class AutoBackup(
         if (folder != _state.value?.folder) runCatching { resolver.releasePersistableUriPermission(folder, ACCESS) }
     }
 
+    /** The same, once no backup is being written there: without access, half of it would stay behind. */
+    private fun leave(folder: Uri) {
+        scope.launch { oneAtATime.withLock { giveUpAccess(folder) } }
+    }
+
     /** The first one is made at once. */
     suspend fun turnOn(folder: Uri, passphrase: String, media: Boolean) = withContext(Dispatchers.IO) {
         savePassphrase(passphrase)
         prefs.edit().putString(FOLDER, folder.toString()).putBoolean(MEDIA, media).remove(ERROR).apply()
         _state.value = read()
-        schedule(ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
+        schedule()
     }
 
     /** Another folder, the same passphrase. */
@@ -104,14 +112,16 @@ class AutoBackup(
         val old = _state.value?.folder
         prefs.edit().putString(FOLDER, folder.toString()).remove(ERROR).apply()
         _state.value = read()
-        if (old != null) giveUpAccess(old)
-        schedule(ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
+        if (old != null) leave(old)
+        schedule()
     }
 
+    /** Counts from now, starting with one. */
     fun setEvery(every: BackupEvery) {
+        if (every == _state.value?.every) return
         prefs.edit().putString(EVERY, every.name).apply()
         _state.value = read()
-        schedule(ExistingPeriodicWorkPolicy.UPDATE)
+        schedule()
     }
 
     /** The files stay where they are. */
@@ -121,15 +131,16 @@ class AutoBackup(
         prefs.edit().remove(FOLDER).remove(ERROR).remove(LAST).apply()
         secret.delete()
         _state.value = null
-        if (old != null) giveUpAccess(old)
+        if (old != null) leave(old)
     }
 
-    private fun schedule(policy: ExistingPeriodicWorkPolicy) {
+    /** Anew: the first one right away. */
+    private fun schedule() {
         val every = _state.value?.every ?: return
         val request = PeriodicWorkRequestBuilder<BackupWorker>(every.days, TimeUnit.DAYS)
             .setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build())
             .build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(WORK, policy, request)
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(WORK, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, request)
     }
 
     /** Make one now. Whether it worked; [State.error] says why not. */

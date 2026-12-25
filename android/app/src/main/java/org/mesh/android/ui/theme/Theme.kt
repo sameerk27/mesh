@@ -1,11 +1,13 @@
 package org.mesh.android.ui.theme
 
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -132,5 +134,8 @@ private val typography = Typography(
 fun MeshTheme(dark: Boolean, content: @Composable () -> Unit) {
     // Before anything below reads a colour.
     Mesh.dark = dark
-    MaterialTheme(colorScheme = remember(dark) { colors() }, typography = typography, content = content)
+    MaterialTheme(colorScheme = remember(dark) { colors() }, typography = typography) {
+        // Text without a colour of its own takes this one, which is black outside a Surface.
+        CompositionLocalProvider(LocalContentColor provides Mesh.Ink, content = content)
+    }
 }

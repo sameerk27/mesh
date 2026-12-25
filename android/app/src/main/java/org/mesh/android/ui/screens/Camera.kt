@@ -3,6 +3,8 @@ package org.mesh.android.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.view.OrientationEventListener
+import android.view.Surface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -74,6 +76,15 @@ internal fun CameraDialog(onTaken: (Uri) -> Unit, onDismiss: () -> Unit) {
     ) { CameraContent(onTaken, onDismiss) }
 }
 
+/** How the screen would have to turn for a phone held at [degrees]; null while it lies flat. */
+internal fun surfaceRotation(degrees: Int): Int? = when (degrees) {
+    OrientationEventListener.ORIENTATION_UNKNOWN -> null
+    in 45 until 135 -> Surface.ROTATION_270
+    in 135 until 225 -> Surface.ROTATION_180
+    in 225 until 315 -> Surface.ROTATION_90
+    else -> Surface.ROTATION_0
+}
+
 @Composable
 private fun CameraContent(onTaken: (Uri) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
@@ -90,6 +101,16 @@ private fun CameraContent(onTaken: (Uri) -> Unit, onClose: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     val view = remember { PreviewView(context) }
     val capture = remember { ImageCapture.Builder().build() }
+    // Which way is up, also if the screen doesn't turn with the phone.
+    DisposableEffect(capture) {
+        val listener = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                surfaceRotation(orientation)?.let { if (capture.targetRotation != it) capture.targetRotation = it }
+            }
+        }
+        listener.enable()
+        onDispose { listener.disable() }
+    }
     // A photo can still arrive after the user closed the camera.
     val closed = remember { AtomicBoolean(false) }
     DisposableEffect(Unit) { onDispose { closed.set(true) } }

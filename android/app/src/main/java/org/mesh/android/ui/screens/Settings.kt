@@ -33,6 +33,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.TextButton
@@ -287,15 +288,15 @@ private fun ThemeSettings(appearance: Appearance) {
 /** The photo people see next to our name. */
 @Composable
 private fun MyPhoto(repo: MeshRepository, name: String) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val context = LocalContext.current.applicationContext
     val has = 0L in repo.photos.collectAsState().value
     var working by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     fun change(photo: suspend () -> ByteArray?) {
         working = true
         error = null
-        scope.launch {
+        // The app's scope: leaving the settings right away mustn't lose it.
+        repo.scope.launch(Dispatchers.Main.immediate) {
             attempt { repo.changePhoto(photo()) }.onFailure { error = it.userMessage() }
             working = false
         }
@@ -333,7 +334,7 @@ private fun MessagePrivacy(repo: MeshRepository) {
     }
     Toggle(
         "Read receipts",
-        "People can see when you've read their messages, in chats and groups. They always see that a message arrived.",
+        "People can see when you've read their messages, in chats and groups. They always see that a message arrived. Turn it off and you don't see when they read yours either.",
         read?.getOrNull() ?: true,
     ) { on -> change { setReadReceipts(on) } }
     HorizontalDivider(color = Mesh.LineSoft)

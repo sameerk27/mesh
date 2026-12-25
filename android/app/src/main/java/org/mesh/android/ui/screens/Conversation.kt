@@ -140,15 +140,15 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
     var draft by remember(contactId) { mutableStateOf(repo.drafts.value[contactId].orEmpty()) }
-    var answering by remember(contactId) { mutableStateOf<MessageItem?>(null) }
+    var answering by rememberAnswered(repo, contactId)
     var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
-    val actions = remember(contactId) { ChatActions(repo, scope) { error = it } }
+    val actions = rememberChatActions(repo, contactId) { error = it }
     val player = rememberVoicePlayer(repo, contactId) { error = it }
     val note = repo.voice.notes.collectAsState().value[contactId]
     var menu by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<List<PendingMedia>?>(null) }
+    var pending by rememberPendingMedia()
     var deleting by remember { mutableStateOf<MessageItem?>(null) }
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[contactId]
@@ -166,7 +166,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     val c = contact?.getOrNull()
     val listState = rememberLazyListState()
 
-    // Read receipts go out for whatever is on screen, and we follow new messages.
+    // Read receipts go out for whatever is on screen.
     // Not while locked or in the background: nobody has read them yet.
     val canSee = rememberUserCanSee(repo)
     LaunchedEffect(list.size, list.lastOrNull()?.id, canSee) {
@@ -175,15 +175,11 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }
     }
-    // Follow new messages only from the bottom (the list is reversed: item 0),
-    // or for our own: someone reading older history stays where they are.
-    // Keyed on the newest message alone: loading older pages must not scroll.
-    LaunchedEffect(list.lastOrNull()?.id) {
-        if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
-            listState.animateScrollToItem(0)
-        }
-    }
+    /** The note about queued messages stands below them, if there are any. */
+    fun belowMessages() = if (window.messages.any { it.outgoing && it.status == MessageStatus.QUEUED }) 1 else 0
+    KeepPlace(window, listState, belowMessages())
     LoadOlderNearTop(window, listState)
+    StopWhenGone(player, window)
     // Media the rules allow on this network (e.g. videos once back on Wi-Fi).
     LaunchedEffect(list.size, net, rules) {
         repo.io { repo.autoDownload(list) }
@@ -219,7 +215,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
 
     fun jumpTo(id: String, missing: String? = null) {
         scope.launch {
-            if (scrollToMessage(window, listState, id, before = if (window.messages.any { it.outgoing && it.status == MessageStatus.QUEUED }) 1 else 0)) {
+            if (scrollToMessage(window, listState, id, belowMessages())) {
                 flashed = id
                 delay(FLASH_MS)
                 if (flashed == id) flashed = null
@@ -336,7 +332,8 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         val canChange = c?.status == ContactStatus.ACCEPTED && c.supportsChanges
         val reversed = list.asReversed()
         val held = remember(list) { list.associateBy { it.id } }
-        LazyColumn(
+        // An empty list would forget how far it was scrolled.
+        if (!window.loaded) Box(Modifier.weight(1f)) else LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
             state = listState,
             reverseLayout = true,
@@ -367,9 +364,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                         onOpen = { nav.navigate(Routes.media(contactId, m.id)) },
                         onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
                         onRetry = if (m.outgoing && m.status == MessageStatus.FAILED && !m.isDeleted) ({
-                            scope.launch {
-                                runCatching { repo.io { resend(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
-                            }
+                            repo.change(contactId, { error = it }) { resend(m.id) }
                         }) else null,
                         onDelete = { deleting = m },
                         onReply = if (c?.status == ContactStatus.ACCEPTED && !m.isDeleted) ({ actions.stopEditing(); answering = m }) else null,
@@ -429,9 +424,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                 onDismiss = { deleting = null },
                 onDelete = {
                     letGo()
-                    scope.launch {
-                        runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
-                    }
+                    repo.change(contactId, { error = it }) { deleteMessage(m.id) }
                 },
                 onEveryone = if (canChange && m.canChange(System.currentTimeMillis())) ({ letGo(); actions.deleteForEveryone(m) }) else null,
             )
@@ -539,6 +532,7 @@ internal fun Bubble(
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val text = m.words
     val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null || onForward != null || onReact != null)
+    val openMenu = if (hasMenu) ({ menu = true }) else null
     val links = remember(text) { text?.let(::findLinks).orEmpty() }
     val uris = LocalUriHandler.current
     val haptics = LocalHapticFeedback.current
@@ -552,7 +546,7 @@ internal fun Bubble(
         Modifier.fillMaxWidth().combinedClickable(
             enabled = onInfo != null || hasMenu,
             onClick = { onInfo?.invoke() },
-            onLongClick = if (hasMenu) ({ menu = true }) else null,
+            onLongClick = openMenu,
             onLongClickLabel = if (hasMenu) "Message options" else null,
         ),
         horizontalAlignment = if (m.outgoing) Alignment.End else Alignment.Start,
@@ -580,7 +574,7 @@ internal fun Bubble(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             if (quote != null) {
-                QuoteBox(quote, if (m.outgoing && !queued) Color.White else Mesh.TealDark, fg, Modifier.padding(bottom = 6.dp), onQuote)
+                QuoteBox(quote, if (m.outgoing && !queued) Color.White else Mesh.TealDark, fg, Modifier.padding(bottom = 6.dp), openMenu, onQuote)
             }
             if (m.isDeleted) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -588,9 +582,9 @@ internal fun Bubble(
                     Text(messagePreview(m), color = meta, fontSize = 14.sp, fontStyle = FontStyle.Italic)
                 }
             } else if (m.media?.isVoice == true) {
-                VoiceContent(m, player, progress, fg, onDownload)
+                VoiceContent(m, player, progress, fg, openMenu, onDownload)
             } else if (m.media != null) {
-                MediaContent(m, progress, fg, onOpen, onDownload)
+                MediaContent(m, progress, fg, openMenu, onOpen, onDownload)
             }
             // A photo's caption is as wide as the photo.
             if (text != null) Box(if (m.media != null) Modifier.width(240.dp).padding(top = 6.dp) else Modifier) {

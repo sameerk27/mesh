@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -36,7 +37,7 @@ import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.MeshNav
 import org.mesh.android.ui.screens.SplashScreen
 import org.mesh.android.ui.screens.StartupFailedScreen
-import org.mesh.android.ui.screens.LockScreen
+import org.mesh.android.ui.screens.LockCover
 import org.mesh.android.ui.theme.MeshTheme
 
 class MainActivity : ComponentActivity() {
@@ -80,10 +81,12 @@ class MainActivity : ComponentActivity() {
                 ThemeChoice.DARK -> true
             }
             // The bar icons follow Mesh's theme, not the phone's, or the clock
-            // and battery vanish when the two differ.
-            LaunchedEffect(dark) {
+            // and battery vanish when the two differ. At once, not in a
+            // coroutine: that would undo what a dark screen below sets.
+            DisposableEffect(dark) {
                 val bars = if (dark) SystemBarStyle.dark(Color.TRANSPARENT) else SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                 enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+                onDispose {}
             }
             MeshTheme(dark) {
                 val startup by app.startup.collectAsState()
@@ -127,7 +130,7 @@ class MainActivity : ComponentActivity() {
             Box(if (locked) hidden else Modifier.fillMaxSize()) {
                 CompositionLocalProvider(LocalConfirmUser provides confirm) { MeshNav(repo) }
             }
-            if (locked) LockScreen(onUnlock = ::authenticate)
+            if (locked) LockCover(onUnlock = ::authenticate)
         }
     }
 

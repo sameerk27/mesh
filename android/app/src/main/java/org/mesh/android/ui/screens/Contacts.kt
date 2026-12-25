@@ -273,7 +273,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmBlock = false
-                    act { repo.io { blockContact(id) }; repo.refresh(); nav.popBackStack() }
+                    act { repo.io { blockContact(id) }; repo.notifier.clear(id); repo.refresh(); nav.popBackStack() }
                 }) { Text("Block", color = Mesh.Red) }
             },
             dismissButton = { TextButton(onClick = { confirmBlock = false }) { Text("Cancel") } },
@@ -485,6 +485,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                         runCatching { repo.io { blockContact(id) } }
                             .onSuccess {
                                 confirm = false
+                                repo.notifier.clear(id)
                                 repo.refresh()
                                 nav.popBackStack(Routes.CHATS, false)
                             }

@@ -334,15 +334,15 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     val rules by repo.mediaRules.rules.collectAsState()
     val transfers by repo.transfers.collectAsState()
     var draft by remember(groupId) { mutableStateOf(repo.drafts.value[groupKey(groupId)].orEmpty()) }
-    var answering by remember(groupId) { mutableStateOf<MessageItem?>(null) }
+    var answering by rememberAnswered(repo, groupKey(groupId))
     var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
-    val actions = remember(groupId) { ChatActions(repo, scope) { error = it } }
+    val actions = rememberChatActions(repo, groupKey(groupId)) { error = it }
     val player = rememberVoicePlayer(repo, groupKey(groupId)) { error = it }
     val note = repo.voice.notes.collectAsState().value[groupKey(groupId)]
     var menu by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<List<PendingMedia>?>(null) }
+    var pending by rememberPendingMedia()
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[groupKey(groupId)]
     val sendError = repo.sendErrors.collectAsState().value[groupKey(groupId)]
@@ -367,14 +367,9 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
             runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
         }
     }
-    // Follow new messages only from the bottom (the list is reversed: item 0),
-    // or for our own. Keyed on the newest message: older pages must not scroll.
-    LaunchedEffect(list.lastOrNull()?.id) {
-        if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
-            listState.animateScrollToItem(0)
-        }
-    }
+    KeepPlace(window, listState, before = 0)
     LoadOlderNearTop(window, listState)
+    StopWhenGone(player, window)
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
 
     fun sendVoice() {
@@ -460,7 +455,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
 
         val reversed = list.asReversed()
         val held = remember(list) { list.associateBy { it.id } }
-        LazyColumn(
+        // An empty list would forget how far it was scrolled.
+        if (!window.loaded) Box(Modifier.weight(1f)) else LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
             state = listState,
             reverseLayout = true,
@@ -539,9 +535,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                 onDismiss = { deleting = null },
                 onDelete = {
                     letGo()
-                    scope.launch {
-                        runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
-                    }
+                    repo.change(groupKey(groupId), { error = it }) { deleteMessage(m.id) }
                 },
                 onEveryone = if (canSend && m.canChange(System.currentTimeMillis())) ({ letGo(); actions.deleteForEveryone(m) }) else null,
                 caveat = if (g?.supportsChanges == false) "Members with an older Mesh still see it." else null,

@@ -52,6 +52,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
+import android.view.WindowManager
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.view.WindowCompat
 import java.util.Locale
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -66,9 +74,40 @@ import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.components.timeLabel
 import org.mesh.android.ui.theme.Mesh
 
-/** Covers the app until the user unlocks (P7, screen 14). */
+/**
+ * The lock, over everything. A dialog that was left open has a window of its
+ * own above the app's, where it could still be read and used, so the lock
+ * gets one above that.
+ */
 @Composable
-fun LockScreen(onUnlock: () -> Unit) {
+fun LockCover(onUnlock: () -> Unit) {
+    // Covers the app's own window at once; the dialog may come a moment later.
+    Box(Modifier.fillMaxSize().background(Mesh.Ground))
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            dismissOnBackPress = false, dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn,
+            usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+        ),
+    ) {
+        val view = LocalView.current
+        val light = !Mesh.dark
+        SideEffect {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+            window.setDimAmount(1f) // nothing shows through where it may not reach, such as beside a notch
+            WindowCompat.getInsetsController(window, view).run {
+                isAppearanceLightStatusBars = light
+                isAppearanceLightNavigationBars = light
+            }
+        }
+        LockScreen(onUnlock)
+    }
+}
+
+/** What stands in the app's place until the user unlocks (P7, screen 14). */
+@Composable
+private fun LockScreen(onUnlock: () -> Unit) {
     // Ask once on appearing; the button asks again after a cancel.
     LaunchedEffect(Unit) { onUnlock() }
     BackHandler { /* stay locked */ }

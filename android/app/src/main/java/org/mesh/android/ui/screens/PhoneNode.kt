@@ -464,7 +464,8 @@ fun HelperOfferDialog(repo: MeshRepository) {
     LaunchedEffect(me) {
         if (me != null && !repo.settings.helperOffered && repo.settings.nodeRole.value == NodeRole.OFF) show = true
     }
-    if (!show) return
+    val locked by repo.lock.locked.collectAsState()
+    if (!show || locked) return // a dialog that comes now would lie above the lock
     fun done() {
         repo.settings.helperOffered = true
         show = false

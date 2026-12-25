@@ -31,12 +31,15 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,30 +56,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TIMERS
+import org.mesh.android.core.canEdit
 import org.mesh.android.core.ownReaction
 import org.mesh.android.core.timerLabel
-import org.mesh.android.core.userMessage
 import org.mesh.android.core.words
 import org.mesh.android.ui.attempt
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
-import org.mesh.ffi.MeshClient
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.ReactionItem
 
 /**
  * What the user does to messages that are already in a chat (PROTOCOL.md
- * §5.6); the same in 1:1 chats and groups. [onError] gets null once
- * something worked.
+ * §5.6); the same in 1:1 chats and groups. It is done even if they leave
+ * the chat. [onError] gets null once something worked. Get it from
+ * [rememberChatActions].
  */
 @Stable
 internal class ChatActions(
     private val repo: MeshRepository,
-    private val scope: CoroutineScope,
+    private val chat: Long,
     private val onError: (String?) -> Unit,
 ) {
     /** Our message that is being changed in the message box. The draft waits meanwhile. */
@@ -92,12 +93,12 @@ internal class ChatActions(
     val canSave: Boolean get() = editing != null && (editText.isNotBlank() || editing?.media != null)
 
     /** The same emoji again takes it back. */
-    fun react(m: MessageItem, emoji: String) = act { it.react(m.id, if (m.ownReaction == emoji) "" else emoji) }
+    fun react(m: MessageItem, emoji: String) = repo.change(chat, onError) { react(m.id, if (m.ownReaction == emoji) "" else emoji) }
 
-    fun deleteForEveryone(m: MessageItem) = act { it.deleteForEveryone(m.id) }
+    fun deleteForEveryone(m: MessageItem) = repo.change(chat, onError) { deleteForEveryone(m.id) }
 
-    fun edit(m: MessageItem) {
-        editText = m.words.orEmpty()
+    fun edit(m: MessageItem, text: String = m.words.orEmpty()) {
+        editText = text
         editing = m
     }
 
@@ -111,29 +112,52 @@ internal class ChatActions(
         if (saving || !canSave) return
         saving = true
         val text = editText.trim()
-        scope.launch {
-            attempt { repo.io { editMessage(m.id, text) } }
-                .onSuccess {
-                    stopEditing()
-                    onError(null)
-                    repo.refresh()
-                }
-                .onFailure { onError(it.userMessage()) } // what they typed stays in the box
+        val done = { error: String? ->
             saving = false
+            // If it failed, what they typed stays in the box. They may be changing another one by now.
+            if (error == null && editing?.id == m.id) stopEditing()
+            onError(error)
         }
-    }
-
-    private fun act(change: (MeshClient) -> Unit) {
-        scope.launch {
-            attempt { repo.io { change(this) } }
-                .onSuccess {
-                    onError(null)
-                    repo.refresh()
-                }
-                .onFailure { onError(it.userMessage()) }
-        }
+        repo.change(chat, done) { editMessage(m.id, text) }
     }
 }
+
+/**
+ * The message the user is answering in [chat]. Opening a photo or turning
+ * the phone starts the screen over, and mustn't lose it.
+ */
+@Composable
+internal fun rememberAnswered(repo: MeshRepository, chat: Long): MutableState<MessageItem?> {
+    val answered = remember(chat) { mutableStateOf<MessageItem?>(null) }
+    var id by rememberSaveable(chat) { mutableStateOf<String?>(null) }
+    LaunchedEffect(answered) {
+        val before = id?.let { load(repo, it) }
+        if (before != null && !before.isDeleted && answered.value == null) answered.value = before
+        snapshotFlow { answered.value?.id }.collect { id = it }
+    }
+    return answered
+}
+
+/** The [ChatActions] of a chat's screen. Like the answered message, one that is being changed is kept, with its new words. */
+@Composable
+internal fun rememberChatActions(repo: MeshRepository, chat: Long, onError: (String?) -> Unit): ChatActions {
+    val report by rememberUpdatedState(onError)
+    val actions = remember(chat) { ChatActions(repo, chat) { report(it) } }
+    var id by rememberSaveable(chat) { mutableStateOf<String?>(null) }
+    var text by rememberSaveable(chat) { mutableStateOf("") }
+    LaunchedEffect(actions) {
+        val typed = text
+        val before = id?.let { load(repo, it) }
+        if (before != null && before.canEdit(System.currentTimeMillis()) && actions.editing == null) actions.edit(before, typed)
+        snapshotFlow { actions.editing?.id to actions.editText }.collect { (editing, words) ->
+            id = editing
+            text = words
+        }
+    }
+    return actions
+}
+
+private suspend fun load(repo: MeshRepository, id: String): MessageItem? = attempt { repo.io { message(id) } }.getOrNull()
 
 // ───────────── reactions ─────────────
 
@@ -282,7 +306,6 @@ internal fun DeleteMessageDialog(
  */
 @Composable
 internal fun TimerSetting(repo: MeshRepository, chat: Long, note: String?, modifier: Modifier = Modifier) {
-    val scope = rememberCoroutineScope()
     val timer by rememberLoad(repo, chat) { chatTimer(chat) }
     var choosing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -313,14 +336,7 @@ internal fun TimerSetting(repo: MeshRepository, chat: Long, note: String?, modif
                         Row(
                             Modifier.fillMaxWidth().selectable(selected = t == now, role = Role.RadioButton) {
                                 choosing = false
-                                scope.launch {
-                                    attempt { repo.io { setChatTimer(chat, t) } }
-                                        .onSuccess {
-                                            error = null
-                                            repo.refresh()
-                                        }
-                                        .onFailure { error = it.userMessage() }
-                                }
+                                repo.change(chat, { error = it }) { setChatTimer(chat, t) }
                             }.padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),

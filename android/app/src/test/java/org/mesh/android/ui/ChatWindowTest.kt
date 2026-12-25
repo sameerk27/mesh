@@ -36,7 +36,7 @@ class ChatWindowTest {
             return all.subList(start, all.size).takeLast(limit)
         }
 
-        fun window() = ChatWindow(loadPage = { b, l -> page(b, l) }, loadFrom = { f, l -> from(f, l) })
+        fun window(start: String? = null) = ChatWindow(loadPage = { b, l -> page(b, l) }, loadFrom = { f, l -> from(f, l) }, start = start)
     }
 
     private fun ids(w: ChatWindow) = w.messages.map { it.sentAtMs.toInt() }
@@ -98,6 +98,21 @@ class ChatWindowTest {
         w.reload()
         assertEquals((69 until 120).filter { it != 70 }.takeLast(50), ids(w))
         assertTrue(w.hasOlder)
+    }
+
+    @Test
+    fun aChatOpenedAgainGoesAsFarBackAsBefore() = runTest {
+        val store = Store(180)
+        val w = store.window(start = message(60).id)
+        w.reload()
+        assertEquals((60 until 180).toList(), ids(w))
+        assertTrue("there may be older ones", w.hasOlder)
+        w.loadOlder()
+        assertEquals((10 until 180).toList(), ids(w))
+
+        val gone = store.window(start = message(999).id)
+        gone.reload()
+        assertEquals("deleted meanwhile: the newest page", (130 until 180).toList(), ids(gone))
     }
 
     @Test

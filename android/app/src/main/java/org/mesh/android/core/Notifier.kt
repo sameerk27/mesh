@@ -2,6 +2,7 @@ package org.mesh.android.core
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,6 +11,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
@@ -34,9 +37,12 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     private class Line(val id: String?, val text: String)
 
     /** What it takes to show a chat's notification again without its last line. */
-    private class Shown(val name: String, val canReply: Boolean)
+    private class Shown(val name: String, val canReply: Boolean, val at: Long = SystemClock.elapsedRealtime())
 
     private val shown = HashMap<Long, Shown>()
+
+    /** When the user last answered on a chat's notification. */
+    private val repliedAt = HashMap<Long, Long>()
     private var hiddenCount = 0
 
     /** Notifications are allowed (API 33+ asks at runtime). */
@@ -65,7 +71,37 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
 
     /** The messages a chat's notification shows. */
     @Synchronized
-    fun shownIn(contact: Long): List<String> = lines[contact].orEmpty().mapNotNull { it.id }
+    fun shownIn(contact: Long): List<String> {
+        recall(contact)
+        return lines[contact].orEmpty().mapNotNull { it.id }
+    }
+
+    /** The chats that have a notification with messages, also if it is from before Mesh was last closed. */
+    @Synchronized
+    fun chatsShown(): List<Long> = runCatching {
+        context.getSystemService(NotificationManager::class.java).activeNotifications
+            .filter { it.id.isChatId() && it.notification.extras.getStringArray(SHOWN_IDS) != null }
+            .map { it.notification.extras.getLong(SHOWN_CHAT) }.filter { it != 0L }
+    }.getOrDefault(emptyList())
+
+    /**
+     * A notification outlives the process that posted it, so what it shows
+     * may have to come from Android: a message deleted later must go from it,
+     * and a new one mustn't push the others out.
+     */
+    private fun recall(contact: Long) {
+        if (contact in lines) return
+        val old = runCatching { posted(contact) }.getOrNull()?.extras ?: return
+        val ids = old.getStringArray(SHOWN_IDS) ?: return
+        val texts = old.getStringArray(SHOWN_TEXTS) ?: return
+        if (ids.isEmpty() || ids.size != texts.size) return
+        lines[contact] = ArrayDeque(ids.zip(texts) { id, text -> Line(id.ifEmpty { null }, text) })
+        shown[contact] = Shown(old.getString(SHOWN_NAME).orEmpty(), old.getBoolean(SHOWN_REPLY))
+    }
+
+    /** A chat's notification as Android has it; null if there is none, or the user swiped it away. */
+    private fun posted(contact: Long): Notification? =
+        context.getSystemService(NotificationManager::class.java).activeNotifications.firstOrNull { it.id == chatId(contact) }?.notification
 
     /** Message [id] was deleted, or its time was up: it must not stay readable here. */
     @Synchronized
@@ -74,12 +110,16 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     /** Message [id] says something else now. */
     @Synchronized
     fun edited(contact: Long, id: String, text: String) =
-        change(contact) { recent -> recent.map { if (it.id == id) Line(id, text) else it } }
+        change(contact) { recent -> recent.map { if (it.id == id && it.text != text) Line(id, text) else it } }
 
     private fun change(contact: Long, to: (List<Line>) -> List<Line>) {
         val s = shown[contact] ?: return
-        val left = to(lines[contact] ?: return)
-        if (left.isEmpty()) {
+        val old = lines[contact]?.toList() ?: return
+        val left = to(old)
+        if (left == old) return
+        // Android lists a notification only a moment after it was posted.
+        val dismissed = SystemClock.elapsedRealtime() - s.at > SETTLED_MS && runCatching { posted(contact) == null }.getOrDefault(false)
+        if (left.isEmpty() || dismissed) {
             lines.remove(contact)
             shown.remove(contact)
             nm.cancel(chatId(contact))
@@ -96,12 +136,16 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     @Synchronized
     fun replied(contact: Long, name: String, text: String) {
         if (allowed() && !settings.hidePreviews.value) {
-            show(contact, name, Line(null, context.getString(R.string.notify_you, text)), canReply = false) { setSilent(true).setTimeoutAfter(REPLIED_MS) }
+            show(contact, name, Line(null, context.getString(R.string.notify_you, text)), canReply = false) {
+                setSilent(true).setTimeoutAfter(REPLIED_MS)
+                extras.remove(SHOWN_IDS) // dealt with: the next message starts anew
+            }
         } else {
             nm.cancel(chatId(contact))
         }
         lines.remove(contact)
         shown.remove(contact)
+        repliedAt[contact] = SystemClock.elapsedRealtime()
     }
 
     /** What the user answered from the notification waits in the chat as a draft. */
@@ -114,6 +158,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
 
     /** Add [line] to the chat's notification. */
     private fun show(contact: Long, name: String, line: Line, canReply: Boolean, more: NotificationCompat.Builder.() -> Unit = {}) {
+        recall(contact)
         val recent = lines.getOrPut(contact) { ArrayDeque() }
         recent.addLast(line)
         while (recent.size > MAX_LINES) recent.removeFirst()
@@ -124,6 +169,9 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     /** Post a chat's notification with the [lines] it has. */
     private fun build(contact: Long, name: String, canReply: Boolean, more: NotificationCompat.Builder.() -> Unit) {
         val recent = lines[contact].orEmpty()
+        // Before Android 14 the timeout of an answered notification goes on
+        // when it is updated, and would take a message that came meanwhile.
+        val fading = repliedAt.remove(contact)?.let { SystemClock.elapsedRealtime() - it < 2 * REPLIED_MS } == true
         val style = NotificationCompat.InboxStyle()
         recent.forEach { style.addLine(it.text) }
         val public = base(MESSAGES, contact)
@@ -139,7 +187,17 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
                 .setNumber(recent.size)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(public)
+                .addExtras(
+                    Bundle().apply {
+                        putStringArray(SHOWN_IDS, recent.map { it.id.orEmpty() }.toTypedArray())
+                        putStringArray(SHOWN_TEXTS, recent.map { it.text }.toTypedArray())
+                        putLong(SHOWN_CHAT, contact)
+                        putString(SHOWN_NAME, name)
+                        putBoolean(SHOWN_REPLY, canReply)
+                    },
+                )
                 .apply { if (canReply) addAction(replyAction(contact)).addAction(readAction(contact)) }
+                .apply { if (fading) setTimeoutAfter(KEPT_MS) }
                 .apply(more),
         )
     }
@@ -271,6 +329,13 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         const val BACKUPS = "backups"
         private const val MAX_LINES = 6
         private const val REPLIED_MS = 4_000L
+        private const val KEPT_MS = 30 * 24 * 60 * 60 * 1_000L
+        private const val SETTLED_MS = 2_000L
+        private const val SHOWN_CHAT = "org.mesh.android.CHAT"
+        private const val SHOWN_IDS = "org.mesh.android.IDS"
+        private const val SHOWN_TEXTS = "org.mesh.android.TEXTS"
+        private const val SHOWN_NAME = "org.mesh.android.NAME"
+        private const val SHOWN_REPLY = "org.mesh.android.CAN_REPLY"
         private const val HIDDEN_ID = 10
         private const val BACKUP_ID = 11
         private const val CHAT_ID_BASE = 1_000_000
