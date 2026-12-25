@@ -260,3 +260,8 @@ fun dayLabel(ms: Long): String {
 @Composable
 internal fun Modifier.topBarPadding(): Modifier =
     windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+
+/** The same for what stands at the bottom. */
+@Composable
+internal fun Modifier.bottomBarPadding(): Modifier =
+    windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))

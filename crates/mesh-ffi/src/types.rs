@@ -664,8 +664,8 @@ pub enum TorState {
     /// Connecting to the Tor network, or publishing our address there.
     Starting,
     Reachable,
-    /// Reachable until a moment ago, and publishing our address anew.
-    /// Contacts most likely still get in.
+    /// It was reachable and is publishing our address anew. Contacts most
+    /// likely still get in through what it published before.
     Renewing,
     /// Tor gets nowhere: the network most likely blocks it.
     Unavailable,

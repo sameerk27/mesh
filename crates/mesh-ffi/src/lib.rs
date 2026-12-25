@@ -1087,7 +1087,8 @@ impl MeshClient {
     }
 
     /// Restore an encrypted backup (screen 1, "Restore from backup"). Only
-    /// before an identity exists; then goes online as the restored identity.
+    /// before an identity exists. Stays offline, so that the app can apply
+    /// the settings the backup brought before [`Self::start`].
     pub async fn restore_backup(&self, backup_path: String, passphrase: String) -> Result<MyIdentity> {
         if self.core(|c| Ok(c.identity_key()))?.is_some() {
             return Err(MeshError::invalid("this phone already has an identity; restore only works on a fresh install"));
@@ -1107,7 +1108,7 @@ impl MeshClient {
                 }
                 Ok(mesh_core::restore_backup(std::path::Path::new(&backup_path), &passphrase, &db, &s2.key)?)
             };
-            s.restart_with(true, Some(Box::new(restore))).await
+            s.restart_with(false, Some(Box::new(restore))).await
         })
         .await?;
         self.me()?.ok_or_else(|| MeshError::internal("restore finished without an identity"))

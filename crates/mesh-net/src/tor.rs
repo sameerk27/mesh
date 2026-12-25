@@ -23,9 +23,9 @@ pub enum TorState {
     /// Connecting to the Tor network, or publishing the service there.
     Starting,
     Reachable,
-    /// Reachable until a moment ago, and publishing the service anew, which
-    /// Tor does every hour or two and when it changes its entry points. What
-    /// it published before holds for hours, so callers most likely still get in.
+    /// It was reachable and is publishing the service anew, which Tor does
+    /// every hour or two and when it changes its entry points. What it
+    /// published before holds for hours, so callers most likely still get in.
     Renewing,
     /// Tor runs but gets nowhere: the network most likely blocks it.
     Unavailable,
@@ -323,13 +323,14 @@ mod imp {
     /// the node before us still holds them.
     const LOCK_TRIES: u32 = 20;
     const LOCK_RETRY: Duration = Duration::from_millis(100);
-    /// How long publishing the service anew may take before we no longer
-    /// call it reachable. Arti may hold an upload back for a minute, then
-    /// waits up to five for the slowest directory, and says nothing about
-    /// the others meanwhile.
-    const RENEW_MAX: Duration = Duration::from_secs(7 * 60);
-    /// The same when entry points were lost: Arti replaces one in seconds.
-    /// Longer, and it is the network that is gone.
+    /// How long the service may publish itself anew before we no longer call
+    /// it reachable. Arti says "bootstrapping" from the moment it wants to,
+    /// often until the next upload for the current period, which comes within
+    /// two hours of the last one; then it may wait a minute, and five for the
+    /// slowest directory. What it published before holds for three hours.
+    const RENEW_MAX: Duration = Duration::from_secs(130 * 60);
+    /// How long entry points may be failing before we take it that we are
+    /// cut off: Arti replaces a single one in seconds.
     const REPAIR_MAX: Duration = Duration::from_secs(60);
 
     pub(crate) fn transport(key: &identity::Keypair, cfg: Option<&TorConfig>) -> Result<Tor, BoxError> {
@@ -344,52 +345,61 @@ mod imp {
 
     /// What the service's state means to its owner. Arti's word that it is
     /// reachable wins over its guess that the network is blocked: that guess
-    /// is about connecting, and can outlive the problem. `lost` says that
-    /// entry points failed, `up` how long ago the service was last reachable.
-    pub(super) fn tor_state(service: State, lost: bool, blocked: bool, up: Option<Duration>) -> TorState {
-        let patience = if lost { REPAIR_MAX } else { RENEW_MAX };
-        if service.is_fully_reachable() {
-            TorState::Reachable
-        } else if blocked || matches!(service, State::Broken) {
-            TorState::Unavailable
-        } else if matches!(service, State::Bootstrapping | State::Recovering) && up.is_some_and(|ago| ago < patience) {
-            TorState::Renewing
-        } else {
-            TorState::Starting
+    /// is about connecting, and can outlive the problem. So does `renews`
+    /// ([`Past::renews`]), which a blocked network ends within a minute.
+    pub(super) fn tor_state(service: State, blocked: bool, renews: bool) -> TorState {
+        match service {
+            s if s.is_fully_reachable() => TorState::Reachable,
+            State::Broken => TorState::Unavailable,
+            State::Bootstrapping | State::Recovering if renews => TorState::Renewing,
+            _ if blocked => TorState::Unavailable,
+            _ => TorState::Starting,
         }
     }
 
-    /// When Arti last called the service reachable.
-    #[derive(Default)]
-    pub(super) struct LastUp(Mutex<Seen>);
-
+    /// What we saw of the service before: it tells publishing it anew, when
+    /// callers still get in, from being cut off.
     #[derive(Clone, Copy, Default)]
-    enum Seen {
-        #[default]
-        Never,
-        /// It still was at the last change.
-        Now,
-        Until(Instant),
+    pub(super) struct Past {
+        /// Reachable at the last change.
+        up: bool,
+        /// When that ended, while what was published then still counts.
+        until: Option<Instant>,
+        /// Since when entry points have been failing.
+        lost: Option<Instant>,
     }
 
-    impl LastUp {
-        pub(super) fn note(&self, reachable: bool) {
-            let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if reachable {
-                *seen = Seen::Now;
-            } else if matches!(*seen, Seen::Now) {
-                *seen = Seen::Until(Instant::now());
+    impl Past {
+        /// The service changed to `state`; `lost` if entry points failed.
+        pub(super) fn note(&mut self, state: State, lost: bool, now: Instant) {
+            if state.is_fully_reachable() {
+                *self = Self { up: true, ..Self::default() };
+                return;
             }
+            if std::mem::take(&mut self.up) {
+                self.until = Some(now);
+            }
+            // After a long cut, or an upload that got nowhere, it takes a new
+            // one before we call the service reachable again.
+            if self.cut_off(now) || !matches!(state, State::Bootstrapping | State::Recovering) {
+                self.until = None;
+            }
+            self.lost = if lost { self.lost.or(Some(now)) } else { None };
         }
 
-        /// How long ago that was; `None` if never.
-        pub(super) fn ago(&self) -> Option<Duration> {
-            match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
-                Seen::Never => None,
-                Seen::Now => Some(Duration::ZERO),
-                Seen::Until(at) => Some(at.elapsed()),
-            }
+        fn cut_off(&self, now: Instant) -> bool {
+            self.lost.is_some_and(|since| now.duration_since(since) >= REPAIR_MAX)
         }
+
+        /// Whether callers most likely still get in through what was
+        /// published before.
+        pub(super) fn renews(&self, now: Instant) -> bool {
+            !self.cut_off(now) && (self.up || self.until.is_some_and(|at| now.duration_since(at) < RENEW_MAX))
+        }
+    }
+
+    fn lost_entry_points(s: &OnionServiceStatus) -> bool {
+        matches!(s.current_problem(), Some(Problem::Ipt(_)))
     }
 
     /// What holds the service up, for the log. Counts only: no relays.
@@ -470,7 +480,7 @@ mod imp {
         addr: Multiaddr,
         requests: BoxStream<'static, StreamRequest>,
         status: Option<BoxStream<'static, OnionServiceStatus>>,
-        up: Arc<LastUp>,
+        past: Arc<Mutex<Past>>,
         started: Instant,
     }
 
@@ -514,7 +524,7 @@ mod imp {
                 service,
                 addr: addr.clone(),
                 requests: Box::pin(handle_rend_requests(rend)),
-                up: Arc::default(),
+                past: Arc::default(),
                 started: Instant::now(),
             });
             Ok(addr)
@@ -525,13 +535,12 @@ mod imp {
         fn monitor(&self, bytes: Arc<AtomicU64>) -> Monitor {
             let client = self.client.clone();
             let service = self.hosted.as_ref().map_or_else(Weak::new, |h| Arc::downgrade(&h.service));
-            let up = self.hosted.as_ref().map(|h| h.up.clone()).unwrap_or_default();
+            let past = self.hosted.as_ref().map(|h| h.past.clone()).unwrap_or_default();
             Box::new(move || {
                 let state = match service.upgrade() {
                     Some(s) => {
-                        let status = s.status();
-                        let lost = matches!(status.current_problem(), Some(Problem::Ipt(_)));
-                        tor_state(status.state(), lost, client.bootstrap_status().blocked().is_some(), up.ago())
+                        let renews = past.lock().unwrap_or_else(PoisonError::into_inner).renews(Instant::now());
+                        tor_state(s.status().state(), client.bootstrap_status().blocked().is_some(), renews)
                     }
                     None => TorState::Failed,
                 };
@@ -609,7 +618,9 @@ mod imp {
                 loop {
                     match status.poll_next_unpin(cx) {
                         Poll::Ready(Some(s)) => {
-                            h.up.note(s.state().is_fully_reachable());
+                            let mut past = h.past.lock().unwrap_or_else(PoisonError::into_inner);
+                            past.note(s.state(), lost_entry_points(&s), Instant::now());
+                            drop(past);
                             let trouble = trouble(s.current_problem());
                             tracing::info!(state = ?s.state(), %trouble, secs = h.started.elapsed().as_secs(), "onion service");
                         }
@@ -786,7 +797,7 @@ mod tests {
         use tor_hsservice::status::State;
         use {TorState::*, imp::tor_state};
 
-        let state = |service, blocked| tor_state(service, false, blocked, None);
+        let state = |service, blocked| tor_state(service, blocked, false);
         assert_eq!(state(State::Shutdown, false), Starting, "launched a moment ago");
         assert_eq!(state(State::Bootstrapping, false), Starting);
         assert_eq!(state(State::Recovering, false), Starting);
@@ -796,41 +807,53 @@ mod tests {
         assert_eq!(state(State::DegradedReachable, true), Reachable, "reachable whatever Arti guesses");
     }
 
-    /// Arti calls the service "bootstrapping" for minutes whenever it
-    /// publishes it anew. That is no reason to call it down, for a while.
+    /// Arti calls the service "bootstrapping", for up to two hours, when it
+    /// publishes it anew. Callers get in meanwhile, so that is not down.
     #[cfg(feature = "tor")]
     #[test]
     fn publishing_anew_is_not_down() {
-        use tor_hsservice::status::State;
-        use {TorState::*, imp::tor_state};
+        use std::time::{Duration, Instant};
+        use tor_hsservice::status::State::{self, *};
+        use {TorState::*, imp::Past, imp::tor_state};
 
-        let after = |service, lost, secs| tor_state(service, lost, false, Some(std::time::Duration::from_secs(secs)));
-        assert_eq!(after(State::Bootstrapping, false, 0), Renewing);
-        assert_eq!(after(State::Bootstrapping, false, 6 * 60), Renewing, "waiting for the slowest directory");
-        assert_eq!(after(State::Bootstrapping, false, 8 * 60), Starting, "that takes too long");
-        assert_eq!(after(State::Recovering, true, 10), Renewing, "replacing an entry point");
-        assert_eq!(after(State::Bootstrapping, true, 90), Starting, "the network is gone");
-        assert_eq!(after(State::DegradedUnreachable, false, 10), Starting, "publishing failed");
-        assert_eq!(after(State::Broken, false, 10), Unavailable);
-        assert_eq!(after(State::Running, false, 10), Reachable);
-        assert_eq!(tor_state(State::Bootstrapping, false, true, Some(std::time::Duration::ZERO)), Unavailable);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        // The state after `changes` (when, to what, entry points failing), seen at `secs`.
+        let seen = |changes: &[(u64, State, bool)], secs| {
+            let mut past = Past::default();
+            for &(when, state, lost) in changes {
+                past.note(state, lost, at(when));
+            }
+            tor_state(changes.last().unwrap().1, false, past.renews(at(secs)))
+        };
+
+        assert_eq!(seen(&[(0, Bootstrapping, false)], 5), Starting, "never was up");
+        assert_eq!(seen(&[(0, Running, false)], 9000), Reachable);
+        let renews = [(0, Running, false), (3600, Bootstrapping, false)];
+        assert_eq!(seen(&renews, 3600), Renewing);
+        assert_eq!(seen(&renews, 3600 + 120 * 60), Renewing, "until the next upload");
+        assert_eq!(seen(&renews, 3600 + 131 * 60), Starting, "what was published runs out");
+
+        // One entry point is replaced, also long after publishing began.
+        let repair = [(0, Running, false), (10, Bootstrapping, false), (3600, Bootstrapping, true)];
+        assert_eq!(seen(&repair, 3610), Renewing);
+        assert_eq!(seen(&repair, 3670), Starting, "cut off");
+        let repaired = [&repair[..], &[(3630, Bootstrapping, false)]].concat();
+        assert_eq!(seen(&repaired, 3700), Renewing);
+        // Back after a long cut: not reachable before it published again.
+        let back = [&repair[..], &[(3900, Bootstrapping, false)]].concat();
+        assert_eq!(seen(&back, 3901), Starting);
+        assert_eq!(seen(&[&back[..], &[(3950, Running, false)]].concat(), 3951), Reachable);
+
+        // An upload that got nowhere.
+        let failed = [(0, Running, false), (10, DegradedUnreachable, false), (20, Bootstrapping, false)];
+        assert_eq!(seen(&failed[..2], 11), Starting);
+        assert_eq!(seen(&failed, 21), Starting);
+        assert_eq!(seen(&[(0, Running, false), (10, Broken, false)], 11), Unavailable);
+
+        assert_eq!(tor_state(Bootstrapping, true, true), Renewing, "a guess that outlived the problem");
         assert!(Renewing.is_up() && Reachable.is_up());
         assert!(!Starting.is_up() && !Unavailable.is_up() && !Failed.is_up());
-    }
-
-    #[cfg(feature = "tor")]
-    #[test]
-    fn remembers_when_the_service_was_up() {
-        let up = imp::LastUp::default();
-        up.note(false);
-        assert_eq!(up.ago(), None, "never was");
-        up.note(true);
-        assert_eq!(up.ago(), Some(std::time::Duration::ZERO), "still is");
-        up.note(false);
-        let first = up.ago().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        up.note(false);
-        assert!(up.ago().unwrap() >= first + std::time::Duration::from_millis(20), "counts from when it ended");
     }
 
     /// Tor's data use is what its TCP connections carry, both ways.

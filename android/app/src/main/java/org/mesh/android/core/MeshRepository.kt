@@ -701,14 +701,14 @@ class MeshRepository(context: Context) : EventListener {
     /** Backups by themselves, if the user turned them on. */
     val autoBackup = AutoBackup(app, notifier, scope) { dest, passphrase, media -> exportBackup(dest, passphrase, media) }
 
-    /** Restore a backup on a fresh install (screen 1), then go online as that identity. */
+    /** Restore a backup on a fresh install (screen 1). [MeshService] then goes online as that identity. */
     suspend fun restoreBackup(src: Uri, passphrase: String): MyIdentity = withContext(Dispatchers.IO) {
         val tmp = File(app.cacheDir, "restore-${System.nanoTime()}.meshbackup")
         try {
             val input = app.contentResolver.openInputStream(src) ?: error("could not read the chosen file")
             input.use { i -> tmp.outputStream().use { i.copyTo(it) } }
             val me = client.restoreBackup(tmp.absolutePath, passphrase)
-            // First, so that whatever starts now finds them.
+            // Before anything starts: the core is offline until MeshService brings it up.
             runCatching { appSettings.forEach { it.load(client::appSetting) } }
                 .onFailure { Log.w(TAG, "could not restore the app's settings", it) }
             _me.value = me

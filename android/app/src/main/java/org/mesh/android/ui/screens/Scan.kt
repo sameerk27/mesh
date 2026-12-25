@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +70,7 @@ import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.components.bottomBarPadding
 import org.mesh.android.ui.components.topBarPadding
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
@@ -233,7 +233,7 @@ private fun ResultSheet(
 ) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Mesh.Surface)
-            .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp),
+            .bottomBarPadding().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         when (r) {
