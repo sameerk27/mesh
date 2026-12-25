@@ -1457,6 +1457,15 @@ impl MeshClient {
         .await
     }
 
+    /// A setting of the app's own, as last left here for a backup to carry.
+    pub fn app_setting(&self, key: String) -> Result<Option<String>> {
+        self.core(|c| c.app_setting(&key))
+    }
+
+    pub fn set_app_setting(&self, key: String, value: Option<String>) -> Result<()> {
+        self.core(|c| c.set_app_setting(&key, value.as_deref()))
+    }
+
     /// Whether people learn that we read their messages, in chats and groups.
     pub fn read_receipts(&self) -> Result<bool> {
         self.core(|c| c.read_receipts())
