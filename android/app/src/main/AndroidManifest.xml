@@ -82,7 +82,7 @@
             android:foregroundServiceType="dataSync|specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Peer-to-peer messenger without a push service: the user turned on 'Always connected' so messages can arrive while the app is closed." />
+                android:value="Peer-to-peer messenger without a server in between: it stays connected so messages can arrive while the app is closed. The user can turn this off in Settings, 'Always connected'." />
         </service>
 
         <!-- Dedicated node mode (§7.6.5): a spare phone that only serves the network. -->

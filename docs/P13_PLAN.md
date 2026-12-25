@@ -45,15 +45,17 @@ Go or no-go for everything after it. Run P8_DEMO.md §5 on two phones and two ne
 | Later messages, both apps open | Under 5 s |
 | "Always connected" overnight, off the charger | Under 10% battery [target is a guess; confirm] |
 
-If battery is far worse, "Always connected" can't be suggested to everyone, and P13-c matters more. You give the go-ahead before any phone is used.
+If battery is far worse, "Always connected" can't stay on for everyone, and P13-c matters more. You give the go-ahead before any phone is used.
 
 ### P13-b · Tor in the main build (J2) · M
 
 **Status (2026-12-25):** in `master`. Done: Tor in
 every Android build, the handshake cap, the wording, and what waiting
 messages say. Open: one shared Tor client (after P13-a: moving a
-key wrongly would change a phone's address), and the "Always
-connected" offer, which waits for the battery cost from P13-a. Delivery
+key wrongly would change a phone's address). Instead of being offered,
+"Always connected" is on by default since 2026-12-26; its battery cost
+is still to be measured in P13-a. Settings asks to skip battery
+optimisation. Delivery
 between two phones is still untested. CI builds arm64 only, so Tor on
 armeabi-v7a and x86_64 has never been built.
 
@@ -63,7 +65,7 @@ armeabi-v7a and x86_64 has never been built.
 | Give unfinished Tor handshakes their own cap, so stalled ones can't block direct callers (open in the T1 log) | mesh-net | S |
 | One Tor client per phone, shared by app and helper (open in the T3 log) | mesh-net, mesh-ffi | M |
 | Wording: Tor first. Remove "add a community node" from onboarding, the chats strip and the contact-code screen; nodes move to an advanced section | android | S |
-| Onboarding offers "Always connected" with its battery cost from P13-a, and asks to skip battery optimisation | android | S |
+| "Always connected" is on by default; Settings names its battery cost (once P13-a has measured it) and asks to skip battery optimisation | android | S |
 | Waiting messages say who they wait for | android | S |
 
 ### P13-c · The sender wakes the receiver (J3, J4) · L, needs D26

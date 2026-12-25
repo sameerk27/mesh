@@ -13,8 +13,12 @@ import kotlinx.coroutines.flow.asStateFlow
 class AppSettings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    private val _alwaysOn = MutableStateFlow(prefs.getBoolean(ALWAYS_ON, false))
-    /** Keep the connection open all the time (`specialUse` service, §10.2). */
+    private val _alwaysOn = MutableStateFlow(prefs.getBoolean(ALWAYS_ON, true))
+    /**
+     * Keep the connection open all the time (`specialUse` service, §10.2).
+     * On unless the owner turns it off: with no server in between, a phone
+     * that isn't connected gets no messages.
+     */
     val alwaysOn: StateFlow<Boolean> = _alwaysOn.asStateFlow()
 
     private val _hidePreviews = MutableStateFlow(prefs.getBoolean(HIDE_PREVIEWS, false))
