@@ -1,7 +1,7 @@
 package org.mesh.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,12 +18,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -41,8 +41,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -50,11 +48,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
@@ -62,10 +61,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.ToSend
+import org.mesh.android.core.canChange
+import org.mesh.android.core.canEdit
+import org.mesh.android.core.canForward
 import org.mesh.android.core.groupKey
+import org.mesh.android.core.messagePreview
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
@@ -316,7 +321,7 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
 
 /** A group conversation: sender names, system lines, per-member status. */
 @Composable
-fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupId: Long) {
+fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupId: Long, at: String? = null) {
     val scope = rememberCoroutineScope()
     val group by rememberLoad(repo, groupId) { group(groupId) }
     // Paged (P11-a), like a 1:1 chat.
@@ -328,16 +333,23 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     val net by repo.net.collectAsState()
     val rules by repo.mediaRules.rules.collectAsState()
     val transfers by repo.transfers.collectAsState()
-    var draft by remember { mutableStateOf("") }
+    var draft by remember(groupId) { mutableStateOf(repo.drafts.value[groupKey(groupId)].orEmpty()) }
+    var answering by rememberAnswered(repo, groupKey(groupId))
+    var flashed by remember { mutableStateOf<String?>(null) } // the message a tapped quote led to
+    val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
+    val actions = rememberChatActions(repo, groupKey(groupId)) { error = it }
+    val player = rememberVoicePlayer(repo, groupKey(groupId)) { error = it }
+    val note = repo.voice.notes.collectAsState().value[groupKey(groupId)]
     var menu by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<PendingMedia?>(null) }
+    var pending by rememberPendingMedia()
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[groupKey(groupId)]
     val sendError = repo.sendErrors.collectAsState().value[groupKey(groupId)]
     LaunchedEffect(sendError) {
         if (sendError != null) {
             error = sendError
+            draft = repo.drafts.value[groupKey(groupId)].orEmpty() // what couldn't be sent is in there
             repo.sendErrorShown(groupKey(groupId))
         }
     }
@@ -355,26 +367,61 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
             runCatching { repo.io { markGroupRead(groupId) } }.onSuccess { repo.refresh() }
         }
     }
-    // Follow new messages only from the bottom (the list is reversed: item 0),
-    // or for our own. Keyed on the newest message: older pages must not scroll.
-    LaunchedEffect(list.lastOrNull()?.id) {
-        if (list.isNotEmpty() && (listState.firstVisibleItemIndex <= 1 || list.last().outgoing)) {
-            listState.animateScrollToItem(0)
-        }
-    }
+    KeepPlace(window, listState, before = 0)
     LoadOlderNearTop(window, listState)
+    StopWhenGone(player, window)
     LaunchedEffect(list.size, net, rules) { repo.io { repo.autoDownload(list) } }
+
+    fun sendVoice() {
+        repo.sendVoiceInBackground(groupKey(groupId), answering?.id)
+        answering = null
+    }
+
+    fun edit(text: String) {
+        draft = text
+        repo.setDraft(groupKey(groupId), text)
+    }
 
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        draft = ""
-        repo.sendTextInBackground(groupKey(groupId), text) { draft = text }
+        val answered = answering
+        edit("")
+        answering = null
+        repo.sendTextInBackground(groupKey(groupId), text, answered?.id) {
+            draft = it
+            if (answering == null) answering = answered
+        }
     }
 
-    fun sendMedia(p: PendingMedia, original: Boolean) {
+    fun jumpTo(id: String, missing: String? = null) {
+        scope.launch {
+            if (scrollToMessage(window, listState, id, before = 0)) {
+                flashed = id
+                delay(FLASH_MS)
+                if (flashed == id) flashed = null
+            } else if (missing != null) {
+                error = missing
+            }
+        }
+    }
+    // Opened from a search result. Once: coming back from a photo stays where one was.
+    var arrived by rememberSaveable(at) { mutableStateOf(at == null) }
+    LaunchedEffect(at, window.loaded) {
+        if (at != null && !arrived && window.loaded) {
+            arrived = true
+            jumpTo(at, TOO_FAR_BACK)
+        }
+    }
+    LaunchedEffect(answering, actions.editing) {
+        if (answering != null || actions.editing != null) runCatching { focus.requestFocus() }
+    }
+    BackHandler(enabled = actions.editing != null) { actions.stopEditing() }
+
+    fun sendMedia(p: List<PendingMedia>, original: Boolean, caption: String?) {
         pending = null
-        repo.sendMediaInBackground(groupKey(groupId), p.uri, p.kind, original)
+        repo.sendMediaInBackground(groupKey(groupId), p.map { it.uri to it.kind }, original, answering?.id, caption)
+        answering = null
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -398,6 +445,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     Icon(Icons.Filled.MoreVert, contentDescription = "Group options", tint = Mesh.Ink)
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Search") }, onClick = { menu = false; nav.navigate(Routes.search(groupKey(groupId))) })
                     DropdownMenuItem(text = { Text("Group info") }, onClick = { menu = false; nav.navigate(Routes.groupInfo(groupId)) })
                 }
             }
@@ -405,13 +453,15 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         HorizontalDivider(color = Mesh.Line)
         if (g?.outOfSync == true) OutOfSyncBanner()
 
-        LazyColumn(
+        val reversed = list.asReversed()
+        val held = remember(list) { list.associateBy { it.id } }
+        // An empty list would forget how far it was scrolled.
+        if (!window.loaded) Box(Modifier.weight(1f)) else LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
             state = listState,
             reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val reversed = list.asReversed()
             items(reversed.size, key = { reversed[it].id }) { i ->
                 val m = reversed[i]
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -427,14 +477,23 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     } else {
                         // The previous message by the same author needs no name above it.
                         val sameAuthor = older != null && !older.isSystem && !older.outgoing && older.contact == m.contact
+                        val quote = rememberQuote(repo, m, held, "")
                         Bubble(
-                            m, "a member", transfers[m.id],
+                            m, "a member", transfers[m.id], player,
                             onOpen = { nav.navigate(Routes.groupMedia(groupId, m.id)) },
                             onDownload = { scope.launch { runCatching { repo.io { downloadMedia(m.id) } }.onFailure { error = it.userMessage() } } },
                             sender = if (sameAuthor) null else (m.senderName ?: "Someone"),
-                            onInfo = if (m.outgoing) ({ info = m.id }) else null,
+                            onInfo = if (m.outgoing && !m.isDeleted) ({ info = m.id }) else null,
                             // "Send again" is in the info sheet: it can fail for some members only.
                             onDelete = { deleting = m },
+                            onReply = if (canSend && !m.isDeleted) ({ actions.stopEditing(); answering = m }) else null,
+                            onForward = if (m.canForward) ({ repo.pickChatsFor(ToSend.Forward(m)) }) else null,
+                            quote = quote,
+                            onQuote = quote?.id?.let { id -> { jumpTo(id) } },
+                            flash = flashed == m.id,
+                            onReact = if (canSend && !m.isDeleted) ({ actions.react(m, it) }) else null,
+                            onReactions = { actions.reactionsOf = m.id },
+                            onEdit = if (canSend && note == null && m.canEdit(System.currentTimeMillis())) ({ answering = null; actions.edit(m) }) else null,
                         )
                     }
                 }
@@ -461,63 +520,64 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                 Text("Preparing…", fontSize = 13.sp, color = Mesh.Muted)
             }
         }
-        pending?.let { p -> SendMediaDialog(p, g?.name ?: "", onSend = { sendMedia(p, it) }, onDismiss = { pending = null }) }
-        deleting?.let { m ->
-            DeleteMessageDialog("The other members keep theirs.", onDismiss = { deleting = null }, onDelete = {
-                deleting = null
-                scope.launch {
-                    runCatching { repo.io { deleteMessage(m.id) } }.onSuccess { repo.refresh() }.onFailure { error = it.userMessage() }
-                }
-            })
+        pending?.let { p ->
+            SendMediaDialog(p, g?.name ?: "", onSend = { original, caption -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
         }
+        deleting?.let { m ->
+            fun letGo() {
+                deleting = null
+                if (answering?.id == m.id) answering = null
+                if (actions.editing?.id == m.id) actions.stopEditing()
+                if (player.current == m.id) player.stop()
+            }
+            DeleteMessageDialog(
+                "The other members keep theirs.",
+                onDismiss = { deleting = null },
+                onDelete = {
+                    letGo()
+                    repo.change(groupKey(groupId), { error = it }) { deleteMessage(m.id) }
+                },
+                onEveryone = if (canSend && m.canChange(System.currentTimeMillis())) ({ letGo(); actions.deleteForEveryone(m) }) else null,
+                caveat = if (g?.supportsChanges == false) "Members with an older Mesh still see it." else null,
+            )
+        }
+        ReactionsShown(actions, list)
         info?.let { id -> ReceiptsDialog(repo, id) { info = null } }
 
         HorizontalDivider(color = Mesh.Line)
-        Row(
+        answering?.let { m -> ReplyBar(quoteOf(m, "")) { answering = null } }
+        val editing = actions.editing
+        if (editing != null) ReplyBar(Quote(null, "Editing", messagePreview(editing)), cancel = "Stop editing") { actions.stopEditing() }
+        if (note != null) VoiceBar(note, onDiscard = { repo.voice.discard(groupKey(groupId)) }, onSend = ::sendVoice)
+        else Row(
             Modifier.fillMaxWidth().background(Mesh.Surface).navigationBarsPadding().padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AttachButton(enabled = canSend && preparing == null) { pending = it; error = null }
-            TextField(
-                value = draft,
-                onValueChange = { draft = it; error = null },
-                enabled = canSend,
-                placeholder = {
-                    Text(
-                        when (g?.status) {
-                            GroupStatus.JOINED -> "Message"
-                            GroupStatus.JOINING -> "Waiting for an admin to add you"
-                            GroupStatus.REMOVED -> "You were removed from this group"
-                            GroupStatus.LEFT -> "You left this group"
-                            else -> ""
-                        },
-                    )
+            AttachButton(enabled = canSend && preparing == null && editing == null) { pending = it; error = null }
+            MessageField(
+                if (g != null && !canSend) "" else if (editing != null) actions.editText else draft,
+                onChange = {
+                    if (editing != null) actions.editText = it else edit(it)
+                    error = null
                 },
-                modifier = Modifier.weight(1f).border(1.dp, Mesh.Field, RoundedCornerShape(22.dp)),
-                shape = RoundedCornerShape(22.dp),
-                maxLines = 5,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Mesh.Ground, unfocusedContainerColor = Mesh.Ground, disabledContainerColor = Mesh.Ground,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
-                ),
+                enabled = canSend,
+                placeholder = when (g?.status) {
+                    GroupStatus.JOINED -> if (editing != null) "Edit message" else "Message"
+                    GroupStatus.JOINING -> "Waiting for an admin to add you"
+                    GroupStatus.REMOVED -> "You were removed from this group"
+                    GroupStatus.LEFT -> "You left this group"
+                    else -> ""
+                },
+                focus, Modifier.weight(1f),
             )
-            IconButton(
-                onClick = ::send,
-                enabled = draft.isNotBlank() && canSend,
-                modifier = Modifier.size(44.dp).clip(CircleShape).background(if (draft.isNotBlank() && canSend) Mesh.Teal else Mesh.Outline),
-            ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp)) }
+            when {
+                editing != null -> RoundButton(Icons.Filled.Check, "Save", enabled = actions.canSave && canSend, onClick = actions::save)
+                draft.isBlank() && canSend -> MicButton(repo, groupKey(groupId), player) { error = it }
+                else -> RoundButton(Icons.AutoMirrored.Filled.Send, "Send", enabled = draft.isNotBlank() && canSend, onClick = ::send)
+            }
         }
     }
-}
-
-@Composable
-private fun SystemLine(m: MessageItem) {
-    Text(
-        m.text ?: "", fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 2.dp),
-    )
 }
 
 @Composable
@@ -626,17 +686,18 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
                 Avatar(-g.id, g.name, 80.dp)
                 Text(g.name, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 22.sp)
                 Text("${g.memberCount} members", fontSize = 14.sp, color = Mesh.Muted)
-                if (admin && joined) TextButton(onClick = { renaming = true }) { Text("Rename", color = Mesh.Teal) }
+                if (admin && joined) TextButton(onClick = { renaming = true }) { Text("Rename", color = Mesh.TealDark) }
             }
             if (g.outOfSync) OutOfSyncBanner()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Mute notifications", fontSize = 16.sp, modifier = Modifier.weight(1f))
                 Switch(checked = g.muted, onCheckedChange = { on -> act { repo.io { setGroupMuted(groupId, on) } } })
             }
+            if (joined) TimerSetting(repo, groupKey(groupId), note = if (admin) null else "Only an admin can change this.")
             HorizontalDivider(color = Mesh.Line)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("MEMBERS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp, modifier = Modifier.weight(1f))
-                if (admin && joined) TextButton(onClick = { nav.navigate(Routes.groupAdd(groupId)) }) { Text("Add members", color = Mesh.Teal) }
+                if (admin && joined) TextButton(onClick = { nav.navigate(Routes.groupAdd(groupId)) }) { Text("Add members", color = Mesh.TealDark) }
             }
             list.forEach { m ->
                 MemberRow(m, onClick = if (admin && joined && !m.isMe) ({ acting = m }) else null)
@@ -658,7 +719,10 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
-                    act { repo.io { deleteGroupChat(groupId) } }
+                    act {
+                        repo.io { deleteGroupChat(groupId) }
+                        repo.chatDeleted(groupKey(groupId))
+                    }
                 }) { Text("Delete", color = Mesh.Red) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
@@ -750,7 +814,8 @@ private fun MemberRow(m: GroupMemberItem, onClick: (() -> Unit)? = null) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Avatar(m.contact ?: 0L, m.displayName, 40.dp)
+        // 0 is us, and has our photo.
+        Avatar(if (m.isMe) 0L else m.contact ?: Long.MIN_VALUE, m.displayName, 40.dp)
         Column(Modifier.weight(1f)) {
             Text(
                 if (m.isMe) "You" else m.displayName,

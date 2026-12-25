@@ -18,7 +18,8 @@ use mesh_store::{
 
 use crate::core::{State, card_of, check_direct, enqueue, id16, now_ms, payload};
 use crate::groups::Cx;
-use crate::event::{Event, MediaStatus, MessageView};
+use crate::changes;
+use crate::event::{Event, MediaStatus, MessageView, ReactionView};
 use crate::{CoreError, MeshCore, Result};
 
 /// Largest file the core sends or accepts. §8.1 caps video at 50 MB; the
@@ -35,6 +36,44 @@ pub struct MediaMeta {
     pub duration_ms: u32,
     /// ≤ 8 KiB WebP, shown before the download finishes.
     pub thumbnail: Vec<u8>,
+    /// What a file is called; empty for photos and videos, whose names give
+    /// away when they were taken.
+    pub file_name: String,
+    /// What the user wrote under it. Goes as a message of its own to an app
+    /// that doesn't know captions (§5.6).
+    pub caption: String,
+    /// The message this one answers.
+    pub reply_to: Option<MessageId>,
+}
+
+/// Longest file name kept, in bytes. File systems stop at 255.
+const MAX_FILE_NAME: usize = 200;
+
+/// A file name as it may be shown and offered for saving. The sender chose
+/// it, so: no path, nothing invisible that makes it read as another name
+/// (`gpj.exe` drawn right to left), not hidden, and not endless. `None` if
+/// nothing is left.
+pub fn clean_file_name(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let misleading = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    let shown: String = base.chars().filter(|&c| !misleading(c)).collect();
+    let shown = shown.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if shown.is_empty() {
+        return None;
+    }
+    // Shorten the name, not the ending that says what it is.
+    let (stem, ending) = match shown.rfind('.') {
+        Some(dot) if shown.len() - dot <= 16 => shown.split_at(dot),
+        _ => (shown, ""),
+    };
+    let mut end = stem.len().min(MAX_FILE_NAME - ending.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{ending}", &stem[..end]))
 }
 
 /// Validate an incoming manifest and return its chunk IDs.
@@ -70,6 +109,10 @@ pub(crate) fn view(db: &Db<'_>, row: MessageRow) -> Result<MessageView> {
     let mut v = MessageView::try_from(row)?;
     if let Some(c) = author {
         v.sender_name = db.contact(c)?.map(|c| c.display_name);
+    }
+    for r in db.reactions(&id)? {
+        let name = if r.contact == mesh_store::US { None } else { db.contact(r.contact)?.map(|c| c.display_name) };
+        v.reactions.push(ReactionView { contact: r.contact, name: name.unwrap_or_default(), emoji: r.emoji });
     }
     if let crate::MessageBody::Media(m) = &v.body
         && let Some(x) = db.media(&id)?
@@ -108,7 +151,9 @@ impl MeshCore {
             return Err(CoreError::MediaTooLarge);
         }
         // Sources: the recipient's own mailboxes, where we upload if needed.
-        let sources: Vec<MailboxChunkRef> = card_of(&self.contact(contact)?)?
+        let to = self.contact(contact)?;
+        let captions = changes::supports_changes(&to);
+        let sources: Vec<MailboxChunkRef> = card_of(&to)?
             .mailboxes
             .into_iter()
             .map(|m| MailboxChunkRef { node_addrs: m.node_addrs, inbox_id: m.inbox_id })
@@ -124,9 +169,13 @@ impl MeshCore {
         manifest.height = meta.height;
         manifest.duration_ms = meta.duration_ms;
         manifest.thumbnail = meta.thumbnail;
+        manifest.file_name = clean_file_name(&meta.file_name).unwrap_or_default();
         manifest.sources = sources;
+        if captions {
+            manifest.caption.clone_from(&meta.caption);
+        }
 
-        let p = payload(Body::Media(manifest.clone()), None);
+        let mut p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let id = id16(&p.message_id, "message_id")?;
         {
             let mut st = self.inner.lock();
@@ -135,17 +184,20 @@ impl MeshCore {
             store.write(|db| {
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
                 check_direct(&c)?;
+                p.expire_after_s = changes::lasting(db, contact)?;
                 db.insert_message(&MessageRow {
                     id,
                     contact_id: Some(contact),
                     outgoing: true,
                     kind: MessageKind::Media,
                     body: manifest.encode_to_vec(),
-                    reply_to: None,
+                    reply_to: meta.reply_to,
                     sent_at_ms: p.sent_at_ms,
                     received_at_ms: None,
                     status: DeliveryStatus::Queued,
                     group: None,
+                    edited_at_ms: None,
+                    expires_at_ms: changes::expiry(p.expire_after_s, p.sent_at_ms),
                 })?;
                 db.put_chunks(&id, &chunks)?;
                 db.insert_media(&id, TransferState::Done)?;
@@ -155,6 +207,9 @@ impl MeshCore {
             self.emit(Event::Status { id, contact, status: DeliveryStatus::Queued });
         }
         self.wake();
+        if !captions && !meta.caption.is_empty() {
+            self.send_text(contact, &meta.caption, None)?;
+        }
         Ok(id)
     }
 
@@ -172,6 +227,7 @@ impl MeshCore {
         if size > MAX_MEDIA_BYTES {
             return Err(CoreError::MediaTooLarge);
         }
+        let captions = self.group(group)?.supports_changes;
         let sources = {
             let st = self.inner.lock();
             let db = st.store.db();
@@ -200,9 +256,13 @@ impl MeshCore {
         manifest.height = meta.height;
         manifest.duration_ms = meta.duration_ms;
         manifest.thumbnail = meta.thumbnail;
+        manifest.file_name = clean_file_name(&meta.file_name).unwrap_or_default();
         manifest.sources = sources;
+        if captions {
+            manifest.caption.clone_from(&meta.caption);
+        }
 
-        let p = payload(Body::Media(manifest.clone()), None);
+        let p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let mut events = Vec::new();
         let id = {
             let mut st = self.inner.lock();
@@ -225,6 +285,9 @@ impl MeshCore {
         };
         let (id, media) = id;
         self.wake_after(media);
+        if !captions && !meta.caption.is_empty() {
+            self.send_group_text(group, &meta.caption, None)?;
+        }
         Ok(id)
     }
 
@@ -376,6 +439,25 @@ impl MeshCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_are_cleaned() {
+        let clean = clean_file_name;
+        assert_eq!(clean("Report 2026.pdf").as_deref(), Some("Report 2026.pdf"));
+        assert_eq!(clean("été – 夏.txt").as_deref(), Some("été – 夏.txt"));
+        assert_eq!(clean("../../etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(clean("C:\\Users\\me\\a.doc").as_deref(), Some("a.doc"));
+        assert_eq!(clean("photo\u{202E}gpj.exe").as_deref(), Some("photogpj.exe"));
+        assert_eq!(clean("a\nb\0.txt").as_deref(), Some("ab.txt"));
+        assert_eq!(clean(" .hidden ").as_deref(), Some("hidden"));
+        for nothing in ["", "/", "..", " . ", "dir/", "\u{200B}"] {
+            assert_eq!(clean(nothing), None, "{nothing:?}");
+        }
+        // Too long: the ending stays, and no character is cut in half.
+        let long = clean(&format!("{}.pdf", "é".repeat(5_000))).unwrap();
+        assert!(long.len() <= MAX_FILE_NAME && long.ends_with("é.pdf"), "{long}");
+        assert!(clean(&"é".repeat(5_000)).unwrap().len() <= MAX_FILE_NAME);
+    }
 
     #[test]
     fn manifest_checks() {

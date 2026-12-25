@@ -38,6 +38,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -65,6 +68,7 @@ import org.mesh.android.core.NodeRole
 import org.mesh.android.core.groupKey
 import org.mesh.android.ui.screens.AddContactScreen
 import org.mesh.android.ui.screens.AddGroupMembersScreen
+import org.mesh.android.ui.screens.ArchivedScreen
 import org.mesh.android.ui.screens.GroupConversationScreen
 import org.mesh.android.ui.screens.GroupInfoScreen
 import org.mesh.android.ui.screens.GroupInviteScreen
@@ -82,6 +86,8 @@ import org.mesh.android.ui.screens.NetworkScreen
 import org.mesh.android.ui.screens.OnboardingScreen
 import org.mesh.android.ui.screens.RequestScreen
 import org.mesh.android.ui.screens.SafetyNumberScreen
+import org.mesh.android.ui.screens.SearchScreen
+import org.mesh.android.ui.screens.SendToScreen
 import org.mesh.android.ui.screens.SettingsScreen
 import org.mesh.android.ui.screens.ScanMode
 import org.mesh.android.ui.screens.ScanScreen
@@ -106,14 +112,19 @@ object Routes {
     const val SETTINGS = "settings"
     const val NODE_SETUP = "node-setup"
     const val NODE_STATUS = "node-status"
-    fun chat(id: Long) = "chat/$id"
+    const val SEND_TO = "send-to"
+    const val ARCHIVED = "archived"
+    /** [at]: a message to show first. */
+    fun chat(id: Long, at: String? = null) = "chat/$id" + if (at == null) "" else "?at=$at"
+    /** In one chat (a contact, or [groupKey] for a group), or in all of them. */
+    fun search(chat: Long? = null) = "search?chat=${chat ?: 0L}"
     fun request(id: Long) = "request/$id"
     fun contact(id: Long) = "contact/$id"
     fun safety(id: Long) = "safety/$id"
     fun scan(mode: ScanMode, contact: Long = 0) = "scan/${mode.name}/$contact"
     fun media(contact: Long, message: String) = "media/$contact/$message"
     const val NEW_GROUP = "new-group"
-    fun group(id: Long) = "group/$id"
+    fun group(id: Long, at: String? = null) = "group/$id" + if (at == null) "" else "?at=$at"
     fun groupInfo(id: Long) = "group-info/$id"
     fun groupInvite(id: Long) = "group-invite/$id"
     fun groupAdd(id: Long) = "group-add/$id"
@@ -157,11 +168,18 @@ fun rememberChatWindow(
     page: MeshClient.(before: String?, limit: UInt) -> List<MessageItem>,
     from: MeshClient.(fromId: String, limit: UInt) -> List<MessageItem>,
 ): ChatWindow {
+    // Opening a photo or turning the phone starts the screen over: go as far
+    // back as before, so that it can find its place again (KeepPlace).
+    var oldest by rememberSaveable(key) { mutableStateOf<String?>(null) }
     val window = remember(key) {
         ChatWindow(
             loadPage = { before, limit -> repo.io { this.page(before, limit.toUInt()) } },
             loadFrom = { fromId, limit -> repo.io { this.from(fromId, limit.toUInt()) } },
+            start = oldest,
         )
+    }
+    LaunchedEffect(window) {
+        snapshotFlow { window.messages.firstOrNull()?.id }.collect { if (it != null) oldest = it }
     }
     LaunchedEffect(window) {
         repo.version.collect {
@@ -262,6 +280,7 @@ fun MeshNav(repo: MeshRepository) {
         }
     }
     val idArg = listOf(navArgument("id") { type = NavType.LongType })
+    val chatArgs = idArg + navArgument("at") { type = NavType.StringType; nullable = true; defaultValue = null }
 
     // A tapped notification names a chat (or a contact request) to open.
     val pending by repo.pendingChat.collectAsState()
@@ -282,6 +301,14 @@ fun MeshNav(repo: MeshRepository) {
         repo.chatShown(id)
     }
 
+    // A message to forward, or something shared from another app: pick the chats.
+    val toSend by repo.toSend.collectAsState()
+    LaunchedEffect(toSend) {
+        if (toSend == null) return@LaunchedEffect
+        // Nobody to send to before there is an identity, or on a dedicated node.
+        if (repo.me.value == null) repo.sendDone() else nav.navigate(Routes.SEND_TO) { launchSingleTop = true }
+    }
+
     AskNotificationsOnce(repo)
     HelperOfferDialog(repo)
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
@@ -294,7 +321,7 @@ fun MeshNav(repo: MeshRepository) {
         composable(Routes.CONTACTS) { TopLevel(nav, Routes.CONTACTS) { ContactsScreen(repo, nav) } }
         composable(Routes.NETWORK) { TopLevel(nav, Routes.NETWORK) { NetworkScreen(repo, nav) } }
         composable(Routes.ADD) { AddContactScreen(repo, nav) }
-        composable("chat/{id}", idArg) {
+        composable("chat/{id}?at={at}", chatArgs) {
             val id = it.arguments!!.getLong("id")
             DisposableEffect(id) {
                 repo.chatOpened(id)
@@ -302,16 +329,21 @@ fun MeshNav(repo: MeshRepository) {
             }
             // A tapped notification swaps the id in place: without the key,
             // a draft for one person would stay in the box and go to the next.
-            key(id) { ConversationScreen(repo, nav, id) }
+            key(id) { ConversationScreen(repo, nav, id, it.arguments!!.getString("at")) }
         }
+        composable(Routes.ARCHIVED) { ArchivedScreen(repo, nav) }
+        composable("search?chat={chat}", listOf(navArgument("chat") { type = NavType.LongType; defaultValue = 0L })) {
+            SearchScreen(repo, nav, it.arguments!!.getLong("chat").takeIf { c -> c != 0L })
+        }
+        composable(Routes.SEND_TO) { SendToScreen(repo, nav) }
         composable(Routes.NEW_GROUP) { NewGroupScreen(repo, nav) }
-        composable("group/{id}", idArg) {
+        composable("group/{id}?at={at}", chatArgs) {
             val id = it.arguments!!.getLong("id")
             DisposableEffect(id) {
                 repo.chatOpened(groupKey(id))
                 onDispose { repo.chatClosed(groupKey(id)) }
             }
-            key(id) { GroupConversationScreen(repo, nav, id) }
+            key(id) { GroupConversationScreen(repo, nav, id, it.arguments!!.getString("at")) }
         }
         composable("group-info/{id}", idArg) { GroupInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
         composable("group-invite/{id}", idArg) {
@@ -406,7 +438,7 @@ internal fun go(nav: NavHostController, route: String) {
 
 @Composable
 private fun Tab(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
-    val color = if (selected) Mesh.Teal else Mesh.Muted
+    val color = if (selected) Mesh.TealDark else Mesh.Muted
     Column(
         Modifier.widthIn(min = 64.dp).clip(RoundedCornerShape(14.dp))
             .selectable(selected = selected, role = Role.Tab, onClick = onClick),

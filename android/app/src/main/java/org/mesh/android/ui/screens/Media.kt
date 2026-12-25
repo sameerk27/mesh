@@ -22,8 +22,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
@@ -42,17 +47,21 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +77,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -81,16 +93,19 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.mesh.android.core.MAX_SHARED_FILES
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TransferProgress
+import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
+import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.TransferStatus
 
@@ -113,6 +128,7 @@ fun extensionFor(mime: String): String = when (mime) {
     "image/gif" -> "gif"
     "video/mp4" -> "mp4"
     "application/pdf" -> "pdf"
+    VOICE_MIME -> "aac"
     else -> android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
 }
 
@@ -172,7 +188,7 @@ private fun rememberThumbnail(id: String, has: Boolean): ImageBitmap? {
  * a progress ring while chunks move, play badge for video, or a file row.
  */
 @Composable
-fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen: () -> Unit, onDownload: () -> Unit) {
+fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onHold: (() -> Unit)?, onOpen: () -> Unit, onDownload: () -> Unit) {
     val media = m.media ?: return
     val size = media.size.toLong()
     val have = progress?.done ?: media.haveBytes.toLong()
@@ -186,7 +202,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
 
     if (!media.isImage && !media.isVideo) {
         Row(
-            Modifier.width(240.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = click).padding(vertical = 4.dp),
+            Modifier.width(240.dp).clip(RoundedCornerShape(12.dp)).tapOrHold(onHold, onClick = click).padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -199,7 +215,10 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
                 }
             }
             Column(Modifier.weight(1f)) {
-                Text(media.mime.substringAfter('/').uppercase(), color = fg, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(
+                    media.fileName ?: media.mime.substringAfter('/').uppercase(), color = fg, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
                 Text(statusLine(m, media, have), color = fg.copy(alpha = 0.75f), fontSize = 12.sp)
             }
         }
@@ -209,7 +228,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
     val ratio = if (media.width > 0u && media.height > 0u) (media.width.toFloat() / media.height.toFloat()).coerceIn(0.5f, 2f) else 4f / 3f
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
-            Modifier.width(240.dp).aspectRatio(ratio).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)).clickable(onClick = click),
+            Modifier.width(240.dp).aspectRatio(ratio).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)).tapOrHold(onHold, onClick = click),
             contentAlignment = Alignment.Center,
         ) {
             if (thumb != null) {
@@ -247,7 +266,7 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onOpen:
     }
 }
 
-private fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
+internal fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
     val size = media.size.toLong()
     if (m.outgoing) {
         return when (media.upload) {
@@ -267,24 +286,54 @@ private fun statusLine(m: MessageItem, media: MediaItem, have: Long): String {
 /** A picked item waiting for confirmation (screen 10). */
 data class PendingMedia(val uri: Uri, val kind: MediaKind)
 
-/** Paperclip button: photo/video picker (no storage permission) or any file. */
+/** What the user picked and may still send. Turning the phone back after taking a photo starts the screen over, and must not lose it. */
 @Composable
-fun AttachButton(enabled: Boolean, onPicked: (PendingMedia) -> Unit) {
+internal fun rememberPendingMedia(): MutableState<List<PendingMedia>?> = rememberSaveable(stateSaver = PENDING_SAVER) { mutableStateOf(null) }
+
+private val PENDING_SAVER = listSaver<List<PendingMedia>?, String>(
+    save = { picked -> picked.orEmpty().flatMap { listOf(it.uri.toString(), it.kind.name) } },
+    restore = { saved ->
+        saved.chunked(2) { (uri, kind) -> PendingMedia(Uri.parse(uri), MediaKind.valueOf(kind)) }
+            // Photos taken in Mesh are gone if Android ended the app meanwhile.
+            .filter { it.uri.scheme != "file" || File(it.uri.path.orEmpty()).exists() }
+            .ifEmpty { null }
+    },
+)
+
+/** Paperclip button: the camera, the photo/video picker (no storage permission) or any files, several at once. */
+@Composable
+fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
     val context = LocalContext.current
     // Coming back from the picker must not trigger the app lock.
     val lock = (context.applicationContext as org.mesh.android.MeshApp).repo.lock
     var menu by remember { mutableStateOf(false) }
-    val visual = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) onPicked(PendingMedia(uri, MediaPrep.kindOf(context, uri)))
+    // Saved: turning the phone to take the photo starts the screen over.
+    var camera by rememberSaveable { mutableStateOf(false) }
+    val hasCamera = remember { context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY) }
+    val locked by lock.locked.collectAsState()
+    LaunchedEffect(locked) { if (locked) camera = false }
+    if (camera) CameraDialog(
+        onTaken = {
+            camera = false
+            onPicked(listOf(PendingMedia(it, MediaKind.IMAGE)))
+        },
+        onDismiss = { camera = false },
+    )
+    fun picked(uris: List<Uri>) {
+        // The file picker has no limit of its own.
+        if (uris.isNotEmpty()) onPicked(uris.take(MAX_SHARED_FILES).map { PendingMedia(it, MediaPrep.kindOf(context, it)) })
+        if (uris.size > MAX_SHARED_FILES) {
+            android.widget.Toast.makeText(context, "Only the first $MAX_SHARED_FILES are taken", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
-    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onPicked(PendingMedia(uri, MediaPrep.kindOf(context, uri)))
-    }
+    val visual = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_SHARED_FILES)) { picked(it) }
+    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { picked(it) }
     Box {
         IconButton(onClick = { menu = true }, enabled = enabled) {
             Icon(Icons.Filled.AttachFile, contentDescription = "Attach", tint = if (enabled) Mesh.Muted else Mesh.Outline)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (hasCamera) DropdownMenuItem(text = { Text("Take a photo") }, onClick = { menu = false; camera = true })
             DropdownMenuItem(text = { Text("Photo or video") }, onClick = {
                 menu = false
                 lock.leavingOnPurpose()
@@ -299,18 +348,25 @@ fun AttachButton(enabled: Boolean, onPicked: (PendingMedia) -> Unit) {
     }
 }
 
-/** Screen 10: confirm a photo, video or file before it is prepared and sent. */
+/** "photo", "3 videos", or "4 items" for a mix. */
+internal fun mediaCount(kinds: List<MediaKind>): String {
+    val one = when (kinds.distinct().singleOrNull()) {
+        MediaKind.IMAGE -> "photo"
+        MediaKind.VIDEO -> "video"
+        MediaKind.FILE -> "file"
+        null -> "item"
+    }
+    return if (kinds.size == 1) one else "${kinds.size} ${one}s"
+}
+
 @Composable
-fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Boolean) -> Unit, onDismiss: () -> Unit) {
+private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
     val context = LocalContext.current
-    var original by remember { mutableStateOf(false) }
     val preview by androidx.compose.runtime.produceState<ImageBitmap?>(null, pending) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 when (pending.kind) {
-                    MediaKind.IMAGE -> context.contentResolver.openInputStream(pending.uri).use { s ->
-                        BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = 8 })
-                    }
+                    MediaKind.IMAGE -> MediaPrep.preview(context, pending.uri)
                     MediaKind.VIDEO -> android.media.MediaMetadataRetriever().let { r ->
                         try {
                             r.setDataSource(context, pending.uri)
@@ -324,29 +380,62 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
             }.getOrNull()
         }
     }
-    val what = when (pending.kind) {
-        MediaKind.IMAGE -> "photo"
-        MediaKind.VIDEO -> "video"
-        MediaKind.FILE -> "file"
+    return preview
+}
+
+/** Screen 10: confirm photos, videos or files before they are prepared and sent. */
+@Composable
+fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean, caption: String?) -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var original by rememberSaveable { mutableStateOf(false) }
+    var caption by rememberSaveable { mutableStateOf("") }
+    val kinds = pending.map { it.kind }
+    val seen = pending.filter { it.kind != MediaKind.FILE }
+    val files by androidx.compose.runtime.produceState("", pending) {
+        val picked = pending.filter { it.kind == MediaKind.FILE }
+        value = withContext(Dispatchers.IO) { sharedSummary(null, picked.map { MediaPrep.fileName(context, it.uri) }) }
+    }
+    fun drop() {
+        pending.forEach { MediaPrep.discard(context, it.uri) } // a photo just taken here
+        onDismiss()
     }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Send $what to $name?") },
+        onDismissRequest = ::drop,
+        title = { Text("Send ${mediaCount(kinds)} to $name?") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                preview?.let {
-                    Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)))
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (seen.size == 1) {
+                    rememberPreview(seen.single())?.let {
+                        Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)))
+                    }
+                } else if (seen.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(seen) { p ->
+                            Box(Modifier.size(96.dp).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)), contentAlignment = Alignment.Center) {
+                                val preview = rememberPreview(p)
+                                if (preview != null) Image(preview, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                if (p.kind == MediaKind.VIDEO) Icon(Icons.Outlined.Movie, contentDescription = "Video", tint = if (preview != null) Color.White else Mesh.Muted)
+                            }
+                        }
+                    }
                 }
+                OutlinedTextField(
+                    caption, { caption = it }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                )
+                if (files.isNotEmpty()) Text(files, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(
-                    when (pending.kind) {
-                        MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
-                        MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
-                        MediaKind.FILE -> "Files are sent as they are, up to 25 MB."
+                    kinds.distinct().sorted().joinToString(" ") { kind ->
+                        when (kind) {
+                            MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
+                            MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
+                            MediaKind.FILE -> "Files are sent as they are, with their name, up to 25 MB."
+                        }
                     },
                     fontSize = 14.sp, color = Mesh.Ink2,
                 )
-                if (pending.kind != MediaKind.FILE) {
+                if (seen.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { original = !original }) {
                         Checkbox(checked = original, onCheckedChange = { original = it }, colors = CheckboxDefaults.colors(checkedColor = Mesh.Teal))
                         Text("Send original size", fontSize = 14.sp)
@@ -354,8 +443,8 @@ fun SendMediaDialog(pending: PendingMedia, name: String, onSend: (original: Bool
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onSend(original) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Mesh.Muted) } },
+        confirmButton = { TextButton(onClick = { onSend(original, caption.trim().ifEmpty { null }) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
+        dismissButton = { TextButton(onClick = ::drop) { Text("Cancel", color = Mesh.Muted) } },
     )
 }
 
@@ -373,6 +462,14 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
     val media = m?.media
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    // Deleted, or its time was up: there is nothing left to show.
+    val gone = loaded?.fold({ it.media == null }, { it is MeshException.NotFound }) == true
+    val here = LocalLifecycleOwner.current
+    LaunchedEffect(gone) {
+        // Unless the user is on the way out already: that would close the chat too.
+        if (gone && nav.currentBackStackEntry == here) nav.popBackStack()
+    }
 
     LaunchedEffect(media?.download, m?.outgoing) {
         if (media != null && file == null && (m.outgoing || media.download == TransferStatus.DONE)) {
@@ -410,6 +507,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             media?.mime?.startsWith("video/") == true -> VideoPlayer(f, paused = locked)
             else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
+                media?.fileName?.let { Text(it, color = Color.White, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 24.dp)) }
                 Text("${media?.mime} · ${sizeLabel(media?.size?.toLong() ?: 0)}", color = Color.White)
                 Text("Save it to open it with another app.", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
             }
@@ -423,11 +521,19 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             if (file != null && media != null) {
                 IconButton(onClick = {
                     repo.lock.leavingOnPurpose()
-                    save.launch("mesh-${messageId.take(8)}.${extensionFor(media.mime)}")
+                    save.launch(media.fileName ?: "mesh-${messageId.take(8)}.${extensionFor(media.mime)}")
                 }) {
                     Icon(Icons.Outlined.SaveAlt, contentDescription = "Save a copy", tint = Color.White)
                 }
             }
+        }
+        val caption = media?.caption
+        if (file != null && error == null && caption != null && media?.mime?.startsWith("image/") == true) {
+            Text(
+                caption, color = Color.White, fontSize = 15.sp, lineHeight = 21.sp, maxLines = 6, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
+                    .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+            )
         }
         if (file != null && error != null) {
             Text(error!!, color = Mesh.Red, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp))

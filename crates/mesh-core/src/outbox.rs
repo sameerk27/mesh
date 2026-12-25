@@ -28,7 +28,7 @@ pub fn backoff(attempts: u32, base: Duration, cap: Duration) -> Duration {
     delay + jitter
 }
 
-/// Longest the worker sleeps with nothing due, as a safety net.
+/// Longest the worker sleeps: housekeeping is due by then, and a safety net.
 const IDLE: Duration = Duration::from_secs(60);
 
 pub(crate) async fn run(inner: Arc<Inner>) {
@@ -38,7 +38,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
         inner.flush_receipts();
         inner.housekeeping();
         let now = now_ms();
-        let mut next_due: Option<u64> = None;
+        let mut next_due = inner.expire();
         for head in inner.outbox_heads() {
             if in_flight.contains(&head.contact_id) {
                 continue;
@@ -68,7 +68,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
                 contact
             });
         }
-        let sleep = next_due.map_or(IDLE, |due| Duration::from_millis(due.saturating_sub(now)));
+        let sleep = next_due.map_or(IDLE, |due| Duration::from_millis(due.saturating_sub(now)).min(IDLE));
         tokio::select! {
             _ = inner.wake.notified() => {}
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
@@ -148,6 +148,9 @@ impl Inner {
                 && m.upload == TransferState::Idle
             {
                 db.set_upload(id, TransferState::Pending)?;
+            }
+            if to != DeliveryStatus::Failed {
+                crate::changes::leaves(db, id, now)?;
             }
             Ok::<_, crate::CoreError>(db.advance_status(id, row.contact_id, to)?.map(|s| (*id, s)))
         });

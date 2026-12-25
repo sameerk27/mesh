@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::FutureExt;
-use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MediaMeta, MeshCore, MessageBody, Offline, Store};
+use mesh_core::{Agent, AgentConfig, Config, CoreError, Event, MeshCore, MessageBody, Offline, Store};
 use mesh_net::{Multiaddr, peer_of};
 use mesh_node::{NodeConfig, PhoneMode, RunningNode};
 use tokio::runtime::Runtime;
@@ -56,6 +56,14 @@ pub trait EventListener: Send + Sync {
     fn on_group_changed(&self, group: i64);
     /// A contact sent a newer card (name, mailboxes, device key): reload it.
     fn on_contact_changed(&self, contact: i64);
+    /// A contact is typing to us, or stopped. Forget it after a few seconds,
+    /// and when a message from them arrives.
+    fn on_typing(&self, contact: i64, active: bool);
+    /// Something in a chat other than a new message changed (§5.6): a
+    /// message was edited, deleted, reacted to or disappeared, or the timer
+    /// was set. Reload the chat; `contact` is 0 for a group. `message` is
+    /// the one it was about, if it was about one.
+    fn on_chat_changed(&self, contact: i64, group: Option<i64>, message: Option<String>);
 }
 
 enum Session {
@@ -323,6 +331,8 @@ fn forward(l: &dyn EventListener, ev: Event) {
         Event::GroupInvite { group, name, invited_by } => l.on_group_invite(group, name, invited_by),
         Event::GroupChanged { group } => l.on_group_changed(group),
         Event::ContactChanged { contact } => l.on_contact_changed(contact),
+        Event::Typing { contact, active } => l.on_typing(contact, active),
+        Event::ChatChanged { contact, group, message } => l.on_chat_changed(contact, group, message.map(|m| hex(&m))),
     }
 }
 
@@ -1208,6 +1218,102 @@ impl MeshClient {
         self.core(|c| c.delete_group_chat(group)).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
+    /// Keep what's typed in a chat (a contact, or a group's id negated) until
+    /// it is sent; empty drops it. It stays in the encrypted store.
+    pub fn set_draft(&self, chat: i64, text: String) -> Result<()> {
+        self.core(|c| c.set_draft(chat, &text))
+    }
+
+    pub fn drafts(&self) -> Result<Vec<DraftItem>> {
+        self.core(|c| c.drafts()).map(|v| v.into_iter().map(|(chat, text)| DraftItem { chat, text }).collect())
+    }
+
+    /// Whether a contact's messages notify; on this phone only.
+    pub fn set_contact_muted(&self, id: i64, muted: bool) -> Result<()> {
+        self.core(|c| c.set_contact_muted(id, muted))
+    }
+
+    pub fn muted_contacts(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.muted_contacts())
+    }
+
+    /// Keep a chat (a contact, or a group's id negated) at the top of the
+    /// list; on this phone only.
+    pub fn set_pinned(&self, chat: i64, pinned: bool) -> Result<()> {
+        self.core(|c| c.set_pinned(chat, pinned))
+    }
+
+    /// The pinned chats, the last one pinned first.
+    pub fn pinned_chats(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.pinned())
+    }
+
+    /// Put a chat in the archive, or take it out. That also unpins it.
+    pub fn set_archived(&self, chat: i64, archived: bool) -> Result<()> {
+        self.core(|c| c.set_archived(chat, archived))
+    }
+
+    pub fn archived_chats(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.archived())
+    }
+
+    /// Messages with these words, newest first, in one chat (a contact, or a
+    /// group's id negated) or in all; captions and file names count too. Goes
+    /// through the whole store: not on the UI thread.
+    pub fn search(&self, words: String, chat: Option<i64>, limit: u32) -> Result<Vec<MessageItem>> {
+        self.core(|c| c.search(&words, chat, page_limit(limit) as usize)).map(|v| v.iter().map(MessageItem::from).collect())
+    }
+
+    // ───────────── after a message was sent (§5.6) ─────────────
+
+    /// React to a message with one emoji, in place of our last one; an empty
+    /// one takes it back.
+    pub fn react(&self, message_id: String, emoji: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.react(&id, &emoji))
+    }
+
+    /// Change our message's text, or a photo's caption, for everyone. Within
+    /// two days of sending it.
+    pub fn edit_message(&self, message_id: String, text: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.edit(&id, text.trim()))
+    }
+
+    /// Delete our message for everyone, within two days of sending it.
+    pub fn delete_for_everyone(&self, message_id: String) -> Result<()> {
+        let id = parse_message_id(&message_id)?;
+        self.core(|c| c.delete_for_everyone(&id))
+    }
+
+    /// How long messages last in a chat (a contact, or a group's id negated),
+    /// in seconds; 0 for good.
+    pub fn chat_timer(&self, chat: i64) -> Result<u32> {
+        self.core(|c| c.timer(chat))
+    }
+
+    /// Let messages sent from now on disappear, for everyone in the chat. In
+    /// a group only admins may.
+    pub fn set_chat_timer(&self, chat: i64, seconds: u32) -> Result<()> {
+        self.core(|c| c.set_timer(chat, seconds))
+    }
+
+    /// A contact's photo, or ours for 0: a small WebP or JPEG.
+    pub fn photo(&self, contact: i64) -> Result<Option<Vec<u8>>> {
+        self.core(|c| c.photo(contact))
+    }
+
+    /// Who has a photo; 0 is us.
+    pub fn with_photo(&self) -> Result<Vec<i64>> {
+        self.core(|c| c.with_photo())
+    }
+
+    /// Set our photo (WebP or JPEG, at most 32 KiB), or remove it. Every
+    /// contact we accepted gets it.
+    pub fn set_my_photo(&self, photo: Option<Vec<u8>>) -> Result<()> {
+        self.core(|c| c.set_my_photo(photo.as_deref()))
+    }
+
     pub fn set_verified(&self, id: i64, verified: bool) -> Result<()> {
         self.core(|c| c.set_verified(id, verified))
     }
@@ -1246,16 +1352,8 @@ impl MeshClient {
         self.core(|core| {
             let mut out = Vec::new();
             for c in core.contacts()?.iter().filter(|c| c.state == mesh_core::ContactState::Accepted) {
-                let msgs = core.messages(c.id)?;
-                let unread = msgs
-                    .iter()
-                    .filter(|m| !m.outgoing && m.status != mesh_core::DeliveryStatus::Read)
-                    .count();
-                out.push(ChatSummary {
-                    contact: ContactItem::from(c),
-                    last: msgs.last().map(MessageItem::from),
-                    unread: u32::try_from(unread).unwrap_or(u32::MAX),
-                });
+                let (last, unread) = core.chat_state(c.id)?;
+                out.push(ChatSummary { contact: ContactItem::from(c), last: last.as_ref().map(MessageItem::from), unread });
             }
             out.sort_by_key(|s| std::cmp::Reverse(s.last.as_ref().map_or(s.contact.added_at * 1000, |m| m.sent_at_ms)));
             Ok(out)
@@ -1307,39 +1405,30 @@ impl MeshClient {
     }
 
     /// Queue a text message; it goes out in the background.
-    pub fn send_text(&self, contact: i64, text: String) -> Result<MessageItem> {
+    /// `reply_to` is the message this one answers, if any.
+    pub fn send_text(&self, contact: i64, text: String, reply_to: Option<String>) -> Result<MessageItem> {
+        let reply_to = reply_to.as_deref().map(parse_message_id).transpose()?;
         let text = text.trim();
         if text.is_empty() {
             return Err(MeshError::invalid("message is empty"));
         }
         self.core(|c| {
-            let id = c.send_text(contact, text, None)?;
+            let id = c.send_text(contact, text, reply_to)?;
             c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
         })
     }
 
     /// Send a prepared photo, video or file (§8.1 is done in Kotlin: EXIF
     /// stripped, scaled and re-encoded). The file is encrypted into the store
-    /// right away, so the caller may delete it afterwards. `thumbnail` is a
-    /// ≤ 8 KiB WebP shown before the download finishes.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_media(
-        &self,
-        contact: i64,
-        path: String,
-        mime: String,
-        width: u32,
-        height: u32,
-        duration_ms: u32,
-        thumbnail: Vec<u8>,
-    ) -> Result<MessageItem> {
+    /// right away, so the caller may delete it afterwards.
+    pub async fn send_media(&self, contact: i64, media: OutgoingMedia) -> Result<MessageItem> {
         self.run(move |s| async move {
+            let meta = media.meta()?;
             let session = s.session()?;
             // Encrypting 50 MB is CPU work: keep it off the async workers.
             tokio::task::spawn_blocking(move || {
                 let core = session.core();
-                let meta = MediaMeta { width, height, duration_ms, thumbnail };
-                let id = core.send_media(contact, std::path::Path::new(&path), &mime, meta)?;
+                let id = core.send_media(contact, std::path::Path::new(&media.path), &media.mime, meta)?;
                 let m = core.message(&id)?.ok_or(CoreError::Rejected("message vanished"))?;
                 Ok(MessageItem::from(&m))
             })
@@ -1368,20 +1457,44 @@ impl MeshClient {
         .await
     }
 
-    /// Mark every incoming message in the conversation read and send a read receipt.
+    /// Whether people learn that we read their messages, in chats and groups.
+    pub fn read_receipts(&self) -> Result<bool> {
+        self.core(|c| c.read_receipts())
+    }
+
+    pub fn set_read_receipts(&self, on: bool) -> Result<()> {
+        self.core(|c| c.set_read_receipts(on))
+    }
+
+    /// Whether contacts see us typing, and we them.
+    pub fn typing_notices(&self) -> Result<bool> {
+        self.core(|c| c.typing_notices())
+    }
+
+    pub fn set_typing_notices(&self, on: bool) -> Result<()> {
+        self.core(|c| c.set_typing_notices(on))
+    }
+
+    /// Tell a contact that we are typing, or stopped; only if we are
+    /// connected to them right now. Returns whether they got it.
+    pub async fn send_typing(&self, contact: i64, active: bool) -> Result<bool> {
+        self.run(move |s| async move {
+            // Don't hold the session while it is on its way.
+            let sending = s.session()?.core().send_typing(contact, active)?;
+            Ok(sending.await)
+        })
+        .await
+    }
+
+    /// Mark every incoming message in the conversation read and send a read
+    /// receipt, unless those are turned off.
     pub fn mark_read(&self, contact: i64) -> Result<()> {
         // Any unread incoming message, not just the newest: messages sort by
         // the sender's clock, so one that arrives late lands above a newer,
         // already-read one and would otherwise stay unread for good.
-        self.core(|c| {
-            let incoming: Vec<_> = c.messages(contact)?.into_iter().filter(|m| !m.outgoing).collect();
-            if !incoming.iter().any(|m| m.status != mesh_core::DeliveryStatus::Read) {
-                return Ok(());
-            }
-            match incoming.into_iter().next_back() {
-                Some(last) => c.mark_read(contact, last.id),
-                None => Ok(()),
-            }
+        self.core(|c| match c.chat_state(contact)? {
+            (Some(last), unread) if unread > 0 => c.mark_read(contact, last.id),
+            _ => Ok(()),
         })
     }
 
@@ -1477,35 +1590,26 @@ impl MeshClient {
             .map(|v| v.iter().map(MessageItem::from).collect())
     }
 
-    pub fn send_group_text(&self, group: i64, text: String) -> Result<MessageItem> {
+    pub fn send_group_text(&self, group: i64, text: String, reply_to: Option<String>) -> Result<MessageItem> {
+        let reply_to = reply_to.as_deref().map(parse_message_id).transpose()?;
         let text = text.trim();
         if text.is_empty() {
             return Err(MeshError::invalid("message is empty"));
         }
         self.core(|c| {
-            let id = c.send_group_text(group, text, None)?;
+            let id = c.send_group_text(group, text, reply_to)?;
             c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
         })
     }
 
     /// Like `send_media`, to everyone in a group.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_group_media(
-        &self,
-        group: i64,
-        path: String,
-        mime: String,
-        width: u32,
-        height: u32,
-        duration_ms: u32,
-        thumbnail: Vec<u8>,
-    ) -> Result<MessageItem> {
+    pub async fn send_group_media(&self, group: i64, media: OutgoingMedia) -> Result<MessageItem> {
         self.run(move |s| async move {
+            let meta = media.meta()?;
             let session = s.session()?;
             tokio::task::spawn_blocking(move || {
                 let core = session.core();
-                let meta = MediaMeta { width, height, duration_ms, thumbnail };
-                let id = core.send_group_media(group, std::path::Path::new(&path), &mime, meta)?;
+                let id = core.send_group_media(group, std::path::Path::new(&media.path), &media.mime, meta)?;
                 let m = core.message(&id)?.ok_or(CoreError::Rejected("message vanished"))?;
                 Ok(MessageItem::from(&m))
             })
@@ -1519,13 +1623,10 @@ impl MeshClient {
     pub fn mark_group_read(&self, group: i64) -> Result<()> {
         // As in mark_read: a late message sorts above newer ones.
         self.core(|c| {
-            let incoming: Vec<_> = c.group_messages(group)?.into_iter().filter(|m| !m.outgoing && m.contact != 0).collect();
-            if !incoming.iter().any(|m| m.status != mesh_core::DeliveryStatus::Read) {
-                return Ok(());
-            }
-            match incoming.into_iter().next_back() {
-                Some(last) => c.mark_group_read(group, last.id),
-                None => Ok(()),
+            let g = c.group(group)?;
+            match g.last_message {
+                Some(last) if g.unread > 0 => c.mark_group_read(group, last.id),
+                _ => Ok(()),
             }
         })
     }
@@ -1548,6 +1649,20 @@ impl MeshClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn webp(path: String) -> OutgoingMedia {
+        OutgoingMedia {
+            path,
+            mime: "image/webp".into(),
+            width: 4,
+            height: 3,
+            duration_ms: 0,
+            thumbnail: vec![1, 2],
+            file_name: None,
+            reply_to: None,
+            caption: None,
+        }
+    }
     use std::sync::Mutex as StdMutex;
 
     #[derive(Default)]
@@ -1576,6 +1691,12 @@ mod tests {
         }
         fn on_contact_changed(&self, contact: i64) {
             self.log.lock().unwrap().push(format!("contact changed {contact}"));
+        }
+        fn on_typing(&self, contact: i64, active: bool) {
+            self.log.lock().unwrap().push(format!("typing {contact} {active}"));
+        }
+        fn on_chat_changed(&self, contact: i64, group: Option<i64>, message: Option<String>) {
+            self.log.lock().unwrap().push(format!("chat changed {contact} {group:?} {}", message.is_some()));
         }
         fn on_resync(&self) {
             self.log.lock().unwrap().push("resync".into());
@@ -1745,10 +1866,11 @@ mod tests {
             other => panic!("expected InvalidInput, got {other:?}"),
         }
 
-        let sent = a.send_text(bob.id, "hello".into()).unwrap();
+        let sent = a.send_text(bob.id, "hello".into(), None).unwrap();
+        assert_eq!(sent.reply_to, None);
         assert_eq!(sent.text.as_deref(), Some("hello"));
         assert!(sent.outgoing);
-        assert!(a.send_text(bob.id, "   ".into()).is_err());
+        assert!(a.send_text(bob.id, "   ".into(), None).is_err());
         let chats = a.chats().unwrap();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].last.as_ref().unwrap().id, sent.id);
@@ -1758,7 +1880,7 @@ mod tests {
         // Media: encrypted into the store at once, so the source can go.
         let src = da.path().join("pic.webp");
         std::fs::write(&src, vec![7u8; 100_000]).unwrap();
-        let pic = block(a.send_media(bob.id, src.display().to_string(), "image/webp".into(), 4, 3, 0, vec![1, 2])).unwrap();
+        let pic = block(a.send_media(bob.id, webp(src.display().to_string()))).unwrap();
         std::fs::remove_file(&src).unwrap();
         let m = pic.media.clone().unwrap();
         assert!(pic.is_media && pic.text.is_none());
@@ -1766,6 +1888,63 @@ mod tests {
         assert_eq!(a.thumbnail(pic.id.clone()).unwrap(), vec![1, 2]);
         assert_eq!(a.message(pic.id.clone()).unwrap(), pic);
         assert!(matches!(a.message("00".repeat(16)), Err(MeshError::NotFound { .. })));
+
+        let answer = a.send_text(bob.id, "see above".into(), Some(pic.id.clone())).unwrap();
+        assert_eq!(answer.reply_to, Some(pic.id.clone()));
+        assert_eq!(a.message(answer.id.clone()).unwrap().reply_to, Some(pic.id.clone()));
+        assert!(a.send_text(bob.id, "x".into(), Some("zz".into())).is_err());
+        let notes = da.path().join("tmp-1234");
+        std::fs::write(&notes, b"notes").unwrap();
+        let named = OutgoingMedia {
+            mime: "text/plain".into(),
+            file_name: Some("dir/Notes.txt".into()),
+            reply_to: Some(answer.id.clone()),
+            ..webp(notes.display().to_string())
+        };
+        let file = block(a.send_media(bob.id, named)).unwrap();
+        assert_eq!(file.media.unwrap().file_name.as_deref(), Some("Notes.txt"));
+        assert_eq!(file.reply_to, Some(answer.id));
+        assert_eq!(pic.media.as_ref().unwrap().file_name, None);
+        assert!(a.read_receipts().unwrap() && a.typing_notices().unwrap());
+        a.set_read_receipts(false).unwrap();
+        a.set_typing_notices(false).unwrap();
+        assert!(!a.read_receipts().unwrap() && !a.typing_notices().unwrap());
+        assert!(!block(a.send_typing(bob.id, true)).unwrap(), "off, and offline");
+        a.set_contact_muted(bob.id, true).unwrap();
+        assert_eq!(a.muted_contacts().unwrap(), [bob.id]);
+        a.set_draft(bob.id, "later".into()).unwrap();
+        assert_eq!(a.drafts().unwrap(), [DraftItem { chat: bob.id, text: "later".into() }]);
+
+        // After a message was sent (§5.6).
+        assert!(bob.supports_changes);
+        let captioned = OutgoingMedia { caption: Some(" The Alps ".into()), ..webp(notes.display().to_string()) };
+        let alps = block(a.send_media(bob.id, captioned)).unwrap();
+        assert_eq!(alps.media.unwrap().caption.as_deref(), Some("The Alps"));
+        let found = a.search("alps".into(), None, 10).unwrap();
+        assert!(a.search("alps".into(), Some(bob.id + 1), 10).unwrap().is_empty());
+        assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [alps.id.as_str()]);
+        let typo = a.send_text(bob.id, "helo".into(), None).unwrap();
+        a.edit_message(typo.id.clone(), "hello".into()).unwrap();
+        a.react(typo.id.clone(), "👋".into()).unwrap();
+        let m2 = a.message(typo.id.clone()).unwrap();
+        assert_eq!((m2.text.as_deref(), m2.edited, m2.reactions.len()), (Some("hello"), true, 1));
+        assert_eq!((m2.reactions[0].contact, m2.reactions[0].emoji.as_str()), (0, "👋"));
+        assert!(matches!(a.edit_message(typo.id.clone(), "  ".into()), Err(MeshError::InvalidInput { .. })));
+        a.delete_for_everyone(typo.id.clone()).unwrap();
+        let gone = a.message(typo.id).unwrap();
+        assert!(gone.is_deleted && gone.text.is_none() && gone.reactions.is_empty());
+        assert!(a.chats().unwrap()[0].last.as_ref().unwrap().is_deleted);
+        a.set_chat_timer(bob.id, 3600).unwrap();
+        assert_eq!(a.chat_timer(bob.id).unwrap(), 3600);
+        assert!(a.send_text(bob.id, "soon gone".into(), None).unwrap().expires_at_ms.is_some());
+        a.set_chat_timer(bob.id, 0).unwrap();
+        a.set_pinned(bob.id, true).unwrap();
+        assert_eq!(a.pinned_chats().unwrap(), [bob.id]);
+        a.set_archived(bob.id, true).unwrap();
+        assert_eq!((a.pinned_chats().unwrap(), a.archived_chats().unwrap()), (vec![], vec![bob.id]));
+        assert!(matches!(a.set_pinned(bob.id + 1000, true), Err(MeshError::NotFound { .. })));
+        a.set_my_photo(Some(vec![0xFF, 0xD8, 0xFF, 0xE0])).unwrap();
+        assert_eq!((a.with_photo().unwrap(), a.photo(bob.id).unwrap()), (vec![0], None));
 
         // Pages (P11-a) join up with the whole chat, and a cursor from
         // another chat is refused.
@@ -1783,7 +1962,7 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 100_000]);
         assert!(a.download_media(pic.id.clone()).is_ok(), "outgoing: nothing to do");
         assert!(matches!(a.download_media("00".repeat(16)), Err(MeshError::NotFound { .. })));
-        let missing = block(a.send_media(bob.id, "/no/such/file".into(), "image/webp".into(), 0, 0, 0, vec![]));
+        let missing = block(a.send_media(bob.id, webp("/no/such/file".into())));
         assert!(matches!(missing, Err(MeshError::Storage { .. })));
         assert_eq!(a.safety_number(bob.id).unwrap().len(), 60 + 11);
         assert_eq!(a.last_path(bob.id).unwrap(), None);
@@ -1849,11 +2028,15 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert!(members[0].is_me && members[0].role == MemberRole::Admin);
         // Nobody else is in it yet, so there is no one to send to.
-        assert!(a.send_group_text(g, "hi".into()).is_err());
-        assert!(a.send_group_text(g, "  ".into()).is_err());
+        assert!(a.send_group_text(g, "hi".into(), None).is_err());
+        assert!(a.send_group_text(g, "  ".into(), None).is_err());
         assert!(matches!(a.group(9999), Err(MeshError::NotFound { .. })));
         assert!(matches!(a.remove_group_member(g, "zz".into()), Err(MeshError::InvalidInput { .. })));
         assert!(a.contacts().unwrap().iter().all(|c| c.status != ContactStatus::GroupPeer));
+        a.set_draft(-g, "to all".into()).unwrap();
+        assert_eq!(a.drafts().unwrap(), [DraftItem { chat: -g, text: "to all".into() }]);
+        a.delete_group_chat(g).unwrap();
+        assert!(a.drafts().unwrap().is_empty());
         a.set_group_muted(g, true).unwrap();
         assert!(a.group(g).unwrap().muted);
         a.mark_group_read(g).unwrap();

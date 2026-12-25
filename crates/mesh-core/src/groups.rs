@@ -36,6 +36,7 @@ use mesh_store::{
 };
 use zeroize::Zeroizing;
 
+use crate::changes;
 use crate::core::{Me, State, card_of, check_direct, enqueue_via, id16, now_ms, payload, random};
 use crate::event::{Event, MessageView};
 use crate::{CoreError, Inbound, MeshCore, Result};
@@ -94,6 +95,8 @@ pub struct GroupView {
     pub unread: u32,
     /// The latest message or system line, for the chats list.
     pub last_message: Option<MessageView>,
+    /// Every other member's app knows edits, reactions and the rest of §5.6.
+    pub supports_changes: bool,
 }
 
 /// One member of a group.
@@ -450,7 +453,38 @@ impl<'a, 'c> Cx<'a, 'c> {
             received_at_ms: Some(self.now),
             status: DeliveryStatus::Read,
             group: Some(g),
+            edited_at_ms: None,
+            expires_at_ms: None,
         })?;
+        Ok(())
+    }
+
+    /// Send a payload that isn't a message of its own to everyone in the
+    /// group (§5.6). With nobody else in it there is nobody to tell.
+    pub(crate) fn send_change(&mut self, g: GroupRef, p: Payload) -> Result<()> {
+        let (row, cur) = self.current(g)?;
+        if row.state != GroupState::Joined {
+            return Err(CoreError::NotInGroup);
+        }
+        let targets = self.targets(&cur, None)?;
+        if !targets.is_empty() {
+            let gct = self.megolm_encrypt(&row, &targets, p)?;
+            self.seal_to(g, None, &targets, &gct)?;
+        }
+        Ok(())
+    }
+
+    /// Set how long the group's messages last (§5.6); admins only.
+    pub(crate) fn set_timer(&mut self, g: GroupRef, seconds: u32) -> Result<()> {
+        let (_, cur) = self.current(g)?;
+        if !is_admin(&cur, &self.my_ik()) {
+            return Err(CoreError::NotGroupAdmin);
+        }
+        if let Some(p) = changes::our_timer(self.db, -g, seconds)? {
+            self.send_change(g, p)?;
+            self.line(g, changes::timer_line("You", seconds))?;
+            self.changed(g);
+        }
         Ok(())
     }
 
@@ -507,6 +541,30 @@ impl<'a, 'c> Cx<'a, 'c> {
             if let Err(e) = r {
                 self.events.truncate(before);
                 tracing::info!(error = %e, group = g.id, "could not refresh our group card");
+            }
+        }
+        Ok(())
+    }
+
+    /// After a restore (§9) our groups may be behind: ask every member for
+    /// the commits since the backup, instead of finding out from the next
+    /// message. Asking also opens a new session with each of them.
+    pub(crate) fn ask_for_missed(&mut self) -> Result<()> {
+        let db = self.db;
+        let me = self.my_ik();
+        for g in db.groups()? {
+            if g.state != GroupState::Joined {
+                continue;
+            }
+            let (_, cur) = self.current(g.id)?;
+            for m in cur.members.iter().filter(|m| m.identity_key != me) {
+                let Some(to) = db.contact_by_identity(&key32(&m.identity_key, "identity_key")?)? else { continue };
+                if to.state == ContactState::Blocked {
+                    continue;
+                }
+                if let Err(e) = db.savepoint(|_| self.request_sync(&g, &to, g.epoch)) {
+                    tracing::info!(error = %e, group = g.id, "could not ask a member what we missed");
+                }
             }
         }
         Ok(())
@@ -823,6 +881,8 @@ impl<'a, 'c> Cx<'a, 'c> {
                 self.db.set_group_state(g.id, GroupState::Invited)?;
                 // The answer goes to who invited us now.
                 self.db.set_group_invited_by(g.id, c.id)?;
+                // Nobody told us about a new timer while we were out.
+                self.db.doubt_timer(Some(-g.id))?;
                 g.id
             }
         };
@@ -1121,11 +1181,37 @@ impl<'a, 'c> Cx<'a, 'c> {
         }
         self.db.update_megolm_inbound(g.id, sender_ik, sid, &inb.pickle(&self.me.pickle_key))?;
         let p = unpad_payload(&pt)?;
+        // The store can't hold such a time. That would look like a fault of
+        // this phone, and the envelope would come back again and again.
+        if i64::try_from(p.sent_at_ms).is_err() {
+            return bad("sent_at_ms");
+        }
         let r = p.group.clone().ok_or(CoreError::Rejected("group message without its group"))?;
         if r.group_id != g.group_id {
             return bad("group message for another group");
         }
         self.check_view(g, author, &r)?;
+        let by_admin = self.db.group_member(g.id, sender_ik)?.is_some_and(|m| m.role == ADMIN);
+        if let Some(Body::Timer(t)) = &p.body {
+            if by_admin {
+                if changes::take_timer(self.db, -g.id, t.seconds, p.sent_at_ms, self.now)? {
+                    self.line(g.id, changes::timer_line(&author.display_name, t.seconds))?;
+                    self.changed(g.id);
+                }
+            } else if r.epoch > g.epoch {
+                // Maybe an admin since a change we haven't got yet. Then the
+                // next message from one tells.
+                self.db.doubt_timer(Some(-g.id))?;
+            }
+            return Ok(());
+        }
+        if changes::take_in(self.db, author, Some(g.id), &p, self.now, self.events)? {
+            return Ok(());
+        }
+        let expires_at_ms = changes::expiry(p.expire_after_s, self.now);
+        if by_admin {
+            changes::learn_timer(self.db, -g.id, p.expire_after_s, p.sent_at_ms, self.now)?;
+        }
         let id = id16(&p.message_id, "message_id")?;
         let reply_to = p.reply_to.as_deref().map(|x| id16(x, "reply_to")).transpose()?;
         let (kind, body, chunks) = match p.body {
@@ -1148,6 +1234,8 @@ impl<'a, 'c> Cx<'a, 'c> {
             received_at_ms: Some(self.now),
             status: DeliveryStatus::Delivered,
             group: Some(g.id),
+            edited_at_ms: None,
+            expires_at_ms,
         };
         if !self.db.insert_message(&row)? {
             return Ok(()); // a duplicate (§5.3)
@@ -1156,6 +1244,8 @@ impl<'a, 'c> Cx<'a, 'c> {
             self.db.put_chunk_ids(&id, &ids)?;
             self.db.insert_media(&id, if auto { TransferState::Pending } else { TransferState::Idle })?;
         }
+        changes::catch_up(self.db, &id)?;
+        let row = self.db.message(&id)?.ok_or(CoreError::NoSuchMessage)?;
         // Receipts go to the author only (§5.5.7).
         self.db.add_pending_receipt(author.id, &id, ReceiptKind::Delivered)?;
         self.events.push(Event::Message(Box::new(crate::media::view(self.db, row)?)));
@@ -1187,7 +1277,7 @@ impl<'a, 'c> Cx<'a, 'c> {
     /// Send `p` to the group (§5.5.6–5.5.7): share our key with members who
     /// don't have it, encrypt once, seal and queue per member, and store the
     /// message as `kind`/`body`. Returns its ID.
-    pub(crate) fn send_message(&mut self, g: GroupRef, p: Payload, kind: MessageKind, body: Vec<u8>) -> Result<MessageId> {
+    pub(crate) fn send_message(&mut self, g: GroupRef, mut p: Payload, kind: MessageKind, body: Vec<u8>) -> Result<MessageId> {
         let (row, cur) = self.current(g)?;
         if row.state != GroupState::Joined {
             return Err(CoreError::NotInGroup);
@@ -1199,6 +1289,8 @@ impl<'a, 'c> Cx<'a, 'c> {
         let id = id16(&p.message_id, "message_id")?;
         let reply_to = p.reply_to.as_deref().map(|x| id16(x, "reply_to")).transpose()?;
         let sent_at_ms = p.sent_at_ms;
+        p.expire_after_s = changes::lasting(self.db, -g)?;
+        let expires_at_ms = changes::expiry(p.expire_after_s, sent_at_ms);
         let gct = self.megolm_encrypt(&row, &targets, p)?;
         self.db.insert_message(&MessageRow {
             id,
@@ -1211,8 +1303,10 @@ impl<'a, 'c> Cx<'a, 'c> {
             received_at_ms: None,
             status: DeliveryStatus::Queued,
             group: Some(g),
+            edited_at_ms: None,
+            expires_at_ms,
         })?;
-        let recipients = self.seal_to(g, &id, &targets, &gct)?;
+        let recipients = self.seal_to(g, Some(&id), &targets, &gct)?;
         self.db.init_group_status(&id, &recipients)?;
         Ok(id)
     }
@@ -1238,23 +1332,26 @@ impl<'a, 'c> Cx<'a, 'c> {
         if targets.is_empty() {
             return Err(CoreError::CannotRetry("the members it failed for have left the group"));
         }
+        let expire_after_s = changes::lasted(&m);
         let body = match m.kind {
             MessageKind::Text => {
                 Body::Text(Text { body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))? })
             }
             MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
             MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
+            MessageKind::Deleted => return Err(CoreError::CannotRetry("this message was deleted")),
         };
         let p = Payload {
             message_id: id.to_vec(),
             sent_at_ms: m.sent_at_ms,
             reply_to: m.reply_to.map(|r| r.to_vec()),
             group: None,
+            expire_after_s,
             body: Some(body),
             padding: Vec::new(),
         };
         let gct = self.megolm_encrypt(&row, &targets, p)?;
-        let recipients = self.seal_to(g, id, &targets, &gct)?;
+        let recipients = self.seal_to(g, Some(id), &targets, &gct)?;
         self.db.requeue_group_members(id, &recipients)?;
         Ok(())
     }
@@ -1320,12 +1417,12 @@ impl<'a, 'c> Cx<'a, 'c> {
 
     /// Seal the group ciphertext to each target and queue it in their group
     /// inbox (§5.5.7). Returns who it went to.
-    fn seal_to(&mut self, g: GroupRef, id: &MessageId, targets: &[(ContactRow, ContactCard, [u8; 32])], gct: &[u8]) -> Result<Vec<ContactId>> {
+    fn seal_to(&mut self, g: GroupRef, id: Option<&MessageId>, targets: &[(ContactRow, ContactCard, [u8; 32])], gct: &[u8]) -> Result<Vec<ContactId>> {
         let me = self.my_ik();
         let mut recipients = Vec::with_capacity(targets.len());
         for (c, card, _) in targets {
             let env = seal_envelope(&card.olm_curve25519, &me, MessageType::Group, gct)?.encode_to_vec();
-            self.db.push_outbox_to(c.id, Some(g), Some(id), &env, self.now)?;
+            self.db.push_outbox_to(c.id, Some(g), id, &env, self.now)?;
             recipients.push(c.id);
         }
         Ok(recipients)
@@ -1475,6 +1572,11 @@ fn group_view(db: &Db<'_>, me: &[u8; 32], g: GroupRow) -> Result<GroupView> {
         .find(|m| &m.identity_key == me)
         .map(|m| GroupRole::try_from(m.role).unwrap_or(GroupRole::Member));
     let last_message = db.last_group_message(g.id)?.map(|m| crate::media::view(db, m)).transpose()?;
+    let supports_changes = members.iter().filter(|m| &m.identity_key != me).all(|m| {
+        SignedGroupCard::decode(m.card.as_slice())
+            .and_then(|s| ContactCard::decode(s.card.as_slice()))
+            .is_ok_and(|c| c.features & card_features::CHANGES != 0)
+    });
     Ok(GroupView {
         id: g.id,
         group_id: g.group_id,
@@ -1489,6 +1591,7 @@ fn group_view(db: &Db<'_>, me: &[u8; 32], g: GroupRow) -> Result<GroupView> {
         invited_by: g.invited_by,
         unread: db.group_unread_count(g.id)?,
         last_message,
+        supports_changes,
     })
 }
 
@@ -1618,9 +1721,10 @@ impl MeshCore {
     pub fn mark_group_read(&self, group: GroupRef, up_to: MessageId) -> Result<()> {
         self.inner.lock().store.write(|db| {
             db.group(group)?.ok_or(CoreError::NoSuchGroup)?;
+            let tell = crate::core::sends_read_receipts(db)?;
             for (id, author) in db.unread_group_incoming_up_to(group, &up_to)? {
                 db.advance_status(&id, author, DeliveryStatus::Read)?;
-                if db.contact(author)?.is_some_and(|c| matches!(c.state, ContactState::Accepted | ContactState::GroupPeer)) {
+                if tell && db.contact(author)?.is_some_and(|c| matches!(c.state, ContactState::Accepted | ContactState::GroupPeer)) {
                     db.add_pending_receipt(author, &id, ReceiptKind::Read)?;
                 }
             }

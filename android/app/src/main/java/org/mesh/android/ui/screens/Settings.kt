@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -26,10 +28,12 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.TextButton
@@ -43,16 +47,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
+import org.mesh.android.core.Appearance
+import org.mesh.android.core.MediaPrep
+import org.mesh.android.core.ThemeChoice
 import org.mesh.android.core.userMessage
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Push
+import org.mesh.android.ui.attempt
+import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
@@ -61,6 +72,7 @@ import org.mesh.android.ui.components.timeLabel
 import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.MeshClient
 import org.mesh.ffi.torSupported
 
 /**
@@ -100,14 +112,18 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             Text("Settings", style = MaterialTheme.typography.headlineSmall)
         }
 
-        // ───── Your name (R6) ─────
+        // ───── Your name (R6) and photo ─────
         val me by repo.me.collectAsState()
         var renaming by remember { mutableStateOf(false) }
-        Heading("YOUR NAME")
+        Heading("YOU")
         Card {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(me?.displayName ?: "", Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = { renaming = true }, enabled = me != null) { Text("Change") }
+                TextButton(onClick = { renaming = true }, enabled = me != null) { Text("Change name") }
+            }
+            if (me != null) {
+                HorizontalDivider(color = Mesh.LineSoft)
+                MyPhoto(repo, me?.displayName ?: "")
             }
         }
         if (renaming) RenameDialog(repo, me?.displayName ?: "") { renaming = false }
@@ -225,12 +241,109 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             }
         }
 
+        Heading("APPEARANCE")
+        Card { ThemeSettings(app.appearance) }
+
         // ───── Screen 14: privacy and backup (P7) ─────
         Heading("PRIVACY")
-        Card { AppLockSettings(repo) }
+        Card {
+            MessagePrivacy(repo)
+            HorizontalDivider(color = Mesh.LineSoft)
+            AppLockSettings(repo)
+        }
         Heading("BACKUP")
-        Card { BackupSettings(repo) }
+        Card {
+            BackupSettings(repo)
+            HorizontalDivider(color = Mesh.LineSoft)
+            AutoBackupSettings(repo)
+        }
     }
+}
+
+@Composable
+private fun ThemeSettings(appearance: Appearance) {
+    val now by appearance.theme.collectAsState()
+    Column(Modifier.padding(vertical = 6.dp)) {
+        ThemeChoice.entries.forEach { t ->
+            Row(
+                Modifier.fillMaxWidth().selectable(selected = t == now, role = Role.RadioButton) { appearance.choose(t) }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                RadioButton(selected = t == now, onClick = null)
+                Text(
+                    when (t) {
+                        ThemeChoice.SYSTEM -> "Like the phone"
+                        ThemeChoice.LIGHT -> "Light"
+                        ThemeChoice.DARK -> "Dark"
+                    },
+                    fontSize = 15.sp,
+                )
+            }
+        }
+    }
+}
+
+/** The photo people see next to our name. */
+@Composable
+private fun MyPhoto(repo: MeshRepository, name: String) {
+    val context = LocalContext.current.applicationContext
+    val has = 0L in repo.photos.collectAsState().value
+    var working by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun change(photo: suspend () -> ByteArray?) {
+        working = true
+        error = null
+        // The app's scope: leaving the settings right away mustn't lose it.
+        repo.scope.launch(Dispatchers.Main.immediate) {
+            attempt { repo.changePhoto(photo()) }.onFailure { error = it.userMessage() }
+            working = false
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) change { MediaPrep.profilePhoto(context, uri) }
+    }
+    Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Avatar(0L, name, 56.dp)
+            Column(Modifier.weight(1f)) {
+                Row {
+                    TextButton(enabled = !working, onClick = {
+                        repo.lock.leavingOnPurpose()
+                        pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }) { Text(if (working) "Saving…" else if (has) "Change photo" else "Add a photo") }
+                    if (has) TextButton(enabled = !working, onClick = { change { null } }) { Text("Remove", color = Mesh.Red) }
+                }
+            }
+        }
+        Body("Only your contacts get it, encrypted like a message. People you share a group with but haven't added see your first letter.")
+        error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
+    }
+}
+
+/** What people learn while you read and write. Kept in the core, and in backups. */
+@Composable
+private fun MessagePrivacy(repo: MeshRepository) {
+    val scope = rememberCoroutineScope()
+    val read by rememberLoad(repo) { readReceipts() }
+    val typing by rememberLoad(repo) { typingNotices() }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun change(set: suspend MeshClient.() -> Unit) {
+        scope.launch { runCatching { repo.io(set) }.onSuccess { error = null }.onFailure { error = it.userMessage() }; repo.refresh() }
+    }
+    Toggle(
+        "Read receipts",
+        "People can see when you've read their messages, in chats and groups. They always see that a message arrived. Turn it off and you don't see when they read yours either.",
+        read?.getOrNull() ?: true,
+    ) { on -> change { setReadReceipts(on) } }
+    HorizontalDivider(color = Mesh.LineSoft)
+    Toggle(
+        "Typing indicator",
+        "While you're connected, a contact can see that you're typing, and you see when they are. Turn it off and neither shows. Never in groups.",
+        typing?.getOrNull() ?: true,
+    ) { on -> change { setTypingNotices(on) } }
+    error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
 }
 
 /** Rotate the device key after a confirmation; networking reconnects. */
@@ -348,7 +461,7 @@ private fun Toggle(title: String, body: String, checked: Boolean, onChange: (Boo
         }
         Switch(
             checked = checked, onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
         )
     }
 }

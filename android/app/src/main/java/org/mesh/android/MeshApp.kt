@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import org.mesh.android.core.Appearance
 import org.mesh.android.core.DbKeyLostException
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Helper
@@ -87,6 +88,9 @@ class MeshApp : Application() {
             handler.post { block(readyRepo()) }
         }
     }
+
+    /** Light or dark: known before the repository is open, for the splash screen. */
+    val appearance by lazy { Appearance(this) }
 
     private val handler = Handler(Looper.getMainLooper())
     private val stopLater = Runnable { readyRepo()?.let { if (!it.settings.alwaysOn.value) MeshService.stop(this) } }

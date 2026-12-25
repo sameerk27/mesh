@@ -9,6 +9,7 @@
 
 mod agent;
 mod backup;
+mod changes;
 mod core;
 mod error;
 mod event;
@@ -22,16 +23,17 @@ mod wire;
 
 pub use crate::agent::{Agent, AgentConfig, Path};
 pub use crate::backup::restore_backup;
+pub use crate::changes::{CHANGE_WINDOW_MS, MAX_PHOTO, MAX_TIMER_S};
 pub use crate::core::{AllowEntry, Config, Inbound, MailboxAccount, MeshCore, OfferedNode};
 pub use error::{CoreError, Result};
-pub use event::{Event, MediaStatus, MessageBody, MessageView};
+pub use event::{Event, MediaStatus, MessageBody, MessageView, ReactionView};
 pub use groups::{GroupMemberView, GroupView};
-pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta};
+pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta, clean_file_name};
 pub use mesh_proto::GroupRole;
 pub use mesh_store::{
     ContactId, ContactRow, ContactState, DeliveryStatus, GroupId, GroupRef, GroupState, MessageId, NodeKind, NodeRow,
     Store, TransferState,
 };
 pub use outbox::backoff;
-pub use transport::{BoxFuture, Delivery, Offline, Route, Transport, TransportError};
+pub use transport::{BoxFuture, Delivery, Offline, Route, SealFn, Transport, TransportError};
 pub use wire::NetTransport;

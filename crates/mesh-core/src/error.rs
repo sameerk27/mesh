@@ -47,6 +47,11 @@ pub enum CoreError {
     /// Why a message can't be sent again (P11-d).
     #[error("{0}")]
     CannotRetry(&'static str),
+    /// Why a message can't be edited, deleted for everyone or reacted to (§5.6).
+    #[error("{0}")]
+    CannotChange(&'static str),
+    #[error("this contact's app is too old for that")]
+    NoChangeSupport,
     #[error("file: {0}")]
     Io(#[from] std::io::Error),
     #[error("envelope rejected: {0}")]

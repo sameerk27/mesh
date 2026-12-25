@@ -1,7 +1,7 @@
 //! Records and enums that cross the FFI boundary, and their conversions.
 
 use mesh_core::{
-    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaStatus,
+    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaMeta, MediaStatus,
     MessageBody, MessageId, MessageView, Path, TransferState,
 };
 use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
@@ -64,6 +64,8 @@ impl From<CoreError> for MeshError {
             | CoreError::GroupNameTooLong
             | CoreError::GroupEmpty
             | CoreError::CannotRetry(_)
+            | CoreError::CannotChange(_)
+            | CoreError::NoChangeSupport
             | CoreError::Crypto(_)
             | CoreError::Decode(_) => Self::InvalidInput { msg },
         }
@@ -152,13 +154,17 @@ pub struct ContactItem {
     /// Their app understands groups (`ContactCard.features`), so they can be
     /// invited (§5.5.2).
     pub supports_groups: bool,
+    /// It understands reactions, edits, deleting for everyone and timers
+    /// (§5.6). Offer none of them otherwise.
+    #[uniffi(default = false)]
+    pub supports_changes: bool,
 }
 
-fn supports_groups(card: &[u8]) -> bool {
+fn supports(card: &[u8], feature: u32) -> bool {
     SignedContactCard::decode(card)
         .ok()
         .and_then(|s| ContactCard::decode(s.card.as_slice()).ok())
-        .is_some_and(|c| c.features & card_features::GROUPS != 0)
+        .is_some_and(|c| c.features & feature != 0)
 }
 
 impl From<&ContactRow> for ContactItem {
@@ -170,7 +176,8 @@ impl From<&ContactRow> for ContactItem {
             status: c.state.into(),
             verified: c.verified,
             added_at: c.card_issued_at.max(c.added_at),
-            supports_groups: supports_groups(&c.card),
+            supports_groups: supports(&c.card, card_features::GROUPS),
+            supports_changes: supports(&c.card, card_features::CHANGES),
         }
     }
 }
@@ -197,6 +204,40 @@ impl From<TransferState> for TransferStatus {
     }
 }
 
+/// A prepared photo, video or file to send (§8.1 is done in Kotlin).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutgoingMedia {
+    pub path: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u32,
+    /// ≤ 8 KiB WebP, shown before the download finishes; empty for none.
+    pub thumbnail: Vec<u8>,
+    /// For files. Photos and videos go without: their names say when they
+    /// were taken.
+    pub file_name: Option<String>,
+    /// The message this one answers, if any.
+    pub reply_to: Option<String>,
+    /// What the user wrote under it.
+    #[uniffi(default = None)]
+    pub caption: Option<String>,
+}
+
+impl OutgoingMedia {
+    pub(crate) fn meta(&self) -> Result<MediaMeta> {
+        Ok(MediaMeta {
+            width: self.width,
+            height: self.height,
+            duration_ms: self.duration_ms,
+            thumbnail: self.thumbnail.clone(),
+            file_name: self.file_name.clone().unwrap_or_default(),
+            caption: self.caption.as_deref().unwrap_or_default().trim().to_owned(),
+            reply_to: self.reply_to.as_deref().map(parse_message_id).transpose()?,
+        })
+    }
+}
+
 /// A photo, video or file message (screens 3, 10).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MediaItem {
@@ -205,6 +246,8 @@ pub struct MediaItem {
     pub width: u32,
     pub height: u32,
     pub duration_ms: u32,
+    /// What the file is called, made safe to show and to save under.
+    pub file_name: Option<String>,
     /// A ≤ 8 KiB WebP preview exists; fetch it with `MeshClient::thumbnail`
     /// (P11-a: lists don't carry the bytes, so a reload stays cheap).
     pub has_thumbnail: bool,
@@ -216,6 +259,19 @@ pub struct MediaItem {
     pub have_bytes: u64,
     /// Bytes in the recipient's mailbox (upload progress).
     pub uploaded_bytes: u64,
+    /// What the sender wrote under it.
+    #[uniffi(default = None)]
+    pub caption: Option<String>,
+}
+
+/// One person's reaction to a message.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReactionItem {
+    /// 0 for ours.
+    pub contact: i64,
+    /// Their name; empty for ours.
+    pub name: String,
+    pub emoji: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -236,15 +292,31 @@ pub struct MessageItem {
     pub is_system: bool,
     pub is_media: bool,
     pub media: Option<MediaItem>,
+    /// The message this one answers. The sender chose it: it may not exist
+    /// here, or be in another chat, which the app must not quote.
+    pub reply_to: Option<String>,
     pub sent_at_ms: u64,
     pub received_at_ms: Option<u64>,
     pub status: MessageStatus,
+    /// Its author deleted it for everyone; nothing of it is left.
+    #[uniffi(default = false)]
+    pub is_deleted: bool,
+    /// Its author changed what it says after sending it.
+    #[uniffi(default = false)]
+    pub edited: bool,
+    /// Oldest first.
+    #[uniffi(default = [])]
+    pub reactions: Vec<ReactionItem>,
+    /// When it disappears from this phone.
+    #[uniffi(default = None)]
+    pub expires_at_ms: Option<u64>,
 }
 
 impl From<&MessageView> for MessageItem {
     fn from(m: &MessageView) -> Self {
         let (text, media) = match &m.body {
             MessageBody::Text(t) | MessageBody::System(t) => (Some(t.clone()), None),
+            MessageBody::Deleted => (None, None),
             MessageBody::Media(x) => {
                 let st = m.media.unwrap_or(MediaStatus {
                     download: TransferState::Idle,
@@ -259,11 +331,13 @@ impl From<&MessageView> for MessageItem {
                     width: x.width,
                     height: x.height,
                     duration_ms: x.duration_ms,
+                    file_name: mesh_core::clean_file_name(&x.file_name),
                     has_thumbnail: !x.thumbnail.is_empty(),
                     download: st.download.into(),
                     upload: st.upload.into(),
                     have_bytes: st.have_bytes,
                     uploaded_bytes: st.uploaded_bytes,
+                    caption: Some(x.caption.clone()).filter(|c| !c.trim().is_empty()),
                 };
                 (None, Some(item))
             }
@@ -278,9 +352,18 @@ impl From<&MessageView> for MessageItem {
             is_system: matches!(m.body, MessageBody::System(_)),
             is_media: media.is_some(),
             media,
+            reply_to: m.reply_to.map(|r| hex(&r)),
             sent_at_ms: m.sent_at_ms,
             received_at_ms: m.received_at_ms,
             status: m.status.into(),
+            is_deleted: matches!(m.body, MessageBody::Deleted),
+            edited: m.edited,
+            reactions: m
+                .reactions
+                .iter()
+                .map(|r| ReactionItem { contact: r.contact, name: r.name.clone(), emoji: r.emoji.clone() })
+                .collect(),
+            expires_at_ms: m.expires_at_ms,
         }
     }
 }
@@ -347,6 +430,10 @@ pub struct GroupItem {
     pub invited_by: Option<i64>,
     pub unread: u32,
     pub last: Option<MessageItem>,
+    /// Every other member's app understands what §5.6 adds. If not, some
+    /// still see a message we edit or delete as it was.
+    #[uniffi(default = false)]
+    pub supports_changes: bool,
 }
 
 impl From<&GroupView> for GroupItem {
@@ -362,6 +449,7 @@ impl From<&GroupView> for GroupItem {
             invited_by: g.invited_by,
             unread: g.unread,
             last: g.last_message.as_ref().map(MessageItem::from),
+            supports_changes: g.supports_changes,
         }
     }
 }
@@ -399,6 +487,14 @@ pub struct MemberReceipt {
     pub contact: i64,
     pub display_name: String,
     pub status: MessageStatus,
+}
+
+/// Text typed in a chat and not sent yet.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DraftItem {
+    /// A contact, or a group's id negated.
+    pub chat: i64,
+    pub text: String,
 }
 
 /// One row of the chats list (screen 2).

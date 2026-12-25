@@ -20,13 +20,14 @@ enum class AutoDownload(val label: String) {
 }
 
 data class MediaRules(
+    /** Voice messages, too: they are small, and nobody wants to wait for one. */
     val images: AutoDownload = AutoDownload.ALWAYS,
     val videos: AutoDownload = AutoDownload.WIFI,
     val files: AutoDownload = AutoDownload.NEVER,
 ) {
     fun allows(m: MediaItem, net: NetKind): Boolean {
         val rule = when {
-            m.mime.startsWith("image/") -> images
+            m.mime.startsWith("image/") || m.isVoice -> images
             m.mime.startsWith("video/") -> videos
             else -> files
         }

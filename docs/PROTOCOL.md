@@ -109,7 +109,7 @@ message ContactCard {
   bytes  locator_secret = 8;       // LS, 32 bytes
   repeated MailboxRef mailboxes = 9;  // up to 3; may be empty only with device_addrs
   uint64 issued_at = 10;           // unix seconds
-  uint32 features = 11;            // bit 0: groups (§5.5)
+  uint32 features = 11;            // bit 0: groups (§5.5); bit 1: changes (§5.6)
   repeated string device_addrs = 12;  // up to 2 onion addresses of the phone itself (§6.6)
 }
 message MailboxRef {
@@ -164,16 +164,21 @@ message Payload {
   bytes  message_id = 1;           // 16 random bytes
   uint64 sent_at_ms = 2;           // sender clock, used for display only
   optional bytes reply_to = 3;
+  uint32 expire_after_s = 5;       // §5.6: disappears after this long; 0 = never
   oneof body {
     Text          text = 10;
     MediaManifest media = 11;      // §8
     Receipt       receipt = 12;    // delivered / read, lists message_ids
-    ProfileUpdate profile = 13;    // display name, avatar (as media manifest)
+    ProfileUpdate profile = 13;    // the sender's photo (§5.6)
     DeviceUpdate  device = 14;     // new DK, signed by IK
     KeyUpdate     keys = 15;       // new fallback key, signed by IK
     MailboxUpdate mailbox = 16;    // new MailboxRef list for this contact
     ContactIntro  intro = 17;      // sender's SignedContactCard (first contact)
     Typing        typing = 18;     // ephemeral: only over a live connection, never stored
+    Reaction      reaction = 25;   // §5.6
+    Edit          edit = 26;
+    Delete        delete = 27;
+    ChatTimer     timer = 28;
   }
   bytes padding = 99;              // see below
 }
@@ -421,8 +426,8 @@ message GroupSync {
 
 - **Fan-out.** Sending to a group of N writes N−1 outbox rows, one per other member, with the same `message_id`. Each goes through §6.4 and the P8 rules (§7.6.9) unchanged, except that the deposit goes to that member's **group inbox** for this group, picked from their group card (a new `outbox.group_id` column says which). Pairwise group control traffic goes the same way.
 - **Status.** An outgoing group message shows the lowest status across members ("sent" once every member's copy has an ACK or a deposit), and its info sheet lists each member's status.
-- **Receipts** go **only to the author**, pairwise over Olm, as a `Receipt` with `group_id` set, not to the whole group. That's N−1 receipts per message instead of (N−1)². Whether read receipts are sent in groups is D14.
-- **Typing** isn't sent in groups in P9.
+- **Receipts** go **only to the author**, pairwise over Olm, as a `Receipt` with `group_id` set, not to the whole group. That's N−1 receipts per message instead of (N−1)². Read receipts are sent in groups too (D14), unless the user turned them off; that switch covers 1:1 chats as well, and `DELIVERED` receipts are always sent. While it is off, the user isn't shown others' either: a `READ` that arrives counts as `DELIVERED`.
+- **Typing** isn't sent in groups in P9. In a 1:1 chat it goes only over a connection that is already open, only when nothing else is queued for that contact, and is never queued, deposited or stored. The user can turn it off, which also hides what others send. A receiver forgets it after a few seconds or when a message arrives.
 - **Blocking** a group peer drops their group messages and stops our fan-out to them, but doesn't remove them from the roster; only an admin can do that.
 - **Muting** a group is local (no notifications); leaving is the only way to stop the traffic.
 
@@ -495,6 +500,27 @@ New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, rol
 - A removed member still knows the other members' group inbox IDs and can deposit junk there. Receivers drop it unread (the sender isn't in the roster). A member who is bothered can rotate its group inbox with an `update_card` commit.
 - Concurrent commits fork briefly. The losing change is redone automatically, but users may see a change appear, vanish and reappear.
 - Mailbox operators who host several members of one group see deposits land in their inboxes within seconds of each other and can guess that those inboxes belong to one group.
+
+### 5.6 After a message was sent
+
+```protobuf
+message Reaction  { bytes message_id = 1; string emoji = 2; }   // ≤ 64 bytes; empty = taken back
+message Edit      { bytes message_id = 1; string text = 2; }    // the new text, or a media message's caption
+message Delete    { bytes message_id = 1; }
+message ChatTimer { uint32 seconds = 1; }                       // 0 = off, else 60 s to 1 year
+message ProfileUpdate { …; optional bytes photo = 3; }          // WebP or JPEG ≤ 32 KiB; empty = none any more
+```
+
+These travel like any payload: over Olm in a 1:1 chat, over Megolm in a group (`ProfileUpdate` only 1:1). They have no status of their own, and nobody acknowledges them.
+
+- **Feature bit.** An app that knows this section sets bit 1 of `ContactCard.features`. An older app drops the payloads without a word, so nothing here is sent to a contact without the bit, and a caption goes to them as a text message after the photo. In a group everything is sent; members with an older app go on seeing a message as it was. An app that learned the bit through an update sends its cards again (§5.2) once.
+- **Who may.** Anyone in the chat may react, with one emoji each. Only the author may edit or delete a message, within **two days** of sending it. Receivers check all of this themselves: the message must be in the chat the change came through, and the two days are the difference between the author's own two `sent_at_ms`, so late delivery doesn't count.
+- **Order.** Of two reactions by one person, or two edits, the one with the later `sent_at_ms` counts. A change can arrive before its message (sent directly while the message waits in a mailbox): it is kept for 30 days, at most 200 per contact, and applied when the message arrives.
+- **Deleted for everyone** leaves an empty row, so a late copy doesn't bring the message back; its text, file, thumbnail and reactions go. It is a request to the other phones. A modified app can keep what it received.
+- **Timer.** `ChatTimer` sets how long messages last that are sent *from then on*, for both sides; the later setting counts. "Later" goes by the `sent_at_ms` of the settings: whoever makes one gives it a time after the last one they know, and a time more than a day ahead counts as a day ahead. In a group only an admin's is accepted. Each message says itself how long it lasts, in `expire_after_s`. It disappears that long after sending on the sender's phone, and after arriving on the others, so nobody loses a message for having been offline. One that others still get from the sender's phone (queued, held for a direct try, or a file on its way to a mailbox) waits until they don't, and a file that left late stays for up to an hour more. Whoever may have missed the setting (joined later, was invited again, restored a backup) takes it from the first message written since; in a group, from an admin's.
+- **Photos** go to accepted contacts only, once per photo, and again when a contact opens a new session. They are never in a card: cards are in QR codes, and group members who aren't contacts have them.
+
+Pinning, the archive, search, drafts and muting are local. Search goes through the encrypted store, newest first; there is no index to leak anything.
 
 ---
 
@@ -785,7 +811,10 @@ Many networks let no connection in, so contacts can't reach a helper there direc
 |---|---|---|
 | Image | Decode → strip EXIF and all metadata → longest side 2048 px → WebP (quality 80) | ~1 MB typical, 10 MB hard cap |
 | Video | Media3 Transformer → H.264/AAC, 720p, about 1.5 Mbps, metadata stripped | 3 minutes / 50 MB direct; 25 MB if it has to go through a mailbox |
+| Voice message | Recorded in the app: AAC, mono, 44.1 kHz, about 32 kbps, as a bare ADTS stream, which has no room for metadata | 10 minutes, about 2.5 MB |
 | File/other | As is | 25 MB |
+
+A voice message is `mime` `audio/aac` with `duration_ms` and no `file_name` (§8.2); a sound file sent as a file has a name. An app without voice messages shows it as a file.
 
 A "send original" option skips recompression but keeps the metadata stripping and the caps.
 
@@ -807,8 +836,11 @@ message MediaManifest {
   bytes  thumbnail = 7;            // ≤ 8 KiB WebP, shown before download
   uint32 width = 8; uint32 height = 9; uint32 duration_ms = 10;
   repeated MailboxChunkRef sources = 11;  // where to fetch chunks if the sender is offline
+  string file_name = 12;           // files only: photos and videos are sent without one
 }
 ```
+
+`file_name` is a suggestion from the sender. The receiver uses only its last path component, without control or text-direction characters, shortened to 200 bytes. An older app ignores the field.
 
 A random key per file means the same photo sent twice produces different chunk IDs. Nobody can confirm "Alice sent this known file" by comparing hashes.
 
@@ -837,7 +869,11 @@ A random key per file means the same photo sent twice produces different chunk I
 
   Restore checks the hash before opening anything, refuses KDF parameters above 1 GiB / 16 passes / 8 lanes, then re-keys the copy under the new device's Keystore-wrapped key. It runs only on a fresh install. It drops the old phone's push endpoint and marks every mailbox account for re-registration. Media chunks are left out unless the user asks for them.
 
-  **Restoring rolls the Olm sessions back** to when the backup was made. Messages received afterwards still decrypt, since the receiving chain moves forward. But a message sent before hearing from a contact again reuses a sending-chain position that contact has already seen, and the contact can't decrypt it. Backups are therefore for moving phones (restore once, on the new phone, and stop using the old one), not for keeping two devices in sync. This is listed for the external review (§11, weakness 6).
+  **Restoring rolls the Olm sessions back** to when the backup was made. Sending on them again would reuse message keys, so restore marks every session receive-only and makes every group's sender session (§5.5.5) start anew. When the core first opens it sends our card to every contact, which opens a new session with each, and asks the members of our groups for the commits since the backup (`GroupSync`, §5.5.3). Until that arrives, people go on writing on the old sessions: what they send there can be read only if the old phone hadn't moved the ratchet on after the backup. The weekly fallback key rotation, which commits to every group, waits a day, since a commit on an old state could undo newer ones.
+
+  What a restore can't bring back: messages and contacts from after the backup, and first messages from people who claimed a one-time key (§7.4) that the old phone uploaded after the backup. Backups are for moving to a new phone or replacing a lost one (restore once, and stop using the old phone), not for keeping two devices in sync. This is listed for the external review (§11, weakness 6).
+
+  **Automatic backups** (Settings) write the same file every day or week to a folder the user picks and keep the last few. The passphrase is stored for this, wrapped by a Keystore key of its own; whoever can read the app's memory or use its Keystore keys has the messages anyway, but the stored passphrase would also open copies of the file kept elsewhere.
 
 ---
 
@@ -910,7 +946,7 @@ From Android 14, every foreground service must declare a type. None of them fits
 3. Fallback-key first messages have weaker replay protection (§5.2).
 4. No post-quantum protection.
 5. The sealed-sender scheme and the rest of this design are **unreviewed**. Get an external review before calling this secure.
-6. A restored backup rolls Olm sessions back (§9). The first message to a contact after a restore may not decrypt until that contact writes first.
+6. A restored backup rolls Olm sessions back (§9). What people wrote on the old sessions after the backup may not decrypt; new sessions replace them as soon as the restored phone is online.
 7. App lock covers the UI only; it is not a cryptographic barrier (§9). The "stolen phone, locked" row depends on the device lock, not on the app lock.
 8. Running a phone node publishes your home IP to its users, and a `friends`-scope node learns its users' IKs (§7.6.4, §7.6.8).
 9. Groups (§5.5): Megolm has no post-compromise security within a sender session; members apply a removal at different times; concurrent membership changes fork briefly before the deterministic rule settles them (§5.5.12).

@@ -11,6 +11,10 @@ use crate::{Result, StoreError};
 /// phone that tried an experimental build out of every older one.
 const NODE_MORE_ADDRS: &str = "node_more_addrs.";
 const NODE_FROM: &str = "node_from.";
+/// What the user typed in a chat and hasn't sent, by chat (see [`Db::set_draft`]).
+const DRAFT: &str = "draft.";
+/// Contacts whose messages don't notify.
+const MUTED: &str = "muted.";
 /// Setting: the highest contact id a removed contact had.
 const LAST_CONTACT_ID: &str = "last_contact_id";
 
@@ -56,7 +60,7 @@ fn finish_contact((mut c, state): (ContactRow, i64)) -> Result<ContactRow> {
 const CONTACT_COLS: &str =
     "id, identity_key, display_name, card, card_issued_at, state, verified, added_at";
 
-fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
+pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
     Ok((
         MessageRow {
             id: r.get(0)?,
@@ -69,13 +73,15 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
             received_at_ms: r.get(7)?,
             status: DeliveryStatus::Queued, // fixed up by `finish_message`
             group: r.get(9)?,
+            edited_at_ms: r.get(10)?,
+            expires_at_ms: r.get(11)?,
         },
         r.get(3)?,
         r.get(8)?,
     ))
 }
 
-fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRow> {
+pub(crate) fn finish_message((mut m, kind, st): (MessageRow, i64, i64)) -> Result<MessageRow> {
     m.kind = MessageKind::from_code(kind).ok_or(StoreError::Corrupt("message kind"))?;
     m.status = status(st)?;
     Ok(m)
@@ -88,8 +94,8 @@ enum Conversation {
     Group(GroupRef),
 }
 
-const MESSAGE_COLS: &str =
-    "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, status, group_ref";
+pub(crate) const MESSAGE_COLS: &str = "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, \
+     status, group_ref, edited_at_ms, expires_at_ms";
 
 fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -303,6 +309,10 @@ impl<'c> Db<'c> {
     pub fn remove_contact(&self, id: ContactId) -> Result<()> {
         let Some(c) = self.contact(id)? else { return Ok(()) };
         self.delete_conversation(id)?;
+        self.set_contact_muted(id, false)?;
+        self.forget_chat(id)?;
+        self.set_photo(id, None)?;
+        self.set_photo_sent(id, None)?;
         // Whoever removes them also decides about the nodes we have from them;
         // any left is nobody's.
         self.conn.execute(
@@ -481,6 +491,13 @@ impl<'c> Db<'c> {
         Ok(self.conn.execute("UPDATE sessions SET receive_only = 1 WHERE receive_only = 0", [])?)
     }
 
+    /// Start a new sender session in every group before the next message.
+    /// Called after a restore, for the same reason; and members drop a
+    /// message index they have seen before.
+    pub fn retire_group_senders(&self) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE megolm_outbound SET rotate = 1", [])?)
+    }
+
     /// The same for one contact: what we send next opens a new session, with
     /// our card in it. Late messages on the old ones can still be read.
     pub fn retire_contact_sessions(&self, contact: ContactId) -> Result<()> {
@@ -502,7 +519,7 @@ impl<'c> Db<'c> {
     /// Insert a message; returns `false` (and changes nothing) if its ID exists.
     pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
         let n = self.conn.execute(
-            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
             params![
                 m.id,
                 m.contact_id,
@@ -513,7 +530,9 @@ impl<'c> Db<'c> {
                 m.sent_at_ms,
                 m.received_at_ms,
                 m.status.code(),
-                m.group
+                m.group,
+                m.edited_at_ms,
+                m.expires_at_ms
             ],
         )?;
         Ok(n == 1)
@@ -611,10 +630,10 @@ impl<'c> Db<'c> {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 AND group_ref IS NULL AND outgoing = 0
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE contact_id = ?1 AND group_ref IS NULL AND outgoing = 0 AND kind != ?2
                      ORDER BY sent_at_ms, id LIMIT 1"
                 ),
-                [contact],
+                params![contact, MessageKind::System.code()],
                 message_row,
             )
             .optional()?
@@ -671,11 +690,13 @@ impl<'c> Db<'c> {
     /// Delete a whole 1:1 conversation on this phone, as [`Db::delete_message`]
     /// does for one. The contact stays. Returns how many messages went.
     pub fn delete_conversation(&self, contact: ContactId) -> Result<usize> {
+        self.set_draft(contact, None)?;
         self.delete_where("contact_id = ?1 AND group_ref IS NULL", contact)
     }
 
     /// [`Db::delete_conversation`] for a group; the group itself stays.
     pub fn delete_group_conversation(&self, group: GroupRef) -> Result<usize> {
+        self.set_draft(-group, None)?;
         self.delete_where("group_ref = ?1", group)
     }
 
@@ -906,6 +927,11 @@ impl<'c> Db<'c> {
             del.execute(params![contact, kind.code(), id])?;
         }
         Ok(ids)
+    }
+
+    /// Drop every receipt of one kind that wasn't sent yet.
+    pub fn drop_pending_receipts(&self, kind: ReceiptKind) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM pending_receipts WHERE kind = ?1", [kind.code()])?)
     }
 
     // ───────────── seen envelopes ─────────────
@@ -1306,6 +1332,41 @@ impl<'c> Db<'c> {
         Ok(())
     }
 
+    // ───────────── drafts and mutes ─────────────
+
+    /// Keep the text typed in a chat until it is sent; `None` or empty drops
+    /// it. `chat` is a contact, or a group's reference negated.
+    pub fn set_draft(&self, chat: i64, text: Option<&str>) -> Result<()> {
+        self.set_setting(&format!("{DRAFT}{chat}"), text.filter(|t| !t.is_empty()))
+    }
+
+    /// Every draft, by chat as in [`Db::set_draft`].
+    pub fn drafts(&self) -> Result<Vec<(i64, String)>> {
+        self.settings_by_chat(DRAFT)
+    }
+
+    pub fn set_contact_muted(&self, id: ContactId, muted: bool) -> Result<()> {
+        self.set_setting(&format!("{MUTED}{id}"), muted.then_some("1"))
+    }
+
+    pub fn muted_contacts(&self) -> Result<Vec<ContactId>> {
+        Ok(self.settings_by_chat(MUTED)?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The settings named `prefix` and a chat's number.
+    pub(crate) fn settings_by_chat(&self, prefix: &str) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            if let Some(chat) = key.strip_prefix(prefix).and_then(|n| n.parse().ok()) {
+                out.push((chat, value));
+            }
+        }
+        Ok(out)
+    }
+
     // ───────────── settings ─────────────
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
@@ -1399,6 +1460,8 @@ mod tests {
             received_at_ms: (!outgoing).then_some(sent_at_ms + 1),
             status: if outgoing { DeliveryStatus::Queued } else { DeliveryStatus::Delivered },
             group: None,
+            edited_at_ms: None,
+            expires_at_ms: None,
         }
     }
 
@@ -1858,6 +1921,11 @@ mod tests {
         assert_eq!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().len(), 2);
         assert!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap().is_empty());
         assert_eq!(db.take_pending_receipts(a, ReceiptKind::Read, 3).unwrap(), vec![[9; 16]]);
+        db.add_pending_receipt(a, &[8; 16], ReceiptKind::Read).unwrap();
+        db.add_pending_receipt(a, &[8; 16], ReceiptKind::Delivered).unwrap();
+        assert_eq!(db.drop_pending_receipts(ReceiptKind::Read).unwrap(), 1);
+        assert_eq!(db.pending_receipt_groups().unwrap(), vec![(a, ReceiptKind::Delivered)]);
+        assert_eq!(db.take_pending_receipts(a, ReceiptKind::Delivered, 3).unwrap(), vec![[8; 16]]);
         assert!(db.pending_receipt_groups().unwrap().is_empty());
     }
 
@@ -1969,6 +2037,29 @@ mod tests {
         db.remove_node(n).unwrap();
         assert!(db.nodes().unwrap().is_empty());
         assert!(db.inboxes().unwrap().is_empty(), "inboxes go with their node");
+    }
+
+    #[test]
+    fn drafts_and_mutes_are_kept_by_chat() {
+        let s = store();
+        let db = s.db();
+        assert!(db.drafts().unwrap().is_empty());
+        db.set_draft(7, Some("half a thou")).unwrap();
+        db.set_draft(7, Some("half a thought")).unwrap();
+        // A group with the same number is another chat.
+        db.set_draft(-7, Some("to all")).unwrap();
+        let mut drafts = db.drafts().unwrap();
+        drafts.sort();
+        assert_eq!(drafts, [(-7, "to all".to_owned()), (7, "half a thought".to_owned())]);
+        db.delete_conversation(7).unwrap();
+        assert_eq!(db.drafts().unwrap(), [(-7, "to all".to_owned())]);
+        db.set_draft(-7, Some("")).unwrap();
+        assert!(db.drafts().unwrap().is_empty());
+
+        db.set_contact_muted(3, true).unwrap();
+        db.set_contact_muted(4, true).unwrap();
+        db.set_contact_muted(3, false).unwrap();
+        assert_eq!(db.muted_contacts().unwrap(), [4]);
     }
 
     #[test]

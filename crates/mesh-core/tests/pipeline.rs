@@ -91,7 +91,7 @@ fn texts(core: &MeshCore, contact: ContactId, outgoing: bool) -> Vec<String> {
         .filter(|m| m.outgoing == outgoing)
         .map(|m| match m.body {
             MessageBody::Text(t) => t,
-            MessageBody::Media(_) | MessageBody::System(_) => panic!("unexpected media"),
+            MessageBody::Media(_) | MessageBody::System(_) | MessageBody::Deleted => panic!("unexpected media"),
         })
         .collect()
 }
@@ -461,7 +461,16 @@ async fn media_manifest_and_transfer_state() {
     let file = dir.path().join("photo.webp");
     let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&file, &data).unwrap();
-    let meta = MediaMeta { width: 640, height: 480, duration_ms: 0, thumbnail: vec![1; 100] };
+    let before = alice.core.send_text(bob_id, "here it comes", None).unwrap();
+    let meta = MediaMeta {
+        width: 640,
+        height: 480,
+        duration_ms: 0,
+        thumbnail: vec![1; 100],
+        file_name: "/sdcard/Beach.webp".into(),
+        reply_to: Some(before),
+        caption: "The beach".into(),
+    };
 
     // Online: direct delivery, nothing to upload.
     let id = alice.core.send_media(bob_id, &file, "image/webp", meta.clone()).unwrap();
@@ -476,6 +485,8 @@ async fn media_manifest_and_transfer_state() {
     let got = bob.core.message(&id).unwrap().unwrap();
     let MessageBody::Media(m) = &got.body else { panic!("expected media") };
     assert_eq!((m.mime.as_str(), m.width, m.height, m.thumbnail.len()), ("image/webp", 640, 480, 100));
+    assert_eq!((m.file_name.as_str(), got.reply_to), ("Beach.webp", Some(before)));
+    assert_eq!(alice.core.message(&id).unwrap().unwrap().reply_to, Some(before));
     assert_eq!(m.sources.len(), 1, "sources = Bob's own mailboxes");
     let st = got.media.unwrap();
     assert_eq!((st.download, st.have_bytes, st.total_bytes), (TransferState::Pending, 0, 200_000));
@@ -506,6 +517,97 @@ async fn media_manifest_and_transfer_state() {
         alice.core.send_media(bob_id, &dir.path().join("missing"), "image/webp", MediaMeta::default()),
         Err(CoreError::Io(_))
     ));
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// D14: with read receipts off the sender learns that a message arrived, not
+/// that it was read, and turning them on again doesn't tell on the past.
+#[tokio::test]
+async fn read_receipts_can_be_turned_off() {
+    let net = FakeNet::new(31, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    let status = |id: &MessageId| alice.core.message(id).unwrap().unwrap().status;
+    assert!(bob.core.read_receipts().unwrap(), "on unless turned off");
+    bob.core.set_read_receipts(false).unwrap();
+
+    let first = alice.core.send_text(bob_id, "secretly read", None).unwrap();
+    until("delivered", 10, || status(&first) == DeliveryStatus::Delivered).await;
+    bob.core.mark_read(alice_id, first).unwrap();
+    assert_eq!(bob.core.message(&first).unwrap().unwrap().status, DeliveryStatus::Read, "Bob's own list knows");
+
+    bob.core.set_read_receipts(true).unwrap();
+    let second = alice.core.send_text(bob_id, "openly read", None).unwrap();
+    until("second delivered", 10, || status(&second) == DeliveryStatus::Delivered).await;
+    bob.core.mark_read(alice_id, second).unwrap();
+    until("second read", 10, || status(&second) == DeliveryStatus::Read).await;
+    assert_eq!(status(&first), DeliveryStatus::Delivered);
+
+    // Whoever doesn't tell isn't told either.
+    alice.core.set_read_receipts(false).unwrap();
+    let third = alice.core.send_text(bob_id, "read, I suppose", None).unwrap();
+    until("third delivered", 10, || status(&third) == DeliveryStatus::Delivered).await;
+    bob.core.mark_read(alice_id, third).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("the receipt has left", 10, || bob.core.outbox_len().unwrap() == 0).await;
+    assert_eq!(status(&third), DeliveryStatus::Delivered);
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Typing goes over a live connection or not at all, and doesn't disturb the
+/// messages around it.
+#[tokio::test]
+async fn typing_is_live_only() {
+    let net = FakeNet::new(32, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let mut bob = Peer::mem(&net, "Bob");
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    let quiet = || alice.core.outbox_len().unwrap() == 0;
+    let typed = |events: Vec<Event>| -> Vec<bool> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Typing { contact, active } => {
+                    assert_eq!(contact, alice_id);
+                    Some(active)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(!alice.core.send_typing(bob_id, true).unwrap().await, "no session yet, and typing opens none");
+
+    alice.core.send_text(bob_id, "one", None).unwrap();
+    until("one", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
+    until("Alice's outbox is empty", 10, quiet).await;
+    assert!(alice.core.send_typing(bob_id, true).unwrap().await);
+    assert!(alice.core.send_typing(bob_id, false).unwrap().await);
+    alice.core.send_text(bob_id, "two", None).unwrap();
+    until("two", 10, || texts(&bob.core, alice_id, false).len() == 2).await;
+    assert_eq!(typed(bob.drain_events()), [true, false]);
+    assert_eq!(bob.core.messages(alice_id).unwrap().len(), 2, "nothing stored");
+
+    // Offline: not even his mailbox gets it.
+    until("Alice's outbox is empty again", 10, quiet).await;
+    let deposits = net.stats().mailbox;
+    net.set_online(&bob.ik, false);
+    assert!(!alice.core.send_typing(bob_id, true).unwrap().await);
+    assert_eq!((alice.core.outbox_len().unwrap(), net.stats().mailbox), (0, deposits));
+    net.set_online(&bob.ik, true);
+
+    // Off: Bob neither tells nor hears.
+    bob.core.set_typing_notices(false).unwrap();
+    assert!(!bob.core.send_typing(alice_id, true).unwrap().await);
+    assert!(alice.core.send_typing(bob_id, true).unwrap().await, "she can't know");
+    alice.core.send_text(bob_id, "three", None).unwrap();
+    until("three", 10, || texts(&bob.core, alice_id, false).len() == 3).await;
+    assert!(typed(bob.drain_events()).is_empty());
+
+    alice.core.block_contact(bob_id).unwrap();
+    assert!(matches!(alice.core.send_typing(bob_id, true), Err(CoreError::ContactBlocked)));
     alice.stop().await;
     bob.stop().await;
 }
@@ -750,10 +852,15 @@ async fn a_removed_contact_can_be_added_again() {
     let alice = Peer::mem(&net, "Alice");
     let bob = Peer::mem(&net, "Bob");
     let (bob_id, alice_id) = pair(&alice, &bob);
-    alice.core.send_text(bob_id, "hi", None).unwrap();
+    let hi = alice.core.send_text(bob_id, "hi", None).unwrap();
     until("hi", 10, || texts(&bob.core, alice_id, false).len() == 1).await;
-    bob.core.send_text(alice_id, "hello", None).unwrap();
+    bob.core.send_text(alice_id, "hello", Some(hi)).unwrap();
     until("hello", 10, || texts(&alice.core, bob_id, false).len() == 1).await;
+    let hello = alice.core.messages(bob_id).unwrap().into_iter().find(|m| !m.outgoing).unwrap();
+    assert_eq!(hello.reply_to, Some(hi), "both sides know a message by the same id");
+    alice.core.set_draft(bob_id, "typing").unwrap();
+    alice.core.set_contact_muted(bob_id, true).unwrap();
+    assert_eq!(alice.core.muted_contacts().unwrap(), [bob_id]);
 
     alice.core.block_contact(bob_id).unwrap();
     assert!(matches!(alice.core.remove_contact(bob_id), Err(CoreError::ContactBlocked)), "that would undo the block");
@@ -763,6 +870,8 @@ async fn a_removed_contact_can_be_added_again() {
 
     assert!(!alice.core.remove_contact(bob_id).unwrap(), "we used no node of his");
     assert!(alice.core.contacts().unwrap().is_empty());
+    assert!(alice.core.drafts().unwrap().is_empty() && alice.core.muted_contacts().unwrap().is_empty());
+    assert!(matches!(alice.core.set_draft(bob_id, "late"), Err(CoreError::NoSuchContact)));
     assert!(matches!(alice.core.contact(bob_id), Err(CoreError::NoSuchContact)));
     assert!(matches!(alice.core.remove_contact(bob_id), Err(CoreError::NoSuchContact)));
     assert!(!alice.core.retired_locator_secrets().unwrap().is_empty(), "Bob's card no longer finds us");

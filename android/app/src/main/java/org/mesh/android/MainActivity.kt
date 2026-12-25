@@ -2,6 +2,7 @@ package org.mesh.android
 
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import android.app.KeyguardManager
@@ -23,16 +24,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.ThemeChoice
+import org.mesh.android.core.ToSend
+import org.mesh.android.core.sharedOut
 import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.ui.MeshNav
 import org.mesh.android.ui.screens.SplashScreen
 import org.mesh.android.ui.screens.StartupFailedScreen
-import org.mesh.android.ui.screens.LockScreen
+import org.mesh.android.ui.screens.LockCover
 import org.mesh.android.ui.theme.MeshTheme
 
 class MainActivity : ComponentActivity() {
@@ -43,6 +48,9 @@ class MainActivity : ComponentActivity() {
 
     /** A notification tap that came before start-up finished. */
     private var pendingChat = 0L
+
+    /** Something shared from another app that came before start-up finished. */
+    private var pendingShare: ToSend? = null
 
     /** Android 8–9: the device's own PIN/pattern/password screen. */
     private val confirmCredential = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -63,15 +71,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Mesh has one light theme: keep dark bar icons even when the phone is
-        // in dark mode, or the clock and battery vanish on the light screens.
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-        )
+        enableEdgeToEdge()
         if (savedInstanceState == null) openFrom(intent)
         setContent {
-            MeshTheme {
+            val theme by app.appearance.theme.collectAsState()
+            val dark = when (theme) {
+                ThemeChoice.SYSTEM -> isSystemInDarkTheme()
+                ThemeChoice.LIGHT -> false
+                ThemeChoice.DARK -> true
+            }
+            // The bar icons follow Mesh's theme, not the phone's, or the clock
+            // and battery vanish when the two differ. At once, not in a
+            // coroutine: that would undo what a dark screen below sets.
+            DisposableEffect(dark) {
+                val bars = if (dark) SystemBarStyle.dark(Color.TRANSPARENT) else SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+                onDispose {}
+            }
+            MeshTheme(dark) {
                 val startup by app.startup.collectAsState()
                 when (val s = startup) {
                     Startup.Loading -> SplashScreen()
@@ -98,6 +115,8 @@ class MainActivity : ComponentActivity() {
                 repo.openChatLater(pendingChat)
                 pendingChat = 0L
             }
+            pendingShare?.let(repo::pickChatsFor)
+            pendingShare = null
         }
         // The chats stay composed under the lock (navigation state survives),
         // so hide them from TalkBack and drop the focus: a hardware keyboard
@@ -111,7 +130,7 @@ class MainActivity : ComponentActivity() {
             Box(if (locked) hidden else Modifier.fillMaxSize()) {
                 CompositionLocalProvider(LocalConfirmUser provides confirm) { MeshNav(repo) }
             }
-            if (locked) LockScreen(onUnlock = ::authenticate)
+            if (locked) LockCover(onUnlock = ::authenticate)
         }
     }
 
@@ -129,9 +148,18 @@ class MainActivity : ComponentActivity() {
      * A notification tap carries the chat to open. Only through the
      * non-exported [OPEN_CHAT] alias (A7): MainActivity itself is exported
      * for the launcher, and another app must not open a chat (which would
-     * send read receipts) by starting it with this extra.
+     * send read receipts) by starting it with this extra. The same goes for
+     * what [ShareActivity] took from another app, through [SHARED].
      */
     private fun openFrom(intent: Intent?) {
+        // Reopened from the recent apps, the old intent comes again: that was dealt with.
+        val again = intent != null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (intent?.component?.className == SHARED && !again) {
+            val item = sharedOut(intent) ?: return
+            val r = repo
+            if (r != null) r.pickChatsFor(item) else pendingShare = item
+            return
+        }
         if (intent?.component?.className != OPEN_CHAT) return
         // Contacts are positive ids, groups negative (groupKey); 0 means none.
         val contact = intent.getLongExtra(EXTRA_CONTACT, 0L)
@@ -218,5 +246,7 @@ class MainActivity : ComponentActivity() {
 
         /** The notification alias in the manifest (a class name, not tied to the debug package suffix). */
         const val OPEN_CHAT = "org.mesh.android.OpenChat"
+        /** The alias [ShareActivity] uses. */
+        const val SHARED = "org.mesh.android.Shared"
     }
 }

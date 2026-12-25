@@ -46,7 +46,7 @@ object DbKey {
         // Not mapped to DbKeyLostException: the Keystore also reports passing
         // trouble (busy, a system error) as UnrecoverableKeyException. A key
         // that is really gone shows up below as AEADBadTagException.
-        val wrap = wrappingKey()
+        val wrap = keystoreKey(ALIAS)
         if (file.exists()) {
             val blob = file.readBytes()
             if (blob.size <= IV_LEN) throw DbKeyLostException("the wrapped database key is corrupt")
@@ -75,12 +75,13 @@ object DbKey {
         return key
     }
 
-    private fun wrappingKey(): SecretKey {
+    /** The AES-256-GCM key called [alias] in the Android Keystore, made when it isn't there yet. */
+    internal fun keystoreKey(alias: String): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
-            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)

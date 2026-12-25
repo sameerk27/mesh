@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Voice messages; asked for when the user first records one. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Always-connected mode (P6, §10.2): no 6-hour limit; needs Play review, fine on F-Droid. -->
@@ -22,6 +24,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:name=".MeshApp"
@@ -50,6 +53,28 @@
             android:exported="false"
             android:targetActivity=".MainActivity" />
 
+        <!-- Something shared from another app, checked by ShareActivity below. Not exported either. -->
+        <activity-alias
+            android:name=".Shared"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
+
+        <!-- Mesh in Android's share sheet. No screen: the user picks the chats in MainActivity. -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
         <!-- dataSync while the app is open; specialUse in always-connected mode (§10.2). -->
         <service
             android:name=".core.MeshService"
@@ -69,6 +94,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Community node for a peer-to-peer messenger: the user set up this spare phone to hold encrypted mail and relay connections for their contacts, all the time." />
         </service>
+
+        <!-- Reply and Mark as read on a message notification. -->
+        <receiver
+            android:name=".core.ReplyReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".core.BootReceiver"

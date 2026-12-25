@@ -1,0 +1,73 @@
+# Chat features: what to test
+
+Everything on the branch `chat-basics`: the chat features Mesh lacked next to WhatsApp. CI runs the core's tests and builds the app, but **nobody has seen these screens on a phone yet**.
+
+**Before you start**
+- The database moves to version 10. A phone that ran this build can't go back to an older one, so make a backup first (Settings, Backup).
+- Reactions, edits, deleting for everyone and timers need this build on both sides. With an older Mesh on the other side, a chat doesn't offer them, and Contact info says why; in a group, older apps ignore them.
+- Parts 1 to 3 need one phone, though some of it needs a contact to show anything. Part 4 needs two phones.
+
+## 1. One phone: looks and settings
+
+1. Settings, Appearance: **Like the phone**, **Light**, **Dark**. Look at the chats list, a chat, contact info, a dialog, a QR code (dark on white, with a white edge) and the scanner in both: every text is readable. Close Mesh and open it again: no white flash in the dark.
+2. Settings, You: add a photo, change it, remove it.
+3. Chats list, long press on a chat: **Pin to the top**, **Archive**, **Mute notifications**. Archived chats sit behind a row in the list, and a new message brings one back.
+4. Search, from the chats list and from a chat's menu: a result opens the chat at that message.
+5. Type something, leave the chat, come back: the draft is still there, and the chats list shows it.
+6. With the app lock on, leave a dialog open (Delete, for example), leave Mesh until it locks and come back: only the lock shows, and the dialog is still there after unlocking.
+
+## 2. One phone: backup
+
+1. Settings, Backup, **Back up automatically**: confirm it's you, pick a folder, enter a passphrase twice. A file `mesh-auto-….meshbackup` appears within a minute or so, and the row says when.
+2. **How often** and **Change** (the folder) keep working after closing the app. A change of either makes a backup right away.
+3. Delete or rename the folder in a file manager, then switch daily to weekly and back, or wait for the next backup: Mesh says what went wrong and, after three tries, notifies you.
+4. Restore one of the files (part 4, last item).
+
+## 3. One phone: writing
+
+1. Photos: pick several at once, write a caption, send. Take one with **Take a photo** in the attachment menu, also with the phone on its side and rotation locked: it arrives upright.
+2. Voice: record, delete one, send one, play it. Leaving Mesh or the chat while recording keeps what there is, waiting to be sent. Turning the phone goes on recording.
+3. Share a photo, a file and a link from another app into Mesh.
+4. Links in a message are underlined and open in the browser; the message's menu shows the address.
+5. Press and hold on a photo, a file, a voice message's button and a quote: the message's menu opens.
+6. Scroll up in a long chat, open a photo and go back: the chat is where it was. The same after turning the phone, also in the middle of a reply or an edit.
+
+## 4. Two phones
+
+| What | Expect |
+|---|---|
+| Reply, also to a photo or a voice message | The quote shows on both; tapping it jumps there |
+| React, change it, take it back | The pill under the message follows on both; no notification |
+| **Edit** within 2 days | "Edited" on both, in the quote of a reply and in a notification that is still there |
+| **Delete for everyone** within 2 days | "This message was deleted" on both; the photo is gone from the other phone too |
+| The other phone is off while you edit or delete | It catches up when it comes back |
+| Contact info, Disappearing messages, 1 hour | A line in the chat on both; messages go after an hour, earlier ones stay |
+| Forward text, a photo and a voice message, to a contact and a group | They arrive; nothing says they were forwarded |
+| Profile photo | The contact sees it; someone whose request isn't accepted doesn't |
+| **Reply** and **Mark as read** in a notification | Work with the app closed; missing while the app lock is on |
+| Settings, Privacy: read receipts off | The other side sees "delivered", not "read"; you don't see theirs either |
+| Mute a contact | Messages arrive without a notification |
+| The same in a group of three | Only the author can edit or delete; only an admin sets the timer |
+| Restore a backup that is some messages old, after erasing Mesh on that phone | Same identity and chats. The contact can write first and is understood; a group renamed meanwhile gets its new name by itself; a group message from the restored phone arrives |
+
+## 5. Known limits
+
+- A voice message can't be played before sending, and recording shows no sound level.
+- The camera takes photos only, no video.
+- Someone who only shares a group with you sees your initial, not your photo.
+- Lines such as "Alice changed the timer" are stored in English.
+- A search result very far back in a chat may say that it is too far back.
+- Automatic backups wait while the battery or the storage is low.
+- While a backup is being written, chats may load slowly; with photos and files in it, for longer.
+- Sharing several files into Mesh: on Android 11 and older, leaving Mesh with Back before they are sent may lose the ones it hadn't read yet. The chat says so.
+- A backup doesn't bring back messages and contacts from after it was made.
+
+## 6. For the review
+
+The parts where a mistake would cost most:
+- `crates/mesh-core/src/changes.rs`: who may change what (only the author, within 2 days; the admin for a group's timer), and changes that arrive before their message.
+- `crates/mesh-store/src/migrate.rs`: the move to version 10, on a copy of a real database.
+- `crates/mesh-core/src/backup.rs` and `settle_after_restore` in `core.rs`: no chain is used twice after a restore.
+- `android/…/core/AutoBackup.kt`: where the passphrase lies, and which files it deletes.
+- `android/…/core/Notifier.kt` and `ReplyReceiver`: nothing deleted or hidden stays readable in a notification.
+- `android/…/ShareActivity.kt`: what other apps can hand to Mesh.

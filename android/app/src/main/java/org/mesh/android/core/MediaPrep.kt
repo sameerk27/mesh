@@ -32,6 +32,7 @@ import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -48,6 +49,8 @@ class PreparedMedia(
     val height: Int,
     val durationMs: Int,
     val thumbnail: ByteArray,
+    /** For files. Photos and videos go without: their names say when they were taken. */
+    val name: String? = null,
 )
 
 class MediaTooLargeException(msg: String) : Exception(msg)
@@ -81,8 +84,12 @@ object MediaPrep {
     const val FILE_CAP = 25L * 1024 * 1024
     private const val THUMB_SIDE = 160
     private const val THUMB_CAP = 8 * 1024
+    private const val PREVIEW_SIDE = 1024
+    private const val PHOTO_SIDE = 384
+    /** What the core takes (`MAX_PHOTO`). */
+    private const val PHOTO_CAP = 32 * 1024
 
-    private fun outDir(context: Context) = File(context.cacheDir, "outgoing").apply { mkdirs() }
+    internal fun outDir(context: Context) = File(context.cacheDir, "outgoing").apply { mkdirs() }
 
     /** Guess the kind from the content type the picker reports. */
     fun kindOf(context: Context, uri: Uri): MediaKind {
@@ -136,14 +143,15 @@ object MediaPrep {
         while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
         val decoded = cr.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
             ?: throw IllegalArgumentException("Can't read that image.")
-        val rotation = cr.openInputStream(uri).use { s -> s?.let { ExifInterface(it).rotationDegrees } ?: 0 }
-        return scaleAndRotate(decoded, maxSide, rotation)
+        val exif = cr.openInputStream(uri).use { s -> s?.let { ExifInterface(it) } }
+        return upright(decoded, maxSide, exif?.rotationDegrees ?: 0, exif?.isFlipped ?: false)
     }
 
-    private fun scaleAndRotate(b: Bitmap, maxSide: Int, rotation: Int): Bitmap {
+    /** Scaled down, mirrored if [flipped] (a photo of the front camera), then turned by [rotation]. */
+    private fun upright(b: Bitmap, maxSide: Int, rotation: Int, flipped: Boolean): Bitmap {
         val scale = (maxSide.toFloat() / max(b.width, b.height)).coerceAtMost(1f)
-        if (scale == 1f && rotation == 0) return b
-        val m = Matrix().apply { postScale(scale, scale); postRotate(rotation.toFloat()) }
+        if (scale == 1f && rotation == 0 && !flipped) return b
+        val m = Matrix().apply { postScale(if (flipped) -scale else scale, scale); postRotate(rotation.toFloat()) }
         return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true).also { if (it !== b) b.recycle() }
     }
 
@@ -289,7 +297,45 @@ object MediaPrep {
             }
         }
         val mime = cr.getType(uri) ?: "application/octet-stream"
-        return PreparedMedia(out, mime, 0, 0, 0, ByteArray(0))
+        return PreparedMedia(out, mime, 0, 0, 0, ByteArray(0), fileName(context, uri))
+    }
+
+    /** What the picked file is called, if its app says so. */
+    fun fileName(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+        }
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    /** Where the camera in Mesh puts a photo until it is prepared; nothing goes to the gallery. */
+    fun cameraFile(context: Context) = File(outDir(context), "camera-${UUID.randomUUID()}.jpg")
+
+    /** Done with [uri]: if it is a [cameraFile], delete it. Anything else belongs to the user. */
+    fun discard(context: Context, uri: Uri) {
+        val file = uri.takeIf { it.scheme == "file" }?.path?.let(::File) ?: return
+        if (file.parentFile == outDir(context) && file.name.startsWith("camera-")) file.delete()
+    }
+
+    /** A picture the user picked, small, to look at before sending. */
+    fun preview(context: Context, uri: Uri): Bitmap = decodeImage(context, uri, PREVIEW_SIDE)
+
+    /**
+     * A person's photo (PROTOCOL.md §5.6): the middle of the picture, square,
+     * and small enough to travel inside a message. Without metadata, like
+     * every picture.
+     */
+    suspend fun profilePhoto(context: Context, uri: Uri): ByteArray = withContext(Dispatchers.Default) {
+        val whole = decodeImage(context, uri, PHOTO_SIDE * 3)
+        val side = min(whole.width, whole.height)
+        val square = Bitmap.createBitmap(whole, (whole.width - side) / 2, (whole.height - side) / 2, side, side)
+        for (px in intArrayOf(PHOTO_SIDE, 256, 128)) {
+            val small = Bitmap.createScaledBitmap(square, px, px, true)
+            for (q in intArrayOf(80, 60, 40)) {
+                val bytes = ByteArrayOutputStream().also { small.compress(webp(), q, it) }.toByteArray()
+                if (bytes.size <= PHOTO_CAP) return@withContext bytes
+            }
+        }
+        throw IllegalArgumentException("Can't use that picture. Try another one.")
     }
 
     /** Remove prepared files left behind by a crash. */

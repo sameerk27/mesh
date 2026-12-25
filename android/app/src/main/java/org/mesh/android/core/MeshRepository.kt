@@ -3,8 +3,12 @@ package org.mesh.android.core
 import android.content.Context
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.EventListener
 import org.mesh.ffi.LocalNode
@@ -30,6 +35,7 @@ import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 import org.mesh.ffi.MyIdentity
+import org.mesh.ffi.OutgoingMedia
 import org.mesh.ffi.TransferStatus
 
 /** Bytes moved so far for one media message. */
@@ -55,6 +61,27 @@ class MeshRepository(context: Context) : EventListener {
 
     private val _me = MutableStateFlow<MyIdentity?>(null)
 
+    private val _drafts = MutableStateFlow<Map<Long, String>>(emptyMap())
+    /** Text typed and not sent, by chat key ([groupKey] for groups). */
+    val drafts: StateFlow<Map<Long, String>> = _drafts.asStateFlow()
+
+    private val _mutedContacts = MutableStateFlow<Set<Long>>(emptySet())
+    /** Contacts whose messages don't notify; a group carries its own flag. */
+    val mutedContacts: StateFlow<Set<Long>> = _mutedContacts.asStateFlow()
+
+    private val _pinned = MutableStateFlow<List<Long>>(emptyList())
+    /** Chats kept at the top of the list, by chat key; the last one pinned first. */
+    val pinned: StateFlow<List<Long>> = _pinned.asStateFlow()
+
+    private val _archived = MutableStateFlow<Set<Long>>(emptySet())
+    /** Chats put away, by chat key. */
+    val archived: StateFlow<Set<Long>> = _archived.asStateFlow()
+
+    private val _photos = MutableStateFlow<Map<Long, Int>>(emptyMap())
+    private val photoSeq = AtomicInteger()
+    /** Contacts who have a photo (0 is us), each with a number that is another one once the photo is. */
+    val photos: StateFlow<Map<Long, Int>> = _photos.asStateFlow()
+
     private val _uiVisible = MutableStateFlow(false)
     /** Some screen of the app is visible (set by [org.mesh.android.MeshApp]). */
     var uiVisible: Boolean
@@ -70,6 +97,9 @@ class MeshRepository(context: Context) : EventListener {
     /** Wake-up and notification settings (screens 13, 14). */
     val settings = AppSettings(context)
     val notifier = Notifier(context, settings)
+
+    /** Voice messages being recorded or not sent yet. */
+    val voice = VoiceRecorder(context)
 
     /** App lock (screen 14). */
     val lock = AppLock(context)
@@ -89,6 +119,12 @@ class MeshRepository(context: Context) : EventListener {
     }.also { c ->
         c.setTorDialing(settings.torDialing.value)
         _me.value = runCatching { c.me() }.getOrNull()
+        loadChatState(c)
+    }
+
+    init {
+        // Messages whose time was up while Mesh was closed.
+        notifier.chatsShown().forEach { followShown(it) }
     }
 
     val me: StateFlow<MyIdentity?> = _me.asStateFlow()
@@ -140,23 +176,137 @@ class MeshRepository(context: Context) : EventListener {
     val sendErrors: StateFlow<Map<Long, String>> = _sendErrors.asStateFlow()
 
     /**
-     * Prepare and send media for a chat (a contact, or [groupKey] for a
+     * Prepare and send [items] to a chat (a contact, or [groupKey] for a
      * group) in the app's scope, not the screen's: converting a video takes
      * a while, and leaving the chat must not cancel a send the user confirmed.
      */
-    fun sendMediaInBackground(chat: Long, uri: Uri, kind: MediaKind, original: Boolean) {
-        _preparing.update { it + (chat to kind) }
+    fun sendMediaInBackground(chat: Long, items: List<Pair<Uri, MediaKind>>, original: Boolean, replyTo: String?, caption: String?) {
+        _sendErrors.update { it - chat }
+        scope.launch {
+            items.forEachIndexed { i, (uri, kind) ->
+                // Only the first answers the message, or each would quote it.
+                // The caption goes under the last, so that it stands below them all.
+                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }, caption.takeIf { i == items.lastIndex }) {
+                    try {
+                        MediaPrep.prepare(app, uri, kind, original)
+                    } finally {
+                        MediaPrep.discard(app, uri)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Prepare one photo, video or file, and send it to each of [chats]; one
+     * that can't get it says so, and has the [caption] as its draft.
+     */
+    private suspend fun sendMediaTo(
+        chats: List<Long>,
+        kind: MediaKind,
+        replyTo: String?,
+        caption: String?,
+        prepare: suspend () -> PreparedMedia,
+    ) {
+        fun failed(chat: Long, e: Exception) {
+            Log.w(TAG, "media send failed", e)
+            if (caption != null) setDraft(chat, restoredDraft(caption, _drafts.value[chat].orEmpty()))
+            _sendErrors.update { it + (chat to e.userMessage()) }
+        }
+        _preparing.update { it + chats.associateWith { kind } }
+        try {
+            val p = prepare()
+            try {
+                for (chat in chats) {
+                    try {
+                        sendPrepared(chat, p, replyTo, caption)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed(chat, e)
+                    }
+                }
+            } finally {
+                p.file.delete()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            chats.forEach { failed(it, e) }
+        } finally {
+            _preparing.update { it - chats.toSet() }
+        }
+    }
+
+    private val _toSend = MutableStateFlow<ToSend?>(null)
+    /** Waits for the user to pick chats: the "Send to" screen is open for it, then [sendDone]. */
+    val toSend: StateFlow<ToSend?> = _toSend.asStateFlow()
+
+    fun pickChatsFor(item: ToSend) {
+        _toSend.value = item
+    }
+
+    fun sendDone() {
+        _toSend.value = null
+    }
+
+    /** Send [item] to each of [chats] (contacts, or [groupKey] for groups), in the app's scope. */
+    fun sendToChats(item: ToSend, chats: List<Long>) {
+        _sendErrors.update { it - chats.toSet() }
+        fun text(text: String) = chats.forEach { sendTextInBackground(it, text, null) {} }
+        when (item) {
+            is ToSend.Forward -> {
+                val media = item.message.media
+                if (media == null) text(item.message.text.orEmpty())
+                else scope.launch {
+                    val kind = when {
+                        media.mime.startsWith("image/") -> MediaKind.IMAGE
+                        media.mime.startsWith("video/") -> MediaKind.VIDEO
+                        else -> MediaKind.FILE
+                    }
+                    sendMediaTo(chats, kind, null, media.caption) { forwarded(item.message.id, media) }
+                }
+            }
+            is ToSend.Shared -> scope.launch {
+                // Words shared with one photo belong to it. Others go first:
+                // sending a text clears what the chat says went wrong.
+                val caption = item.text.takeIf { item.files.size == 1 }
+                if (caption == null) item.text?.let { text(it) }
+                for (uri in item.files) {
+                    val kind = withContext(Dispatchers.IO) { runCatching { MediaPrep.kindOf(app, uri) }.getOrDefault(MediaKind.FILE) }
+                    sendMediaTo(chats, kind, null, caption) { MediaPrep.prepare(app, uri, kind, original = false) }
+                }
+            }
+        }
+    }
+
+    /** A decrypted copy of a message's media, as it was: it is encrypted anew, with another key, for each chat. */
+    private suspend fun forwarded(id: String, media: org.mesh.ffi.MediaItem): PreparedMedia {
+        val file = File(MediaPrep.outDir(app), UUID.randomUUID().toString())
+        try {
+            io { exportMedia(id, file.absolutePath) }
+            val preview = if (media.hasThumbnail) io { thumbnail(id) } else ByteArray(0)
+            return PreparedMedia(file, media.mime, media.width.toInt(), media.height.toInt(), media.durationMs.toInt(), preview, media.fileName)
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
+    }
+
+    /** Send what was recorded for [chat], also in the app's scope. If that fails, it waits in the chat again. */
+    fun sendVoiceInBackground(chat: Long, replyTo: String?) {
+        val note = voice.take(chat) ?: return
         _sendErrors.update { it - chat }
         scope.launch {
             try {
-                if (chat < 0) sendGroupMedia(-chat, uri, kind, original) else sendMedia(chat, uri, kind, original)
+                sendPrepared(chat, PreparedMedia(note.file, VOICE_MIME, 0, 0, (note.durationMs ?: 0L).toInt(), ByteArray(0)), replyTo, null)
+                note.file.delete()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "media send failed", e)
+                Log.w(TAG, "voice send failed", e)
+                voice.giveBack(chat, note)
                 _sendErrors.update { it + (chat to e.userMessage()) }
-            } finally {
-                _preparing.update { it - chat }
             }
         }
     }
@@ -164,14 +314,16 @@ class MeshRepository(context: Context) : EventListener {
     /**
      * Send a text, also in the app's scope: while the core restarts this waits
      * for it, and leaving the chat meanwhile must not lose the message.
-     * [onFailed] gives the screen, if still there, its text back.
+     * If it fails the text is the chat's draft again, and [onFailed] gives it
+     * to the screen, if still there.
      */
-    fun sendTextInBackground(chat: Long, text: String, onFailed: () -> Unit) {
+    fun sendTextInBackground(chat: Long, text: String, replyTo: String?, onFailed: (String) -> Unit) {
         _sendErrors.update { it - chat }
+        typingTold = null // the message says so, and what follows is new
         scope.launch {
             try {
                 io {
-                    if (chat < 0) sendGroupText(-chat, text) else sendText(chat, text)
+                    if (chat < 0) sendGroupText(-chat, text, replyTo) else sendText(chat, text, replyTo)
                     Unit
                 }
                 refresh()
@@ -179,28 +331,234 @@ class MeshRepository(context: Context) : EventListener {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "text send failed", e)
-                onFailed()
+                val draft = restoredDraft(text, _drafts.value[chat].orEmpty())
+                setDraft(chat, draft)
+                onFailed(draft)
                 _sendErrors.update { it + (chat to e.userMessage()) }
             }
         }
     }
 
-    fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
+    /**
+     * Something the user changed in [chat], also in the app's scope. [done]
+     * gets what went wrong, or null; the chat says it too, in case the user
+     * left the screen that asked.
+     */
+    fun change(chat: Long, done: (String?) -> Unit, what: suspend MeshClient.() -> Unit) {
+        scope.launch(Dispatchers.Main.immediate) {
+            try {
+                io(what)
+                refresh()
+                done(null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "a change in a chat failed", e)
+                _sendErrors.update { it + (chat to e.userMessage()) }
+                done(e.userMessage())
+            }
+        }
+    }
 
     /**
-     * Prepare (§8.1) and send a picked photo, video or file. The prepared
-     * copy is deleted once the core has encrypted it into its store.
+     * The user answered on a chat's notification, or marked it read ([reply]
+     * null). [done] is called in time for a broadcast receiver, even if the
+     * work takes longer.
      */
-    suspend fun sendMedia(contact: Long, uri: Uri, kind: MediaKind, original: Boolean): MessageItem {
-        val p = MediaPrep.prepare(app, uri, kind, original)
-        try {
-            return client.sendMedia(
-                contact, p.file.absolutePath, p.mime,
-                p.width.toUInt(), p.height.toUInt(), p.durationMs.toUInt(), p.thumbnail,
-            ).also { refresh() }
-        } finally {
-            p.file.delete()
+    fun fromNotification(chat: Long, reply: String?, done: () -> Unit) {
+        val work = scope.launch {
+            val name = runCatching { io { if (chat < 0) group(-chat).name else contact(chat).displayName } }.getOrDefault("Mesh")
+            try {
+                // It may have been turned on since the notification was shown.
+                check(!lock.enabled.value) { "Open Mesh to answer: the app lock is on" }
+                if (reply != null) {
+                    io { if (chat < 0) sendGroupText(-chat, reply, null) else sendText(chat, reply, null) }
+                    notifier.replied(chat, name, reply)
+                } else {
+                    notifier.clear(chat)
+                }
+                runCatching { io { if (chat < 0) markGroupRead(-chat) else markRead(chat) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "could not answer from the notification", e)
+                if (reply != null) {
+                    setDraft(chat, restoredDraft(reply, _drafts.value[chat].orEmpty()))
+                    _sendErrors.update { it + (chat to e.userMessage()) }
+                    notifier.notSent(chat, name)
+                }
+            }
+            refresh()
+            Wake.now(app) // the app may be closed: connect, so that it goes out
         }
+        scope.launch {
+            withTimeoutOrNull(RECEIVER_MS) { work.join() }
+            done()
+        }
+    }
+
+    private fun loadChatState(c: MeshClient) {
+        runCatching { c.drafts().associate { it.chat to it.text } }
+            .onSuccess { _drafts.value = it }.onFailure { Log.w(TAG, "could not load drafts", it) }
+        runCatching { c.mutedContacts().toSet() }
+            .onSuccess { _mutedContacts.value = it }.onFailure { Log.w(TAG, "could not load mutes", it) }
+        loadPlaces(c)
+        loadPhotos(c)
+    }
+
+    private fun loadPlaces(c: MeshClient) {
+        runCatching { c.pinnedChats() to c.archivedChats().toSet() }.onSuccess { (pinned, archived) ->
+            _pinned.value = pinned
+            _archived.value = archived
+        }.onFailure { Log.w(TAG, "could not load pinned and archived chats", it) }
+    }
+
+    suspend fun pinChat(chat: Long, on: Boolean): Unit = io {
+        setPinned(chat, on)
+        loadPlaces(this)
+    }
+
+    suspend fun archiveChat(chat: Long, on: Boolean): Unit = io {
+        setArchived(chat, on)
+        loadPlaces(this)
+    }
+
+    /** A new message in an archived chat brings the chat back, unless it is muted. */
+    private fun bringBack(chat: Long, muted: Boolean) {
+        if (muted || chat !in _archived.value) return
+        scope.launch { runCatching { archiveChat(chat, false) }.onFailure { Log.w(TAG, "could not take a chat out of the archive", it) } }
+    }
+
+    /** See who has a photo now; [changed] may have another one than before. */
+    private fun loadPhotos(c: MeshClient, changed: Long? = null) {
+        runCatching { c.withPhoto() }.onSuccess { ids ->
+            _photos.update { old -> ids.associateWith { id -> old[id].takeIf { id != changed } ?: photoSeq.incrementAndGet() } }
+        }.onFailure { Log.w(TAG, "could not load who has a photo", it) }
+    }
+
+    /** Someone became a contact: the photo they sent may show now. */
+    suspend fun contactAccepted(): Unit = io { loadPhotos(this) }
+
+    /** Our photo, from [MediaPrep.profilePhoto]; null takes it away. Our contacts get it. */
+    suspend fun changePhoto(photo: ByteArray?): Unit = io {
+        setMyPhoto(photo)
+        loadPhotos(this, changed = 0L)
+    }
+
+    private val draftWrites = ConcurrentHashMap<Long, Job>()
+
+    /**
+     * Keep what's typed in a chat, into the encrypted store once typing
+     * pauses. In the app's scope: leaving the chat right away must not lose it.
+     */
+    fun setDraft(chat: Long, text: String) {
+        _drafts.update { if (text.isBlank()) it - chat else it + (chat to text) }
+        val write = scope.launch {
+            delay(DRAFT_SAVE_MS)
+            try {
+                io { this.setDraft(chat, _drafts.value[chat].orEmpty()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "draft not saved", e)
+            }
+        }
+        draftWrites.put(chat, write)?.cancel()
+    }
+
+    /** The core deleted this chat, and its draft with it. */
+    fun chatDeleted(chat: Long) {
+        draftWrites.remove(chat)?.cancel()
+        _drafts.update { it - chat }
+        voice.discard(chat)
+        notifier.clear(chat)
+    }
+
+    /** The core removed this contact and everything it kept about them. */
+    fun contactRemoved(contact: Long) {
+        chatDeleted(contact)
+        _mutedContacts.update { it - contact }
+        _pinned.update { it - contact }
+        _archived.update { it - contact }
+        _photos.update { it - contact }
+        settings.forgetContact(contact)
+    }
+
+    suspend fun muteContact(contact: Long, muted: Boolean) {
+        io { setContactMuted(contact, muted) }
+        _mutedContacts.update { if (muted) it + contact else it - contact }
+    }
+
+    private fun PreparedMedia.outgoing(replyTo: String?, caption: String?) = OutgoingMedia(
+        path = file.absolutePath,
+        mime = mime,
+        width = width.toUInt(),
+        height = height.toUInt(),
+        durationMs = durationMs.toUInt(),
+        thumbnail = thumbnail,
+        fileName = name,
+        replyTo = replyTo,
+        caption = caption,
+    )
+
+    private val _typing = MutableStateFlow<Set<Long>>(emptySet())
+    /** Contacts who are typing to us right now. */
+    val typing: StateFlow<Set<Long>> = _typing.asStateFlow()
+    private val typingEnds = ConcurrentHashMap<Long, Job>()
+
+    override fun onTyping(contact: Long, active: Boolean) = guard("onTyping") {
+        // They say it again while they go on; nothing says so when they vanish.
+        val end = if (active) scope.launch { delay(TYPING_SHOWN_MS); _typing.update { it - contact } } else null
+        (if (end != null) typingEnds.put(contact, end) else typingEnds.remove(contact))?.cancel()
+        _typing.update { if (active) it + contact else it - contact }
+    }
+
+    /** A message was edited, deleted, reacted to or disappeared, or the chat's timer was set. */
+    override fun onChatChanged(contact: Long, group: Long?, message: String?) = guard("onChatChanged") {
+        val chat = if (group != null) groupKey(group) else contact
+        followShown(chat, message)
+        refresh()
+    }
+
+    /** What a chat's notification still shows must not outlive the message, or say something else than it. */
+    private fun followShown(chat: Long, only: String? = null) {
+        val shown = notifier.shownIn(chat).filter { only == null || it == only }
+        if (shown.isNotEmpty()) scope.launch {
+            for (id in shown) {
+                val now = runCatching { io { message(id) } }
+                when {
+                    now.exceptionOrNull() is MeshException.NotFound || now.getOrNull()?.isDeleted == true -> notifier.gone(chat, id)
+                    now.getOrNull()?.edited == true -> now.getOrNull()?.let { notifier.edited(chat, id, notificationLine(it)) }
+                }
+            }
+        }
+    }
+
+    /** Whom we last told that we're typing, and when. */
+    @Volatile private var typingTold: Pair<Long, Long>? = null
+
+    /**
+     * The user changed the text for [contact]: tell them we're typing, at
+     * most every [TYPING_REPEAT_MS]. The core leaves it unless we're
+     * connected to their phone and the user allows it.
+     */
+    fun typed(contact: Long, text: String) {
+        val now = SystemClock.elapsedRealtime()
+        val told = typingTold?.takeIf { (to, at) -> to == contact && now - at < TYPING_SHOWN_MS }
+        val active = text.isNotBlank()
+        if (active && told != null && now - told.second < TYPING_REPEAT_MS) return
+        if (!active && told == null) return // they don't think we are
+        typingTold = if (active) contact to now else null
+        scope.launch(Dispatchers.IO) { runCatching { client.sendTyping(contact, active) } }
+    }
+
+    fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
+
+    /** Returns once the core has encrypted [p] into its store; its file can go then. */
+    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?, caption: String?) {
+        val media = p.outgoing(replyTo, caption)
+        io { if (chat < 0) sendGroupMedia(-chat, media) else sendMedia(chat, media) }
+        refresh()
     }
 
     /** Download whatever the user's rules allow on the current network. */
@@ -315,7 +673,7 @@ class MeshRepository(context: Context) : EventListener {
      * Write an encrypted backup (screen 14) to a file the user picked. The
      * core writes into the app cache first; the copy is deleted afterwards.
      */
-    suspend fun exportBackup(dest: Uri, passphrase: String, media: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun exportBackup(dest: Uri, passphrase: String, media: Boolean): Unit = withContext(Dispatchers.IO) {
         val tmp = File(app.cacheDir, "backup-${System.nanoTime()}.meshbackup")
         try {
             client.exportBackup(tmp.absolutePath, passphrase, media)
@@ -326,6 +684,9 @@ class MeshRepository(context: Context) : EventListener {
         }
     }
 
+    /** Backups by themselves, if the user turned them on. */
+    val autoBackup = AutoBackup(app, notifier, scope) { dest, passphrase, media -> exportBackup(dest, passphrase, media) }
+
     /** Restore a backup on a fresh install (screen 1), then go online as that identity. */
     suspend fun restoreBackup(src: Uri, passphrase: String): MyIdentity = withContext(Dispatchers.IO) {
         val tmp = File(app.cacheDir, "restore-${System.nanoTime()}.meshbackup")
@@ -334,6 +695,7 @@ class MeshRepository(context: Context) : EventListener {
             input.use { i -> tmp.outputStream().use { i.copyTo(it) } }
             val me = client.restoreBackup(tmp.absolutePath, passphrase)
             _me.value = me
+            loadChatState(client)
             Wake.schedulePeriodic(app)
             Push.refresh(app) // this phone's own endpoint, if push is set up
             refresh()
@@ -575,36 +937,26 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onMessage(message: MessageItem) = guard("onMessage") {
         if (message.media != null) scope.launch(Dispatchers.IO) { autoDownload(listOf(message)) }
+        if (message.group == null && !message.outgoing) onTyping(message.contact, false)
+        // Groups share the per-chat notifications under a negative key.
         val group = message.group
-        if (group != null) {
-            // Groups share the per-chat notifications under a negative key.
-            val key = groupKey(group)
-            if (!message.outgoing && !message.isSystem && !(uiVisible && openChat == key)) {
-                val g = runCatching { client.group(group) }.getOrNull()
-                if (g != null && !g.muted) {
-                    val who = message.senderName ?: "Someone"
-                    notifier.message(key, g.name, "$who: ${preview(message)}")
-                }
+        val chat = if (group != null) groupKey(group) else message.contact
+        // Deleted: that it was got here before the message did.
+        val news = !message.outgoing && !message.isSystem && !message.isDeleted
+        if (news && (chat in _archived.value || !(uiVisible && openChat == chat))) {
+            val g = group?.let { runCatching { client.group(it) }.getOrNull() }
+            val muted = if (group != null) g?.muted ?: true else message.contact in _mutedContacts.value
+            bringBack(chat, muted)
+            if (!muted && !(uiVisible && openChat == chat)) {
+                val name = g?.name ?: runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
+                notifier.message(chat, name, notificationLine(message), canReply = !lock.enabled.value, id = message.id)
             }
-        } else if (!message.outgoing && !(uiVisible && openChat == message.contact)) {
-            val name = runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
-            notifier.message(message.contact, name, preview(message))
         }
         refresh()
     }
 
-    /** Like [sendMedia], to everyone in a group. */
-    suspend fun sendGroupMedia(group: Long, uri: Uri, kind: MediaKind, original: Boolean): MessageItem {
-        val p = MediaPrep.prepare(app, uri, kind, original)
-        try {
-            return client.sendGroupMedia(
-                group, p.file.absolutePath, p.mime,
-                p.width.toUInt(), p.height.toUInt(), p.durationMs.toUInt(), p.thumbnail,
-            ).also { refresh() }
-        } finally {
-            p.file.delete()
-        }
-    }
+    private fun notificationLine(m: MessageItem): String =
+        if (m.group == null) messagePreview(m) else "${m.senderName ?: "Someone"}: ${messagePreview(m)}"
 
     override fun onGroupInvite(group: Long, name: String, invitedBy: Long) = guard("onGroupInvite") {
         val who = runCatching { client.contact(invitedBy).displayName }.getOrDefault("A contact")
@@ -614,17 +966,10 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onGroupChanged(group: Long) = guard("onGroupChanged") { refresh() }
 
-    /** A contact's new card: their name or keys changed. */
-    override fun onContactChanged(contact: Long) = guard("onContactChanged") { refresh() }
-
-    private fun preview(m: MessageItem): String {
-        m.text?.let { return it }
-        val mime = m.media?.mime.orEmpty()
-        return when {
-            mime.startsWith("image/") -> "Photo"
-            mime.startsWith("video/") -> "Video"
-            else -> "File"
-        }
+    /** A contact's new card or photo: their name, keys or looks changed. */
+    override fun onContactChanged(contact: Long) = guard("onContactChanged") {
+        scope.launch(Dispatchers.IO) { loadPhotos(client, changed = contact) }
+        refresh()
     }
 
     override fun onTransferProgress(id: String, contact: Long, done: ULong, total: ULong) = guard("onTransferProgress") {
@@ -648,6 +993,7 @@ class MeshRepository(context: Context) : EventListener {
 
     override fun onResync() = guard("onResync") {
         _me.value = runCatching { client.me() }.getOrNull()
+        notifier.chatsShown().forEach { followShown(it) }
         refresh()
     }
 
@@ -661,11 +1007,18 @@ class MeshRepository(context: Context) : EventListener {
          */
         private fun sweepPlaintext(context: Context) {
             File(context.cacheDir, "media").listFiles()?.forEach { it.delete() }
-            context.cacheDir.listFiles { f -> f.name.endsWith(".meshbackup") }?.forEach { it.delete() }
+            // The core puts its own next to them, with a longer name.
+            context.cacheDir.listFiles { f -> ".meshbackup" in f.name }?.forEach { it.delete() }
         }
 
         private const val TAG = "Mesh"
+        private const val DRAFT_SAVE_MS = 500L
+        private const val TYPING_REPEAT_MS = 4_000L
+        /** Longer than the repeat, for a slow connection. */
+        private const val TYPING_SHOWN_MS = 8_000L
         private const val STARTING_WAIT_MS = 15_000L
+        /** Android gives a receiver 10 seconds. */
+        private const val RECEIVER_MS = 8_000L
         private const val START_RETRY_MIN_MS = 5_000L
         private const val START_RETRY_MAX_MS = 5 * 60_000L
     }
@@ -676,6 +1029,23 @@ class MeshRepository(context: Context) : EventListener {
  * [MeshRepository.pendingChat]: contacts are positive ids, groups negative.
  */
 fun groupKey(group: Long): Long = -group
+
+/** A message in one line: its text, or what kind of media it is. */
+fun messagePreview(m: MessageItem): String {
+    if (m.isDeleted) return if (m.outgoing) "You deleted this message" else "This message was deleted"
+    m.text?.let { return it }
+    val mime = m.media?.mime.orEmpty()
+    val kind = when {
+        mime.startsWith("image/") -> "Photo"
+        mime.startsWith("video/") -> "Video"
+        m.media?.isVoice == true -> "Voice message"
+        else -> m.media?.fileName ?: "File"
+    }
+    return m.media?.caption?.let { "$kind: $it" } ?: kind
+}
+
+/** The input after [failed] couldn't be sent: keep what was [typed] meanwhile, too. */
+internal fun restoredDraft(failed: String, typed: String): String = if (typed.isBlank()) failed else "$failed\n$typed"
 
 /** The core is between sessions (see `STARTING` in mesh-ffi): retry shortly. */
 fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is starting")

@@ -43,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -463,7 +464,8 @@ fun HelperOfferDialog(repo: MeshRepository) {
     LaunchedEffect(me) {
         if (me != null && !repo.settings.helperOffered && repo.settings.nodeRole.value == NodeRole.OFF) show = true
     }
-    if (!show) return
+    val locked by repo.lock.locked.collectAsState()
+    if (!show || locked) return // a dialog that comes now would lie above the lock
     fun done() {
         repo.settings.helperOffered = true
         show = false
@@ -511,7 +513,7 @@ fun HelperSettings(repo: MeshRepository) {
         Switch(
             checked = on,
             onCheckedChange = { if (it) turnOn() else repo.setHelper(false) },
-            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
         )
     }
     if (on) {
@@ -528,7 +530,7 @@ fun HelperSettings(repo: MeshRepository) {
             Switch(
                 checked = mobileData,
                 onCheckedChange = { repo.setHelperMobileData(it) },
-                colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+                colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
             )
         }
         if (hasTor) {
@@ -545,7 +547,7 @@ fun HelperSettings(repo: MeshRepository) {
                 Switch(
                     checked = tor,
                     onCheckedChange = { repo.setHelperTor(it) },
-                    colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+                    colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
                 )
             }
         }
@@ -625,7 +627,7 @@ fun PairedNodeDialog(repo: MeshRepository, node: NodeStatus, onClose: () -> Unit
                                 checked = i.scope == NodeScope.OPEN, enabled = !busy,
                                 // Opening it exposes your home address to strangers: ask first.
                                 onCheckedChange = { open -> if (open) confirmOpen = true else setScope(i, false) },
-                                colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+                                colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
                             )
                         }
                     }

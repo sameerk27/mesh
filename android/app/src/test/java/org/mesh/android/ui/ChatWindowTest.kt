@@ -36,7 +36,7 @@ class ChatWindowTest {
             return all.subList(start, all.size).takeLast(limit)
         }
 
-        fun window() = ChatWindow(loadPage = { b, l -> page(b, l) }, loadFrom = { f, l -> from(f, l) })
+        fun window(start: String? = null) = ChatWindow(loadPage = { b, l -> page(b, l) }, loadFrom = { f, l -> from(f, l) }, start = start)
     }
 
     private fun ids(w: ChatWindow) = w.messages.map { it.sentAtMs.toInt() }
@@ -101,6 +101,44 @@ class ChatWindowTest {
     }
 
     @Test
+    fun aChatOpenedAgainGoesAsFarBackAsBefore() = runTest {
+        val store = Store(180)
+        val w = store.window(start = message(60).id)
+        w.reload()
+        assertEquals((60 until 180).toList(), ids(w))
+        assertTrue("there may be older ones", w.hasOlder)
+        w.loadOlder()
+        assertEquals((10 until 180).toList(), ids(w))
+
+        val gone = store.window(start = message(999).id)
+        gone.reload()
+        assertEquals("deleted meanwhile: the newest page", (130 until 180).toList(), ids(gone))
+    }
+
+    @Test
+    fun aQuotedMessageIsLoadedIfTheChatHasIt() = runTest {
+        val store = Store(180)
+        val w = store.window()
+        w.reload()
+        assertTrue(w.loadUntil(message(100).id))
+        assertEquals("only as far as needed", (80 until 180).toList(), ids(w))
+        val calls = store.pageCalls
+        assertTrue(w.loadUntil(message(150).id))
+        assertEquals("already held", calls, store.pageCalls)
+        assertFalse(w.loadUntil(message(999).id))
+        assertEquals((0 until 180).toList(), ids(w))
+    }
+
+    @Test
+    fun aFailedLoadEndsTheSearch() = runTest {
+        val store = Store(180)
+        val w = store.window()
+        w.reload()
+        store.fail = true
+        assertFalse(w.loadUntil(message(1).id))
+    }
+
+    @Test
     fun aFailedLoadKeepsWhatIsShown() = runTest {
         val store = Store(60)
         val w = store.window()
@@ -125,6 +163,7 @@ class ChatWindowTest {
             isSystem = false,
             isMedia = false,
             media = null,
+            replyTo = null,
             sentAtMs = n.toULong(),
             receivedAtMs = null,
             status = MessageStatus.DELIVERED,

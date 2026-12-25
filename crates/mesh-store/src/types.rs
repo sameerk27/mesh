@@ -47,8 +47,10 @@ int_enum!(
     MessageKind {
         Text = 1,
         Media = 2,
-        /// A group system line ("Alice added Bob"), UTF-8 text made here.
+        /// A system line ("Alice added Bob"), UTF-8 text made here.
         System = 3,
+        /// Its author deleted it for everyone (§5.6); the body is empty.
+        Deleted = 4,
     }
 );
 
@@ -207,6 +209,29 @@ pub struct MessageRow {
     pub status: DeliveryStatus,
     /// Set for messages in a group conversation (§5.5).
     pub group: Option<GroupRef>,
+    /// When its author last changed what it says (§5.6).
+    pub edited_at_ms: Option<u64>,
+    /// When it disappears from this phone (§5.6).
+    pub expires_at_ms: Option<u64>,
+}
+
+/// One person's reaction to a message; `contact` is [`crate::US`] for ours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionRow {
+    pub contact: ContactId,
+    pub emoji: String,
+}
+
+/// A change to a message that isn't here (yet), see [`crate::Db::hold_change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldChange {
+    pub message_id: MessageId,
+    /// Who made it.
+    pub contact: ContactId,
+    pub group: Option<GroupRef>,
+    pub sent_at_ms: u64,
+    /// Serialized `Payload`.
+    pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +403,7 @@ mod tests {
         for s in [ContactState::Request, ContactState::Accepted, ContactState::Blocked] {
             assert_eq!(ContactState::from_code(s.code()), Some(s));
         }
-        for k in [MessageKind::Text, MessageKind::Media] {
+        for k in [MessageKind::Text, MessageKind::Media, MessageKind::System, MessageKind::Deleted] {
             assert_eq!(MessageKind::from_code(k.code()), Some(k));
         }
         for k in [ReceiptKind::Delivered, ReceiptKind::Read] {

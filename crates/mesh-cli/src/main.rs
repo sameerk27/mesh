@@ -253,6 +253,7 @@ fn print_event(core: &MeshCore, ev: &Event) {
                 println!("[{}] <{}, {}> downloading…", contact_name(core, m.contact), x.mime, mb(x.plaintext_size));
             }
             MessageBody::System(t) => println!("* {t}"),
+            MessageBody::Deleted => {}
         },
         Event::Transfer { done, total, .. } => {
             let pct = if *total == 0 { 100 } else { done * 100 / total };

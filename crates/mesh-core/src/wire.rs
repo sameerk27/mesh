@@ -22,7 +22,7 @@ use mesh_net::{Multiaddr, NetHandle, PeerId, is_onion, is_relayed, peer_id_from_
 use mesh_proto::{Envelope, Locator, MailboxRef, MailboxRequest, MbxDeposit, MbxStatus, Message, availability, mailbox_request};
 use tokio::time::timeout;
 
-use crate::transport::{BoxFuture, Delivery, Route, Transport, TransportError};
+use crate::transport::{BoxFuture, Delivery, Route, SealFn, Transport, TransportError};
 
 /// How an envelope actually travelled; finer than [`Delivery`], for the CLI
 /// and tests (BUILD_PLAN P3 checks the first paths). Best first.
@@ -238,6 +238,18 @@ impl Transport for NetTransport {
             let (delivery, path) = s.deliver(route, envelope).await?;
             s.paths.lock().expect("paths lock").insert(ik, path);
             Ok(delivery)
+        })
+    }
+
+    fn send_live(&self, route: Route, seal: SealFn) -> BoxFuture<bool> {
+        let s = self.shared.clone();
+        Box::pin(async move {
+            let Ok(peer) = peer_id_from_device_key(&route.device_key) else { return false };
+            if s.policy.force_mailbox || s.connected(peer).await.is_none() {
+                return false;
+            }
+            let Some(envelope) = seal().and_then(|b| Envelope::decode(b.as_slice()).ok()) else { return false };
+            s.send_msg(peer, &envelope).await.is_some()
         })
     }
 }

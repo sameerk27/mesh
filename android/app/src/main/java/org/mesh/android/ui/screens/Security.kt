@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -51,20 +52,62 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
+import android.view.WindowManager
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.view.WindowCompat
 import java.util.Locale
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
 import org.mesh.android.ui.LocalConfirmUser
 import org.mesh.android.core.AppLock
+import org.mesh.android.core.BackupEvery
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.userMessage
+import org.mesh.android.ui.attempt
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.components.timeLabel
 import org.mesh.android.ui.theme.Mesh
 
-/** Covers the app until the user unlocks (P7, screen 14). */
+/**
+ * The lock, over everything. A dialog that was left open has a window of its
+ * own above the app's, where it could still be read and used, so the lock
+ * gets one above that.
+ */
 @Composable
-fun LockScreen(onUnlock: () -> Unit) {
+fun LockCover(onUnlock: () -> Unit) {
+    // Covers the app's own window at once; the dialog may come a moment later.
+    Box(Modifier.fillMaxSize().background(Mesh.Ground))
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            dismissOnBackPress = false, dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn,
+            usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+        ),
+    ) {
+        val view = LocalView.current
+        val light = !Mesh.dark
+        SideEffect {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+            window.setDimAmount(1f) // nothing shows through where it may not reach, such as beside a notch
+            WindowCompat.getInsetsController(window, view).run {
+                isAppearanceLightStatusBars = light
+                isAppearanceLightNavigationBars = light
+            }
+        }
+        LockScreen(onUnlock)
+    }
+}
+
+/** What stands in the app's place until the user unlocks (P7, screen 14). */
+@Composable
+private fun LockScreen(onUnlock: () -> Unit) {
     // Ask once on appearing; the button asks again after a cancel.
     LaunchedEffect(Unit) { onUnlock() }
     BackHandler { /* stay locked */ }
@@ -114,7 +157,7 @@ fun AppLockSettings(repo: MeshRepository) {
                     repo.lock.setEnabled(true)
                 }
             },
-            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Mesh.Surface),
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
         )
     }
     if (on) {
@@ -218,6 +261,116 @@ fun BackupSettings(repo: MeshRepository) {
     }
 }
 
+/** Screen 14: backups by themselves, to a folder the user picks. */
+@Composable
+fun AutoBackupSettings(repo: MeshRepository) {
+    val auto = repo.autoBackup
+    val state by auto.state.collectAsState()
+    val running by auto.running.collectAsState()
+    val confirm = LocalConfirmUser.current
+    val scope = rememberCoroutineScope()
+    var problem by remember { mutableStateOf<String?>(null) }
+    // Picked, and waiting for a passphrase. Saved: Android may end the app while the picker is open.
+    var picked by rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (runCatching { auto.keepAccess(uri) }.isFailure) {
+            problem = "Mesh can't keep writing to that folder. Choose another one."
+            return@rememberLauncherForActivityResult
+        }
+        problem = null
+        if (auto.state.value == null) picked = uri else auto.move(uri)
+    }
+    fun choose() {
+        repo.lock.leavingOnPurpose()
+        pick.launch(null)
+    }
+
+    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Back up automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Muted(
+                "Writes the same encrypted file to a folder you choose, and keeps the last three. In case you lose " +
+                    "this phone, choose an SD card, or a folder that another app copies elsewhere.",
+            )
+            problem?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
+        }
+        Switch(
+            checked = state != null,
+            onCheckedChange = { on ->
+                problem = null
+                // As for a single backup: it holds the identity and every message (A10).
+                if (on) confirm("Back up your identity and messages automatically") { choose() } else auto.turnOff()
+            },
+            colors = SwitchDefaults.colors(checkedTrackColor = Mesh.Teal, checkedThumbColor = Color.White),
+        )
+    }
+    state?.let { s ->
+        HorizontalDivider(color = Mesh.LineSoft)
+        var open by remember { mutableStateOf(false) }
+        Box {
+            Row(
+                Modifier.fillMaxWidth().clickable { open = true }.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("How often", fontSize = 15.sp, modifier = Modifier.weight(1f))
+                Text(label(s.every), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Mesh.TealDark)
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                BackupEvery.entries.forEach { e ->
+                    DropdownMenuItem(text = { Text(label(e)) }, onClick = { open = false; auto.setEvery(e) })
+                }
+            }
+        }
+        HorizontalDivider(color = Mesh.LineSoft)
+        Row(
+            Modifier.fillMaxWidth().clickable(onClickLabel = "Change folder") { choose() }.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(folderName(s.folder), fontSize = 15.sp)
+                Text(
+                    when {
+                        running -> "Backing up…"
+                        s.lastMs > 0 -> "Last backup: ${timeLabel(s.lastMs)}"
+                        else -> "No backup yet. The first one waits for enough battery."
+                    } + if (s.media) " With photos and videos." else "",
+                    fontSize = 13.sp, color = Mesh.Muted,
+                )
+                s.error?.let { Text("The last try failed: $it", fontSize = 13.sp, color = Mesh.Red, lineHeight = 18.sp) }
+            }
+            Text("Change", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Mesh.TealDark)
+        }
+    }
+    picked?.let { uri ->
+        PassphraseDialog(
+            title = "Backup passphrase",
+            confirm = true,
+            offerMedia = true,
+            onDismiss = {
+                picked = null
+                auto.giveUpAccess(uri)
+            },
+            onDone = { pass, media ->
+                picked = null
+                scope.launch { attempt { auto.turnOn(uri, pass, media) }.onFailure { problem = it.userMessage() } }
+            },
+            note = "Mesh keeps it on this phone to make the backups. You need it to restore one, " +
+                "and there is no way to recover a forgotten passphrase.",
+        )
+    }
+}
+
+private fun label(every: BackupEvery) = when (every) {
+    BackupEvery.DAY -> "Every day"
+    BackupEvery.WEEK -> "Every week"
+}
+
+/** "primary:Documents/Mesh" is what Android calls the folder Documents/Mesh. */
+private fun folderName(folder: android.net.Uri): String =
+    folder.lastPathSegment?.substringAfter(':')?.takeIf { it.isNotEmpty() } ?: "The chosen folder"
+
 /** Screen 1: "Restore from backup". */
 @Composable
 fun RestoreFromBackup(repo: MeshRepository, onRestored: () -> Unit) {
@@ -270,6 +423,7 @@ private fun PassphraseDialog(
     offerMedia: Boolean,
     onDismiss: () -> Unit,
     onDone: (String, Boolean) -> Unit,
+    note: String = "There is no way to recover a forgotten passphrase.",
 ) {
     var pass by remember { mutableStateOf("") }
     var again by remember { mutableStateOf("") }
@@ -286,7 +440,7 @@ private fun PassphraseDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (confirm) {
-                    Muted("There is no way to recover a forgotten passphrase.")
+                    Muted(note)
                 }
                 PassField(pass, { pass = it }, "Passphrase")
                 if (confirm) PassField(again, { again = it }, "Passphrase again")

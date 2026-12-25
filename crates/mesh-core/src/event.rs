@@ -10,9 +10,21 @@ use crate::{CoreError, Result};
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageBody {
     Text(String),
-    Media(MediaManifest),
-    /// A group system line made on this device ("Alice added Bob", §5.5.4 step 8).
+    Media(Box<MediaManifest>),
+    /// A system line made on this device ("Alice added Bob", §5.5.4 step 8).
     System(String),
+    /// Its author deleted it for everyone (§5.6).
+    Deleted,
+}
+
+/// One person's reaction to a message (§5.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionView {
+    /// 0 for ours.
+    pub contact: ContactId,
+    /// Their name; empty for ours.
+    pub name: String,
+    pub emoji: String,
 }
 
 /// Where a media message's bytes are (§8.3).
@@ -51,6 +63,12 @@ pub struct MessageView {
     pub status: DeliveryStatus,
     /// Transfer state, for media messages.
     pub media: Option<MediaStatus>,
+    /// Its author changed what it says after sending it (§5.6).
+    pub edited: bool,
+    /// Oldest first.
+    pub reactions: Vec<ReactionView>,
+    /// When it disappears from this phone (§5.6).
+    pub expires_at_ms: Option<u64>,
 }
 
 impl TryFrom<MessageRow> for MessageView {
@@ -61,10 +79,11 @@ impl TryFrom<MessageRow> for MessageView {
             MessageKind::Text => MessageBody::Text(
                 String::from_utf8(m.body).map_err(|_| CoreError::Rejected("stored text is not UTF-8"))?,
             ),
-            MessageKind::Media => MessageBody::Media(MediaManifest::decode(m.body.as_slice())?),
+            MessageKind::Media => MessageBody::Media(Box::new(MediaManifest::decode(m.body.as_slice())?)),
             MessageKind::System => MessageBody::System(
                 String::from_utf8(m.body).map_err(|_| CoreError::Rejected("stored text is not UTF-8"))?,
             ),
+            MessageKind::Deleted => MessageBody::Deleted,
         };
         Ok(Self {
             id: m.id,
@@ -78,6 +97,9 @@ impl TryFrom<MessageRow> for MessageView {
             received_at_ms: m.received_at_ms,
             status: m.status,
             media: None,
+            edited: m.edited_at_ms.is_some(),
+            reactions: Vec::new(),
+            expires_at_ms: m.expires_at_ms,
         })
     }
 }
@@ -109,4 +131,13 @@ pub enum Event {
     /// A contact sent a newer card (a new name, mailbox or device key):
     /// re-read it, and update phone-node allowlists (they list device keys).
     ContactChanged { contact: ContactId },
+    /// Something in a chat other than a new message changed: a message was
+    /// edited, deleted, reacted to or disappeared, or the timer was set.
+    /// Re-read the chat. `contact` is 0 for a group; `message` is the one it
+    /// was about, if it was about one.
+    ChatChanged { contact: ContactId, group: Option<GroupRef>, message: Option<MessageId> },
+    /// A contact is typing to us, or stopped. Nothing says so when their
+    /// connection drops, so forget it after a few seconds, and when a message
+    /// from them arrives.
+    Typing { contact: ContactId, active: bool },
 }

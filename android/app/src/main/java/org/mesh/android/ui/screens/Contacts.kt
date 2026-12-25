@@ -1,5 +1,6 @@
 package org.mesh.android.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,6 +34,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,13 +48,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.messagePreview
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
@@ -59,6 +65,7 @@ import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.components.rememberPhoto
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
@@ -88,13 +95,13 @@ fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Box(Modifier.size(36.dp).background(Mesh.AmberBadge, CircleShape), contentAlignment = Alignment.Center) {
-                        Text(r.displayName.take(1).uppercase(), color = Color(0xFF6A3605), fontWeight = FontWeight.Bold)
+                        Text(r.displayName.take(1).uppercase(), color = Mesh.AmberInk, fontWeight = FontWeight.Bold)
                     }
                     Column(Modifier.weight(1f)) {
-                        Text("Contact request", color = Color(0xFF6A3605), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                        Text("${r.displayName} · added you", color = Color(0xFF6A3605), fontSize = 13.sp)
+                        Text("Contact request", color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text("${r.displayName} · added you", color = Mesh.AmberInk, fontSize = 13.sp)
                     }
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Color(0xFF6A3605))
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Mesh.AmberInk)
                 }
             }
             if (contacts != null && all.isEmpty()) item {
@@ -109,7 +116,7 @@ fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
                         textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
-                        "Add a contact", color = Mesh.Teal, fontWeight = FontWeight.SemiBold,
+                        "Add a contact", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { nav.navigate(Routes.ADD) }.padding(12.dp),
                     )
                 }
@@ -207,10 +214,10 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 Text("THEIR FIRST MESSAGE", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp)
                 when {
                     first == null -> Text("No message yet.", fontSize = 15.sp, color = Mesh.Muted)
-                    reveal -> Text(first.text ?: "Photo or video", fontSize = 15.sp, color = Mesh.Ink)
+                    reveal -> Text(messagePreview(first), fontSize = 15.sp, color = Mesh.Ink)
                     else -> {
                         Text("Hidden until you accept. Opening it won't tell ${c.displayName} you've seen it.", fontSize = 15.sp, color = Mesh.Muted, lineHeight = 22.sp)
-                        TextButton(onClick = { reveal = true }) { Text("Show message", color = Mesh.Teal, fontWeight = FontWeight.SemiBold) }
+                        TextButton(onClick = { reveal = true }) { Text("Show message", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
                     }
                 }
             }
@@ -224,6 +231,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             PrimaryButton("Accept", {
                 act {
                     repo.io { acceptContact(id) }
+                    repo.contactAccepted()
                     repo.refresh()
                     nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) }
                 }
@@ -247,7 +255,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     confirmDelete = false
                     act {
                         repo.io { removeContact(id) }
-                        repo.notifier.clear(id)
+                        repo.contactRemoved(id)
                         repo.refresh()
                         nav.popBackStack()
                     }
@@ -265,7 +273,7 @@ fun RequestScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmBlock = false
-                    act { repo.io { blockContact(id) }; repo.refresh(); nav.popBackStack() }
+                    act { repo.io { blockContact(id) }; repo.notifier.clear(id); repo.refresh(); nav.popBackStack() }
                 }) { Text("Block", color = Mesh.Red) }
             },
             dismissButton = { TextButton(onClick = { confirmBlock = false }) { Text("Cancel") } },
@@ -305,7 +313,17 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState())) {
         Row(Modifier.padding(start = 4.dp, top = 8.dp)) { BackButton("Back") { nav.popBackStack() } }
         Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Avatar(c.id, c.displayName, 84.dp)
+            val photo = rememberPhoto(id)
+            var large by remember { mutableStateOf(false) }
+            Box(if (photo != null) Modifier.clip(CircleShape).clickable(onClickLabel = "See the photo") { large = true } else Modifier) {
+                Avatar(c.id, c.displayName, 84.dp)
+            }
+            if (large && photo != null) Dialog(onDismissRequest = { large = false }) {
+                Image(
+                    photo, contentDescription = "Photo of ${c.displayName}", contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(20.dp)).clickable { large = false },
+                )
+            }
             Text(c.displayName, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 24.sp, modifier = Modifier.padding(top = 4.dp))
             Text("ID ${c.shortId}", fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Muted)
             VerifiedLabel(c)
@@ -325,6 +343,19 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Mesh.Muted)
                 }
                 HorizontalDivider(color = Mesh.LineSoft)
+                if (c.status == ContactStatus.ACCEPTED) {
+                    val muted = id in repo.mutedContacts.collectAsState().value
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Mute notifications", fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Switch(checked = muted, enabled = !working, onCheckedChange = { on -> act { repo.muteContact(id, on) } })
+                    }
+                    HorizontalDivider(color = Mesh.LineSoft)
+                    TimerSetting(
+                        repo, id, note = if (c.supportsChanges) null else "${c.displayName} needs a newer Mesh for this.",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    )
+                    HorizontalDivider(color = Mesh.LineSoft)
+                }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
                     Text(
                         "Messages with ${c.displayName} are end-to-end encrypted. Community nodes only ever hold scrambled envelopes.",
@@ -377,7 +408,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmUnblock = false
-                    act { repo.io { unblockContact(id) }; repo.refresh() }
+                    act { repo.io { unblockContact(id) }; repo.contactAccepted(); repo.refresh() }
                 }) { Text("Unblock") }
             },
             dismissButton = { TextButton(onClick = { confirmUnblock = false }) { Text("Cancel") } },
@@ -406,7 +437,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     confirmRemove = false
                     act {
                         repo.io { removeContact(id) }
-                        repo.notifier.clear(id)
+                        repo.contactRemoved(id)
                         repo.refresh()
                         // Back to the list they were opened from.
                         if (!nav.popBackStack(Routes.CONTACTS, false)) nav.popBackStack(Routes.CHATS, false)
@@ -426,6 +457,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                     confirmDelete = false
                     act {
                         repo.io { deleteChat(id) }
+                        repo.chatDeleted(id)
                         repo.refresh()
                         nav.popBackStack(Routes.CHATS, false)
                     }
@@ -453,6 +485,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                         runCatching { repo.io { blockContact(id) } }
                             .onSuccess {
                                 confirm = false
+                                repo.notifier.clear(id)
                                 repo.refresh()
                                 nav.popBackStack(Routes.CHATS, false)
                             }

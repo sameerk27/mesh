@@ -10,8 +10,11 @@
 //! forward), but sending on a restored session could reuse a chain position
 //! the old phone already used. So restore marks every session receive-only,
 //! and the first message to each contact opens a fresh session (with our
-//! card as its first payload). Backups are still meant for moving to a new
-//! phone or reinstalling, restored once.
+//! card as its first payload). Our sender session in each group starts anew
+//! too. The core then writes to everyone once by itself (`RESTORED`), so
+//! that they stop using the old sessions and send us the group changes we
+//! missed. Backups are still meant for moving to a new phone or
+//! reinstalling, restored once.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -140,16 +143,40 @@ pub fn restore_backup(backup: &Path, passphrase: &str, db_path: &Path, db_key: &
     // Never encrypt on a rolled-back chain: the next message to each contact
     // opens a fresh session instead (key reuse otherwise, see module docs).
     store.db().retire_sessions_for_sending()?;
+    store.db().retire_group_senders()?;
+    // What was set or on its way since the backup, we don't know: messages
+    // tell how long they last by now, and our photo goes out again.
+    store.db().doubt_timer(None)?;
+    for c in store.db().contacts()? {
+        crate::changes::share_photo_again(&store.db(), c.id)?;
+    }
+    // Everyone gets our card when the core opens, so an update has nothing
+    // to add to that. The weekly rotation commits to every group, which has
+    // to wait until we know what changed there: a commit on an old state can
+    // undo newer ones (§5.5.3).
+    store.db().set_setting(crate::core::RESTORED, Some("1"))?;
+    store.db().set_setting(crate::core::FEATURES_SENT, Some(&crate::core::FEATURES.to_string()))?;
+    let rotated = crate::core::now_ms().saturating_sub(crate::core::FALLBACK_ROTATE_MS - ROTATE_AFTER_MS);
+    store.db().set_setting(crate::core::FALLBACK_ROTATED_AT, Some(&rotated.to_string()))?;
     Ok(())
 }
+
+/// A restored phone rotates its fallback key this long after the restore.
+const ROTATE_AFTER_MS: u64 = 24 * 3600 * 1000;
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use std::time::Duration;
+
+    use tokio::task::JoinHandle;
+
     use super::*;
     use crate::core::Config;
+    use crate::fake::{FakeNet, Faults};
     use crate::transport::Offline;
+    use crate::{GroupState, MessageBody, MessageView};
 
     const FAST: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
 
@@ -228,6 +255,105 @@ mod tests {
             .collect();
         assert!(texts.contains(&"kept in the backup".to_string()), "{texts:?}");
         assert!(texts.contains(&"after restore".to_string()), "{texts:?}");
+    }
+
+    /// A core on the fake net that reads what it is sent: new, or restored
+    /// with the identity `known` (which the net has to know before the core
+    /// writes to anyone, or their answers get lost).
+    fn online(net: &FakeNet, store: Store, name: &str, known: Option<[u8; 32]>) -> (Arc<MeshCore>, JoinHandle<()>) {
+        let early = known.map(|ik| net.register(ik, true));
+        let core = Arc::new(MeshCore::open(store, net.transport(), Config::default()).unwrap());
+        if known.is_none() {
+            core.create_identity(name).unwrap();
+            core.add_node("/dns4/node.example/udp/4001/quic-v1/p2p/12D3KooWExample").unwrap();
+        }
+        let mut rx = early.unwrap_or_else(|| net.register(core.identity_key().unwrap(), true));
+        let c = core.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(env) = rx.recv().await {
+                if let Err(e) = c.receive(&env) {
+                    eprintln!("receive failed: {e}");
+                }
+            }
+        });
+        (core, pump)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// §9: what the old phone did after the backup must not get in the way of
+    /// the restored one, in chats or in groups, and the group is brought up
+    /// to date without anybody writing in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restored_phone_catches_up_and_is_understood() {
+        fn has(messages: Vec<MessageView>, text: &str) -> bool {
+            messages.iter().any(|m| m.body == MessageBody::Text(text.into()))
+        }
+        let net = FakeNet::new(7, Faults::default());
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, alice_pump) = online(&net, Store::open(dir.path().join("a.db"), &[1; 32]).unwrap(), "Alice", None);
+        let (bob, bob_pump) = online(&net, Store::open_in_memory(&[2; 32]).unwrap(), "Bob", None);
+        let to_bob = alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
+        let to_alice = bob.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        let g = alice.create_group("Trip", &[to_bob]).unwrap();
+        until("the invite", || bob.groups().unwrap().iter().any(|g| g.state == GroupState::Invited)).await;
+        let bg = bob.groups().unwrap()[0].id;
+        bob.accept_group_invite(bg).unwrap();
+        until("both joined", || {
+            let (a, b) = (alice.group(g).unwrap(), bob.group(bg).unwrap());
+            a.member_count == 2 && b.state == GroupState::Joined && a.state_hash == b.state_hash
+        })
+        .await;
+        alice.send_group_text(g, "before", None).unwrap();
+        until("the first message", || has(bob.group_messages(bg).unwrap(), "before")).await;
+        alice.set_timer(to_bob, 7 * 86_400).unwrap();
+        until("the timer", || bob.timer(to_alice).unwrap() == 7 * 86_400).await;
+
+        let file = dir.path().join("mesh.backup");
+        alice.export_backup_with(&file, "a long passphrase", false, FAST).unwrap();
+        // The backup knows nothing of these: the ratchets and the group move on.
+        alice.send_group_text(g, "after the backup", None).unwrap();
+        alice.rename_group(g, "Long trip").unwrap();
+        for i in 0..3 {
+            alice.send_text(to_bob, &format!("a{i}"), None).unwrap();
+            until("Bob reads it", || has(bob.messages(to_alice).unwrap(), &format!("a{i}"))).await;
+            bob.send_text(to_alice, &format!("b{i}"), None).unwrap();
+            until("Alice reads it", || has(alice.messages(to_bob).unwrap(), &format!("b{i}"))).await;
+        }
+        until("the new name", || bob.group(bg).unwrap().name == "Long trip").await;
+        bob.set_timer(to_alice, 3600).unwrap();
+        until("the new timer", || alice.timer(to_bob).unwrap() == 3600).await;
+        until("nothing on its way", || alice.outbox_len().unwrap() == 0 && bob.outbox_len().unwrap() == 0).await;
+        alice_pump.abort();
+        alice.shutdown().await;
+
+        let path = dir.path().join("restored.db");
+        restore_backup(&file, "a long passphrase", &path, &[9; 32]).unwrap();
+        let (restored, pump) = online(&net, Store::open(&path, &[9; 32]).unwrap(), "", alice.identity_key());
+        assert_eq!(restored.group(g).unwrap().member_count, 2);
+        until("the group's changes", || restored.group(g).unwrap().name == "Long trip").await;
+        restored.send_group_text(g, "from the new phone", None).unwrap();
+        until("Bob reads the group", || has(bob.group_messages(bg).unwrap(), "from the new phone")).await;
+        // Bob writes first in the chat: our card has opened a new session.
+        assert_eq!(restored.timer(to_bob).unwrap(), 7 * 86_400, "what the backup knew");
+        bob.send_text(to_alice, "are you back?", None).unwrap();
+        // Bob isn't an admin: what his app says about the group's timer is
+        // no more than how long his own message lasts.
+        bob.inner.lock().store.db().set_timer(-bg, 60, 1).unwrap();
+        bob.send_group_text(bg, "welcome back", None).unwrap();
+        until("the new phone reads the chat", || has(restored.messages(to_bob).unwrap(), "are you back?")).await;
+        until("the new phone reads the group", || has(restored.group_messages(g).unwrap(), "welcome back")).await;
+        assert_eq!((restored.timer(to_bob).unwrap(), restored.timer(-g).unwrap()), (3600, 0));
+        for (core, pump) in [(bob, bob_pump), (restored, pump)] {
+            pump.abort();
+            core.shutdown().await;
+        }
     }
 
     #[tokio::test]

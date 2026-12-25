@@ -42,6 +42,8 @@ class MessagesAndRulesTest {
         assertTrue("photos on mobile data", rules.allows(media("image/webp"), NetKind.MOBILE))
         assertFalse("videos wait for Wi-Fi", rules.allows(media("video/mp4"), NetKind.MOBILE))
         assertTrue(rules.allows(media("video/mp4"), NetKind.WIFI))
+        assertTrue("voice messages go with photos", rules.allows(media(VOICE_MIME), NetKind.MOBILE))
+        assertFalse("a sound file is a file", rules.allows(media(VOICE_MIME).copy(fileName = "song.aac"), NetKind.WIFI))
         assertFalse("files always wait for a tap", rules.allows(media("application/pdf"), NetKind.WIFI))
         assertFalse("nothing without a network", rules.allows(media("image/webp"), NetKind.NONE))
     }
@@ -61,6 +63,7 @@ class MessagesAndRulesTest {
         width = 0u,
         height = 0u,
         durationMs = 0u,
+        fileName = null,
         hasThumbnail = false,
         download = TransferStatus.IDLE,
         upload = TransferStatus.IDLE,
