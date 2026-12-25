@@ -664,6 +664,9 @@ pub enum TorState {
     /// Connecting to the Tor network, or publishing our address there.
     Starting,
     Reachable,
+    /// Reachable until a moment ago, and publishing our address anew.
+    /// Contacts most likely still get in.
+    Renewing,
     /// Tor gets nowhere: the network most likely blocks it.
     Unavailable,
     /// Tor could not start on this phone.
@@ -683,6 +686,7 @@ impl From<mesh_net::TorStatus> for TorInfo {
         let state = match s.state {
             mesh_net::TorState::Starting => TorState::Starting,
             mesh_net::TorState::Reachable => TorState::Reachable,
+            mesh_net::TorState::Renewing => TorState::Renewing,
             mesh_net::TorState::Unavailable => TorState::Unavailable,
             mesh_net::TorState::Failed => TorState::Failed,
         };
