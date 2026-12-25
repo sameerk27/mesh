@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -72,6 +71,7 @@ import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.components.topBarPadding
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
 
@@ -158,7 +158,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
 
     Box(Modifier.fillMaxSize().background(Mesh.ScanBg)) {
         Column(Modifier.fillMaxSize()) {
-            Row(Modifier.statusBarsPadding().padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.topBarPadding().padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.Filled.Close, contentDescription = "Close scanner", tint = Color.White) }
                 Text(
                     when (mode) {

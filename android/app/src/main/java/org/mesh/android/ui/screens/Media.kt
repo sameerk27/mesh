@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -102,6 +101,7 @@ import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.DarkSystemBars
+import org.mesh.android.ui.components.topBarPadding
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
@@ -513,7 +513,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             }
         }
         Row(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(4.dp),
+            Modifier.fillMaxWidth().topBarPadding().padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White) }
