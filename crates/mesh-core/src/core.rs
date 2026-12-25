@@ -1691,6 +1691,7 @@ impl MeshCore {
                 let had_our_card = c.state == ContactState::Accepted;
                 db.set_contact_state(id, ContactState::Blocked)?;
                 db.outbox_clear_contact(id)?;
+                changes::share_photo_again(db, id)?;
                 // Their deposits are refused once the node deletes the inbox (§7.2).
                 db.retire_contact_inboxes(id)?;
                 if had_our_card && let Some(me) = me_ref {
@@ -2517,15 +2518,16 @@ fn handle_payload(
                 db.put_chunk_ids(&id, &ids)?;
                 let wanted = auto_download && c.state == ContactState::Accepted;
                 db.insert_media(&id, if wanted { TransferState::Pending } else { TransferState::Idle })?;
-                changes::learn_timer(db, c.id, p.expire_after_s, now)?;
+                changes::learn_timer(db, c.id, p.expire_after_s, p.sent_at_ms, now)?;
                 announce_incoming(db, c, &id, events)?;
             }
             return Ok(());
         }
         Some(Body::Receipt(r)) => {
             let status = match Kind::try_from(r.kind) {
-                Ok(Kind::Delivered) => DeliveryStatus::Delivered,
-                Ok(Kind::Read) => DeliveryStatus::Read,
+                // Whoever doesn't tell others what they read isn't told either.
+                Ok(Kind::Read) if sends_read_receipts(db)? => DeliveryStatus::Read,
+                Ok(Kind::Delivered | Kind::Read) => DeliveryStatus::Delivered,
                 _ => return Err(CoreError::Rejected("receipt kind")),
             };
             for raw in &r.message_ids {
@@ -2607,7 +2609,7 @@ fn handle_payload(
     let mut row = incoming(c, id, kind, body, reply_to, p.sent_at_ms, now);
     row.expires_at_ms = expires_at_ms;
     if db.insert_message(&row)? {
-        changes::learn_timer(db, c.id, p.expire_after_s, now)?;
+        changes::learn_timer(db, c.id, p.expire_after_s, p.sent_at_ms, now)?;
         announce_incoming(db, c, &id, events)?;
     }
     Ok(())

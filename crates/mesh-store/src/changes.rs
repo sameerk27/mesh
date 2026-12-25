@@ -12,13 +12,16 @@ use crate::types::*;
 /// negated, as for drafts.
 const PINNED: &str = "pinned.";
 const ARCHIVED: &str = "archived.";
-/// `<seconds>:<when it was set, ms>`.
+/// `<seconds>:<when it was set, ms>`, then `?` while it may be outdated.
 const TIMER: &str = "timer.";
 /// Followed by a contact's id: which of our photos they were sent.
 const PHOTO_SENT: &str = "photo_sent.";
 
-/// Not one of ours that is queued (0) or failed (5).
-const LEFT: &str = "(outgoing = 0 OR status NOT IN (0, 5))";
+/// Not one of ours that somebody still gets from us: queued (0) or failed (5),
+/// kept for another try, or a file being copied (1) to their mailbox.
+const LEFT: &str = "(outgoing = 0 OR (status NOT IN (0, 5)
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.message_id = messages.id)
+    AND NOT EXISTS (SELECT 1 FROM media WHERE media.message_id = messages.id AND media.upload = 1)))";
 
 /// Whose photo: [`US`] or a contact's.
 pub const US: ContactId = 0;
@@ -59,10 +62,21 @@ impl Db<'_> {
     /// was one stays, so a late copy doesn't bring it back. False if it is
     /// already so, or a system line.
     pub fn mark_deleted(&self, id: &MessageId) -> Result<bool> {
+        // One of ours that never left has nothing to wait for any more: as
+        // queued or failed it would show as unsent, and never disappear.
         let gone = self.conn.execute(
-            "UPDATE messages SET kind = ?2, body = x'', reply_to = NULL, edited_at_ms = NULL
+            "UPDATE messages SET kind = ?2, body = x'', reply_to = NULL, edited_at_ms = NULL,
+                 status = CASE WHEN status IN (?5, ?6) THEN ?7 ELSE status END
              WHERE id = ?1 AND kind IN (?3, ?4)",
-            params![id, MessageKind::Deleted.code(), MessageKind::Text.code(), MessageKind::Media.code()],
+            params![
+                id,
+                MessageKind::Deleted.code(),
+                MessageKind::Text.code(),
+                MessageKind::Media.code(),
+                DeliveryStatus::Queued.code(),
+                DeliveryStatus::Failed.code(),
+                DeliveryStatus::Sent.code(),
+            ],
         )? == 1;
         if gone {
             // Copies that haven't left yet don't need to.
@@ -129,9 +143,24 @@ impl Db<'_> {
     /// that was set. `None` if nobody ever set it.
     pub fn timer(&self, chat: i64) -> Result<Option<(u32, u64)>> {
         Ok(self.setting(&format!("{TIMER}{chat}"))?.and_then(|v| {
-            let (seconds, at) = v.split_once(':')?;
+            let (seconds, at) = v.trim_end_matches('?').split_once(':')?;
             Some((seconds.parse().ok()?, at.parse().ok()?))
         }))
+    }
+
+    /// The timer of `chat`, or of all, may have changed without our noticing.
+    /// It stays until somebody tells, or [`Db::set_timer`].
+    pub fn doubt_timer(&self, chat: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE settings SET value = value || '?'
+             WHERE substr(key, 1, length(?1)) = ?1 AND (?2 IS NULL OR key = ?1 || ?2) AND value NOT LIKE '%?'",
+            params![TIMER, chat],
+        )?;
+        Ok(())
+    }
+
+    pub fn timer_in_doubt(&self, chat: i64) -> Result<bool> {
+        Ok(self.setting(&format!("{TIMER}{chat}"))?.is_some_and(|v| v.ends_with('?')))
     }
 
     pub fn set_timer(&self, chat: i64, seconds: u32, at_ms: u64) -> Result<()> {
@@ -158,6 +187,12 @@ impl Db<'_> {
             }
         }
         Ok(chats)
+    }
+
+    /// Let a message disappear at another time than it was going to.
+    pub fn set_expiry(&self, id: &MessageId, at_ms: u64) -> Result<()> {
+        self.conn.execute("UPDATE messages SET expires_at_ms = ?2 WHERE id = ?1", params![id, at_ms])?;
+        Ok(())
     }
 
     /// When the next message's time is up.
@@ -374,6 +409,13 @@ mod tests {
         assert!(db.media(&id).unwrap().is_none() && db.reactions(&id).unwrap().is_empty());
         assert!(!db.edit_message(&id, b"back", 99).unwrap());
         assert!(!db.insert_message(&msg(1, c, true, 10)).unwrap(), "a late copy doesn't bring it back");
+        assert_eq!(m.status, DeliveryStatus::Sent, "it never left, and isn't waiting to");
+
+        // Its place goes when the message would have.
+        db.insert_message(&MessageRow { expires_at_ms: Some(100), ..msg(2, c, true, 10) }).unwrap();
+        assert!(db.mark_deleted(&[2; 16]).unwrap());
+        assert_eq!(db.delete_expired(100).unwrap(), [(Some(c), None)]);
+        assert!(db.message(&[2; 16]).unwrap().is_none());
     }
 
     #[test]
@@ -424,10 +466,54 @@ mod tests {
         db.advance_status(&[6; 16], a, DeliveryStatus::Sent).unwrap();
         assert_eq!(db.delete_expired(500).unwrap(), [(Some(a), None)]);
         assert!(db.message(&[5; 16]).unwrap().is_some() && db.message(&[6; 16]).unwrap().is_none());
+    }
 
-        assert_eq!(db.timer(a).unwrap(), None);
-        db.set_timer(a, 3600, 5).unwrap();
-        assert_eq!((db.timer(a).unwrap(), db.timer(-a).unwrap()), (Some((3600, 5)), None));
+    #[test]
+    fn what_somebody_still_gets_from_us_stays() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let file = MessageRow { kind: MessageKind::Media, expires_at_ms: Some(100), ..msg(1, a, true, 10) };
+        db.insert_message(&file).unwrap();
+        db.insert_media(&[1; 16], TransferState::Done).unwrap();
+        db.set_upload(&[1; 16], TransferState::Pending).unwrap();
+        db.insert_message(&MessageRow { expires_at_ms: Some(100), ..msg(2, a, true, 10) }).unwrap();
+        db.push_outbox(a, Some(&[2; 16]), b"held for a direct try", 10).unwrap();
+        for id in [[1; 16], [2; 16]] {
+            db.advance_status(&id, a, DeliveryStatus::Mailbox).unwrap();
+        }
+        // Both answer alike, or the outbox worker would spin.
+        assert_eq!(db.next_expiry().unwrap(), None);
+        assert!(db.delete_expired(500).unwrap().is_empty());
+
+        db.set_upload(&[1; 16], TransferState::Done).unwrap();
+        db.outbox_remove_message(a, &[2; 16]).unwrap();
+        db.set_expiry(&[2; 16], 600).unwrap();
+        assert_eq!(db.next_expiry().unwrap(), Some(100));
+        db.delete_expired(500).unwrap();
+        assert!(db.message(&[1; 16]).unwrap().is_none() && db.message(&[2; 16]).unwrap().is_some());
+        assert_eq!(db.next_expiry().unwrap(), Some(600));
+    }
+
+    #[test]
+    fn a_timer_can_be_in_doubt() {
+        let s = store();
+        let db = s.db();
+        assert_eq!(db.timer(1).unwrap(), None);
+        for chat in [1, 11, -1] {
+            db.set_timer(chat, 3600, 5).unwrap();
+        }
+        assert_eq!((db.timer(1).unwrap(), db.timer(2).unwrap()), (Some((3600, 5)), None));
+        db.set_pinned(1, Some(9)).unwrap();
+        let doubted = || [1, 11, -1].map(|chat| db.timer_in_doubt(chat).unwrap());
+        db.doubt_timer(Some(1)).unwrap();
+        db.doubt_timer(Some(2)).unwrap();
+        assert_eq!(doubted(), [true, false, false]);
+        db.doubt_timer(None).unwrap();
+        assert_eq!(doubted(), [true; 3]);
+        assert_eq!((db.timer(1).unwrap(), db.pinned().unwrap()), (Some((3600, 5)), vec![1]), "the rest stays as it is");
+        db.set_timer(1, 0, 6).unwrap();
+        assert_eq!((doubted(), db.timer(1).unwrap()), ([false, true, true], Some((0, 6))));
     }
 
     #[test]

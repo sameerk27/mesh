@@ -35,6 +35,10 @@ const MAX_EMOJI: usize = 64;
 /// as long as a mailbox may still hold the message.
 const HELD_PER_CONTACT: usize = 200;
 const HELD_MS: u64 = 30 * 24 * 3600 * 1000;
+/// A file that went out late stays with us this long at least.
+const KEEP_FILE_MS: u64 = 3600 * 1000;
+/// How far a clock may run ahead for its settings to count as they are.
+const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Setting: which photo of ours is the current one. Absent if we never had one.
 const PHOTO_VERSION: &str = "photo_version";
 
@@ -195,13 +199,35 @@ pub(crate) fn lasted(m: &MessageRow) -> u32 {
     m.expires_at_ms.map_or(0, |t| u32::try_from(t.saturating_sub(m.sent_at_ms) / 1000).unwrap_or(MAX_TIMER_S))
 }
 
-/// Whoever joins a group, or restores an old backup, missed when the timer
-/// was set. The messages tell.
-pub(crate) fn learn_timer(db: &Db<'_>, chat: i64, seconds: u32, now: u64) -> Result<()> {
-    if (MIN_TIMER_S..=MAX_TIMER_S).contains(&seconds) && db.timer(chat)?.is_none() {
-        db.set_timer(chat, seconds, now)?;
+/// One of ours goes out. Whoever gets a file still has to fetch its data from
+/// us (§8.3), so one that waited until its time was up stays a little longer.
+pub(crate) fn leaves(db: &Db<'_>, id: &MessageId, now: u64) -> Result<()> {
+    let Some(m) = db.message(id)? else { return Ok(()) };
+    let until = now + (u64::from(lasted(&m)) * 1000).min(KEEP_FILE_MS);
+    if m.kind == MessageKind::Media && m.expires_at_ms.is_some_and(|at| at < until) {
+        db.set_expiry(id, until)?;
     }
     Ok(())
+}
+
+/// Whoever joins a group, or restores an old backup, missed when the timer
+/// was set. What was written since tells: `seconds` in a message from
+/// `sent_at_ms`. In a group, only an admin's.
+pub(crate) fn learn_timer(db: &Db<'_>, chat: i64, seconds: u32, sent_at_ms: u64, now: u64) -> Result<()> {
+    let news = match db.timer(chat)? {
+        None => seconds > 0,
+        Some((_, at)) => sent_at_ms >= at && db.timer_in_doubt(chat)?,
+    };
+    if news && check_timer(seconds).is_ok() {
+        db.set_timer(chat, seconds, set_at(sent_at_ms, now))?;
+    }
+    Ok(())
+}
+
+/// When a setting was made, by its author's clock. Not by one that is far
+/// ahead: that would make the setting final.
+fn set_at(at_ms: u64, now: u64) -> u64 {
+    at_ms.min(now + DAY_MS)
 }
 
 pub(crate) fn check_timer(seconds: u32) -> Result<u32> {
@@ -252,19 +278,33 @@ fn line(db: &Db<'_>, contact: ContactId, text: String, now: u64) -> Result<()> {
 /// now; an older setting than ours changes nothing.
 pub(crate) fn take_timer(db: &Db<'_>, chat: i64, seconds: u32, at_ms: u64, now: u64) -> Result<bool> {
     let seconds = check_timer(seconds)?;
-    // A clock that runs ahead must not make this one final.
-    let at_ms = at_ms.min(now);
+    let at_ms = set_at(at_ms, now);
     let before = db.timer(chat)?;
     if before.is_some_and(|(_, at)| at > at_ms) {
         return Ok(false);
     }
+    // One in doubt may be another one for everybody else.
+    let doubt = db.timer_in_doubt(chat)?;
     db.set_timer(chat, seconds, at_ms)?;
-    Ok(before.map_or(0, |(s, _)| s) != seconds)
+    Ok(doubt || before.map_or(0, |(s, _)| s) != seconds)
 }
 
-/// A contact set the timer of our chat with them.
+/// We set a chat's timer. Returns what to send, if it is another one now.
+/// It is later than the setting before it, also if that was made by a clock
+/// that runs ahead: the times are all that tells which one counts.
+pub(crate) fn our_timer(db: &Db<'_>, chat: i64, seconds: u32) -> Result<Option<Payload>> {
+    let mut p = payload(Body::Timer(ChatTimer { seconds }), None);
+    let now = p.sent_at_ms;
+    if let Some((_, at)) = db.timer(chat)? {
+        p.sent_at_ms = now.max(at + 1);
+    }
+    Ok(take_timer(db, chat, seconds, p.sent_at_ms, now)?.then_some(p))
+}
+
+/// A contact set the timer of our chat with them. It counts, but isn't shown,
+/// before we accepted them, just as their messages.
 pub(crate) fn on_timer(db: &Db<'_>, c: &ContactRow, seconds: u32, at_ms: u64, now: u64, events: &mut Vec<Event>) -> Result<()> {
-    if c.state == ContactState::Accepted && take_timer(db, c.id, seconds, at_ms, now)? {
+    if take_timer(db, c.id, seconds, at_ms, now)? && c.state == ContactState::Accepted {
         line(db, c.id, timer_line(&c.display_name, seconds), now)?;
         events.push(chat_changed(c.id, None, None));
     }
@@ -316,6 +356,15 @@ fn share_photo(db: &Db<'_>, me: &mut Me) -> Result<bool> {
         db.set_photo_sent(c.id, Some(&version))?;
     }
     Ok(sent)
+}
+
+/// A contact may not have our photo after all: a copy on its way to them is
+/// gone. They get it again, or hear that there is none any more.
+pub(crate) fn share_photo_again(db: &Db<'_>, contact: ContactId) -> Result<()> {
+    if db.photo_sent(contact)?.is_some() {
+        db.set_photo_sent(contact, Some("0"))?;
+    }
+    Ok(())
 }
 
 fn accepted(db: &Db<'_>) -> Result<HashSet<ContactId>> {
@@ -465,9 +514,8 @@ impl MeshCore {
                 }
                 let c = db.contact(chat)?.ok_or(CoreError::NoSuchContact)?;
                 require_changes(&c)?;
-                let p = payload(Body::Timer(ChatTimer { seconds }), None);
-                if take_timer(db, chat, seconds, p.sent_at_ms, p.sent_at_ms)? {
-                    line(db, chat, timer_line("You", seconds), p.sent_at_ms)?;
+                if let Some(p) = our_timer(db, chat, seconds)? {
+                    line(db, chat, timer_line("You", seconds), now_ms())?;
                     enqueue(db, me, &c, p, None)?;
                     events.push(chat_changed(chat, None, None));
                 }
@@ -766,6 +814,66 @@ mod tests {
         }
         assert!(alice.message(&b).unwrap().is_none());
         assert!(alice.message(&waiting).unwrap().is_some() && alice.message(&c).unwrap().is_some());
+
+        // The last setting counts, also after one from a clock that runs ahead.
+        deliver(&alice, &bob);
+        for (core, chat) in [(&alice, bob_id), (&bob, alice_id)] {
+            core.inner.lock().store.db().set_timer(chat, 3600, now_ms() + 600_000).unwrap();
+        }
+        bob.set_timer(alice_id, 60).unwrap();
+        deliver(&bob, &alice);
+        assert_eq!(alice.timer(bob_id).unwrap(), 60);
+    }
+
+    #[tokio::test]
+    async fn messages_tell_what_the_timer_is() {
+        let alice = core("Alice", 1);
+        let st = alice.inner.lock();
+        let db = st.store.db();
+        let now = 1_000_000;
+        let known = |chat| db.timer(chat).unwrap();
+        learn_timer(&db, 1, 0, 500, now).unwrap();
+        learn_timer(&db, 1, 5, 500, now).unwrap();
+        assert_eq!(known(1), None, "nothing to learn");
+        learn_timer(&db, 1, 3600, 500, now).unwrap();
+        assert_eq!(known(1), Some((3600, 500)));
+        learn_timer(&db, 1, 60, 600, now).unwrap();
+        assert_eq!(known(1), Some((3600, 500)), "whoever wrote that may not have heard yet");
+        assert!(take_timer(&db, 1, 0, 550, now).unwrap(), "set after the message, though both arrive now");
+
+        // Unless we are the ones who may not have heard.
+        db.doubt_timer(None).unwrap();
+        learn_timer(&db, 1, 3600, 540, now).unwrap();
+        assert_eq!(known(1), Some((0, 550)), "an old message");
+        learn_timer(&db, 1, 60, 700, now).unwrap();
+        assert_eq!(known(1), Some((60, 700)));
+        learn_timer(&db, 1, 3600, 800, now).unwrap();
+        assert_eq!(known(1), Some((60, 700)), "no doubt any more");
+        db.doubt_timer(Some(1)).unwrap();
+        assert!(our_timer(&db, 1, 60).unwrap().is_some(), "the others may have another one");
+        assert!(our_timer(&db, 1, 60).unwrap().is_none());
+    }
+
+    /// Whoever gets a file late still has to fetch it from us.
+    #[tokio::test]
+    async fn a_file_that_leaves_late_stays_a_little() {
+        let (alice, _bob, bob_id, _) = introduced();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.pdf");
+        std::fs::write(&file, [7; 1000]).unwrap();
+        alice.set_timer(bob_id, 86_400).unwrap();
+        let id = alice.send_media(bob_id, &file, "application/pdf", crate::MediaMeta::default()).unwrap();
+        let text = alice.send_text(bob_id, "that was all of it", None).unwrap();
+        let st = alice.inner.lock();
+        let db = st.store.db();
+        let goes = |id: &MessageId| db.message(id).unwrap().unwrap().expires_at_ms.unwrap();
+        let (file_goes, text_goes) = (goes(&id), goes(&text));
+        leaves(&db, &id, file_goes - 80_000_000).unwrap();
+        assert_eq!(goes(&id), file_goes, "in time");
+        for id in [&id, &text] {
+            leaves(&db, id, file_goes + 500_000_000).unwrap();
+        }
+        assert_eq!((goes(&id), goes(&text)), (file_goes + 503_600_000, text_goes));
     }
 
     #[tokio::test]
@@ -787,6 +895,14 @@ mod tests {
         deliver(&alice, &bob);
         assert_eq!(bob.photo(alice_id).unwrap(), None);
         assert_eq!(alice.photo(bob_id).unwrap(), None);
+
+        // Blocking someone throws away what was on its way to them.
+        alice.set_my_photo(Some(&photo)).unwrap();
+        alice.block_contact(bob_id).unwrap();
+        alice.unblock_contact(bob_id).unwrap();
+        alice.inner.tidy_changes(now_ms());
+        deliver(&alice, &bob);
+        assert_eq!(bob.photo(alice_id).unwrap().as_deref(), Some(photo.as_slice()));
     }
 
     #[test]

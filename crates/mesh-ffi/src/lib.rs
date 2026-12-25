@@ -1492,15 +1492,9 @@ impl MeshClient {
         // Any unread incoming message, not just the newest: messages sort by
         // the sender's clock, so one that arrives late lands above a newer,
         // already-read one and would otherwise stay unread for good.
-        self.core(|c| {
-            let incoming: Vec<_> = c.messages(contact)?.into_iter().filter(|m| !m.outgoing).collect();
-            if !incoming.iter().any(|m| m.status != mesh_core::DeliveryStatus::Read) {
-                return Ok(());
-            }
-            match incoming.into_iter().next_back() {
-                Some(last) => c.mark_read(contact, last.id),
-                None => Ok(()),
-            }
+        self.core(|c| match c.chat_state(contact)? {
+            (Some(last), unread) if unread > 0 => c.mark_read(contact, last.id),
+            _ => Ok(()),
         })
     }
 
@@ -1629,13 +1623,10 @@ impl MeshClient {
     pub fn mark_group_read(&self, group: i64) -> Result<()> {
         // As in mark_read: a late message sorts above newer ones.
         self.core(|c| {
-            let incoming: Vec<_> = c.group_messages(group)?.into_iter().filter(|m| !m.outgoing && m.contact != 0).collect();
-            if !incoming.iter().any(|m| m.status != mesh_core::DeliveryStatus::Read) {
-                return Ok(());
-            }
-            match incoming.into_iter().next_back() {
-                Some(last) => c.mark_group_read(group, last.id),
-                None => Ok(()),
+            let g = c.group(group)?;
+            match g.last_message {
+                Some(last) if g.unread > 0 => c.mark_group_read(group, last.id),
+                _ => Ok(()),
             }
         })
     }

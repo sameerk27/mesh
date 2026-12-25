@@ -25,7 +25,7 @@ use mesh_crypto::{
     verify_group_card,
 };
 use mesh_proto::{
-    ChatTimer, ContactCard, Envelope, GroupChange, GroupCiphertext, GroupCommit, GroupInvite, GroupJoin, GroupKey,
+    ContactCard, Envelope, GroupChange, GroupCiphertext, GroupCommit, GroupInvite, GroupJoin, GroupKey,
     GroupKeyRequest, GroupMember, GroupRole, GroupRoleChange, GroupSnapshot, GroupSync, MAX_GROUP_MEMBERS,
     Message, Payload, SignedGroupCard, Text, card_features, group_change::Change, payload::Body,
 };
@@ -480,8 +480,7 @@ impl<'a, 'c> Cx<'a, 'c> {
         if !is_admin(&cur, &self.my_ik()) {
             return Err(CoreError::NotGroupAdmin);
         }
-        let p = payload(Body::Timer(ChatTimer { seconds }), None);
-        if changes::take_timer(self.db, -g, seconds, p.sent_at_ms, p.sent_at_ms)? {
+        if let Some(p) = changes::our_timer(self.db, -g, seconds)? {
             self.send_change(g, p)?;
             self.line(g, changes::timer_line("You", seconds))?;
             self.changed(g);
@@ -882,6 +881,8 @@ impl<'a, 'c> Cx<'a, 'c> {
                 self.db.set_group_state(g.id, GroupState::Invited)?;
                 // The answer goes to who invited us now.
                 self.db.set_group_invited_by(g.id, c.id)?;
+                // Nobody told us about a new timer while we were out.
+                self.db.doubt_timer(Some(-g.id))?;
                 g.id
             }
         };
@@ -1180,16 +1181,27 @@ impl<'a, 'c> Cx<'a, 'c> {
         }
         self.db.update_megolm_inbound(g.id, sender_ik, sid, &inb.pickle(&self.me.pickle_key))?;
         let p = unpad_payload(&pt)?;
+        // The store can't hold such a time. That would look like a fault of
+        // this phone, and the envelope would come back again and again.
+        if i64::try_from(p.sent_at_ms).is_err() {
+            return bad("sent_at_ms");
+        }
         let r = p.group.clone().ok_or(CoreError::Rejected("group message without its group"))?;
         if r.group_id != g.group_id {
             return bad("group message for another group");
         }
         self.check_view(g, author, &r)?;
+        let by_admin = self.db.group_member(g.id, sender_ik)?.is_some_and(|m| m.role == ADMIN);
         if let Some(Body::Timer(t)) = &p.body {
-            let (_, cur) = self.current(g.id)?;
-            if is_admin(&cur, sender_ik) && changes::take_timer(self.db, -g.id, t.seconds, p.sent_at_ms, self.now)? {
-                self.line(g.id, changes::timer_line(&author.display_name, t.seconds))?;
-                self.changed(g.id);
+            if by_admin {
+                if changes::take_timer(self.db, -g.id, t.seconds, p.sent_at_ms, self.now)? {
+                    self.line(g.id, changes::timer_line(&author.display_name, t.seconds))?;
+                    self.changed(g.id);
+                }
+            } else if r.epoch > g.epoch {
+                // Maybe an admin since a change we haven't got yet. Then the
+                // next message from one tells.
+                self.db.doubt_timer(Some(-g.id))?;
             }
             return Ok(());
         }
@@ -1197,7 +1209,9 @@ impl<'a, 'c> Cx<'a, 'c> {
             return Ok(());
         }
         let expires_at_ms = changes::expiry(p.expire_after_s, self.now);
-        changes::learn_timer(self.db, -g.id, p.expire_after_s, self.now)?;
+        if by_admin {
+            changes::learn_timer(self.db, -g.id, p.expire_after_s, p.sent_at_ms, self.now)?;
+        }
         let id = id16(&p.message_id, "message_id")?;
         let reply_to = p.reply_to.as_deref().map(|x| id16(x, "reply_to")).transpose()?;
         let (kind, body, chunks) = match p.body {

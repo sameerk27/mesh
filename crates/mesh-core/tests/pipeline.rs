@@ -544,6 +544,15 @@ async fn read_receipts_can_be_turned_off() {
     bob.core.mark_read(alice_id, second).unwrap();
     until("second read", 10, || status(&second) == DeliveryStatus::Read).await;
     assert_eq!(status(&first), DeliveryStatus::Delivered);
+
+    // Whoever doesn't tell isn't told either.
+    alice.core.set_read_receipts(false).unwrap();
+    let third = alice.core.send_text(bob_id, "read, I suppose", None).unwrap();
+    until("third delivered", 10, || status(&third) == DeliveryStatus::Delivered).await;
+    bob.core.mark_read(alice_id, third).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("the receipt has left", 10, || bob.core.outbox_len().unwrap() == 0).await;
+    assert_eq!(status(&third), DeliveryStatus::Delivered);
     alice.stop().await;
     bob.stop().await;
 }

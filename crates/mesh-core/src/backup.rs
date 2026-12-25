@@ -144,6 +144,12 @@ pub fn restore_backup(backup: &Path, passphrase: &str, db_path: &Path, db_key: &
     // opens a fresh session instead (key reuse otherwise, see module docs).
     store.db().retire_sessions_for_sending()?;
     store.db().retire_group_senders()?;
+    // What was set or on its way since the backup, we don't know: messages
+    // tell how long they last by now, and our photo goes out again.
+    store.db().doubt_timer(None)?;
+    for c in store.db().contacts()? {
+        crate::changes::share_photo_again(&store.db(), c.id)?;
+    }
     // Everyone gets our card when the core opens, so an update has nothing
     // to add to that. The weekly rotation commits to every group, which has
     // to wait until we know what changed there: a commit on an old state can
@@ -306,6 +312,8 @@ mod tests {
         .await;
         alice.send_group_text(g, "before", None).unwrap();
         until("the first message", || has(bob.group_messages(bg).unwrap(), "before")).await;
+        alice.set_timer(to_bob, 7 * 86_400).unwrap();
+        until("the timer", || bob.timer(to_alice).unwrap() == 7 * 86_400).await;
 
         let file = dir.path().join("mesh.backup");
         alice.export_backup_with(&file, "a long passphrase", false, FAST).unwrap();
@@ -319,6 +327,8 @@ mod tests {
             until("Alice reads it", || has(alice.messages(to_bob).unwrap(), &format!("b{i}"))).await;
         }
         until("the new name", || bob.group(bg).unwrap().name == "Long trip").await;
+        bob.set_timer(to_alice, 3600).unwrap();
+        until("the new timer", || alice.timer(to_bob).unwrap() == 3600).await;
         until("nothing on its way", || alice.outbox_len().unwrap() == 0 && bob.outbox_len().unwrap() == 0).await;
         alice_pump.abort();
         alice.shutdown().await;
@@ -331,10 +341,15 @@ mod tests {
         restored.send_group_text(g, "from the new phone", None).unwrap();
         until("Bob reads the group", || has(bob.group_messages(bg).unwrap(), "from the new phone")).await;
         // Bob writes first in the chat: our card has opened a new session.
+        assert_eq!(restored.timer(to_bob).unwrap(), 7 * 86_400, "what the backup knew");
         bob.send_text(to_alice, "are you back?", None).unwrap();
+        // Bob isn't an admin: what his app says about the group's timer is
+        // no more than how long his own message lasts.
+        bob.inner.lock().store.db().set_timer(-bg, 60, 1).unwrap();
         bob.send_group_text(bg, "welcome back", None).unwrap();
         until("the new phone reads the chat", || has(restored.messages(to_bob).unwrap(), "are you back?")).await;
         until("the new phone reads the group", || has(restored.group_messages(g).unwrap(), "welcome back")).await;
+        assert_eq!((restored.timer(to_bob).unwrap(), restored.timer(-g).unwrap()), (3600, 0));
         for (core, pump) in [(bob, bob_pump), (restored, pump)] {
             pump.abort();
             core.shutdown().await;

@@ -131,16 +131,31 @@ impl Store {
         if dest.exists() {
             return Err(StoreError::Corrupt("export target already exists"));
         }
-        copy_into(&self.conn, dest, key, self.schema_version()?)?;
-        if !media {
-            let copy = Self::open(dest, key)?;
-            copy.conn.execute_batch(
-                "UPDATE chunks SET data = NULL, uploaded = 0;
-                 UPDATE media SET upload = 0, attempts = 0, next_attempt_ms = 0, last_error = NULL,
-                     download = CASE WHEN (SELECT outgoing FROM messages WHERE id = media.message_id) THEN 3 ELSE 0 END;
-                 VACUUM;",
-            )?;
+        if media {
+            return copy_into(&self.conn, dest, key, self.schema_version()?);
         }
+        let copied = self.copy_without_media(dest, key);
+        if copied.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        copied
+    }
+
+    /// Everything but the chunks' data. That is most of a database, so it
+    /// isn't read at all: nobody else gets at the store meanwhile, and the
+    /// app makes such a copy every day.
+    fn copy_without_media(&self, dest: &Path, key: &[u8; 32]) -> Result<()> {
+        // Tables from the same migrations, so their columns match ours.
+        drop(Self::open(dest, key)?);
+        attach(&self.conn, dest, key)?;
+        // Off, since tables don't come in the order they refer to each other.
+        let copied = self.conn.execute_batch("PRAGMA foreign_keys = OFF").and_then(|()| copy_tables(&self.conn));
+        self.conn.execute_batch("PRAGMA foreign_keys = ON; DETACH DATABASE export")?;
+        copied?;
+        Self::open(dest, key)?.conn.execute_batch(
+            "UPDATE media SET upload = 0, attempts = 0, next_attempt_ms = 0, last_error = NULL,
+                 download = CASE WHEN (SELECT outgoing FROM messages WHERE id = media.message_id) THEN 3 ELSE 0 END",
+        )?;
         Ok(())
     }
 
@@ -160,13 +175,35 @@ impl Store {
     }
 }
 
-/// `sqlcipher_export` everything in `conn` into a new database at `dest`.
-fn copy_into(conn: &Connection, dest: &Path, key: &[u8; 32], version: u32) -> Result<()> {
+/// Open the database at `dest`, new or not, as `export` in `conn`.
+fn attach(conn: &Connection, dest: &Path, key: &[u8; 32]) -> Result<()> {
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     let attach = Zeroizing::new(format!("ATTACH DATABASE ?1 AS export KEY \"x'{hex}'\""));
     drop(Zeroizing::new(hex));
     let path = dest.to_str().ok_or(StoreError::Corrupt("path is not UTF-8"))?;
     conn.execute(&attach, [path])?;
+    Ok(())
+}
+
+/// Copy every table's rows from `main` into `export`, but not the chunks' data.
+fn copy_tables(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'")?;
+    let tables = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(stmt);
+    for t in tables {
+        // SQLite fills in `sqlite_sequence` on its own, but not with our numbers.
+        tx.execute_batch(&format!("DELETE FROM export.{t}"))?;
+        let columns = if t == "chunks" { "message_id, idx, chunk_id" } else { "*" };
+        let into = if t == "chunks" { "chunks (message_id, idx, chunk_id)".to_string() } else { t.clone() };
+        tx.execute_batch(&format!("INSERT INTO export.{into} SELECT {columns} FROM main.{t}"))?;
+    }
+    tx.commit()
+}
+
+/// `sqlcipher_export` everything in `conn` into a new database at `dest`.
+fn copy_into(conn: &Connection, dest: &Path, key: &[u8; 32], version: u32) -> Result<()> {
+    attach(conn, dest, key)?;
     let r = conn
         .query_row("SELECT sqlcipher_export('export')", [], |_| Ok(()))
         .and_then(|()| conn.execute_batch(&format!("PRAGMA export.user_version = {version};")));
@@ -214,6 +251,72 @@ mod tests {
             assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
             assert!(!bytes.starts_with(b"SQLite format 3"));
         }
+    }
+
+    /// A backup without media has every table, the numbers of the outbox go
+    /// on where they were, and only the files' data is missing.
+    #[test]
+    fn a_copy_without_media_has_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, copy) = (dir.path().join("mesh.db"), dir.path().join("copy.db"));
+        let store = Store::open(&path, &KEY).unwrap();
+        let db = store.db();
+        let contact = db
+            .insert_contact(&NewContact {
+                identity_key: [1; 32],
+                display_name: "Bob".into(),
+                card: vec![1],
+                card_issued_at: 1,
+                state: ContactState::Accepted,
+                added_at: 2,
+            })
+            .unwrap();
+        for id in [[1; 16], [2; 16]] {
+            db.insert_message(&MessageRow {
+                id,
+                contact_id: Some(contact),
+                outgoing: id == [1; 16],
+                kind: MessageKind::Media,
+                body: b"manifest".to_vec(),
+                reply_to: None,
+                sent_at_ms: 10,
+                received_at_ms: None,
+                status: DeliveryStatus::Sent,
+                group: None,
+                edited_at_ms: None,
+                expires_at_ms: None,
+            })
+            .unwrap();
+            db.put_chunks(&id, &[([id[0]; 32], vec![7; 100_000])]).unwrap();
+            db.insert_media(&id, TransferState::Done).unwrap();
+        }
+        db.set_setting("kept", Some("yes")).unwrap();
+        for _ in 0..3 {
+            let seq = db.push_outbox(contact, Some(&[1; 16]), b"envelope", 10).unwrap();
+            db.outbox_remove(seq).unwrap();
+        }
+        let tables = "SELECT count(*) FROM sqlite_master";
+        let count = |s: &Store| s.conn.query_row(tables, [], |r| r.get::<_, i64>(0)).unwrap();
+
+        store.export_to(&copy, &[0x22; 32], false).unwrap();
+        assert!(std::fs::metadata(&copy).unwrap().len() < 1_000_000);
+        let copied = Store::open(&copy, &[0x22; 32]).unwrap();
+        assert_eq!((count(&copied), copied.schema_version().unwrap()), (count(&store), SCHEMA_VERSION));
+        let c = copied.db();
+        assert_eq!(c.messages(contact).unwrap(), db.messages(contact).unwrap());
+        assert_eq!(c.setting("kept").unwrap().as_deref(), Some("yes"));
+        let p = c.chunk_progress(&[2; 16]).unwrap();
+        assert_eq!((p.total, p.have), (1, 0));
+        assert_eq!(c.media(&[1; 16]).unwrap().unwrap().download, TransferState::Failed);
+        assert_eq!(c.media(&[2; 16]).unwrap().unwrap().download, TransferState::Idle);
+        let next = |db: &Db<'_>| db.push_outbox(contact, None, b"envelope", 10).unwrap();
+        assert_eq!(next(&c), next(&db));
+
+        // The store goes on as before: deleting a message takes its file along.
+        db.delete_message(&[1; 16]).unwrap();
+        assert!(db.media(&[1; 16]).unwrap().is_none());
+        assert!(store.export_to(&copy, &KEY, false).is_err(), "never overwrites");
+        assert!(copy.exists());
     }
 
     #[test]
