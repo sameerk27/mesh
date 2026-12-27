@@ -56,12 +56,19 @@ jobs:
         run: |
           mkdir -p ~/.android
           echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          # Runners set XDG_CONFIG_HOME, where Gradle would look first.
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
       # One ABI keeps CI fast; release builds use all three (gradle.properties).
       # JVM unit tests (android/app/src/test): app logic without a device.
       - run: ./gradlew assembleDebug testDebugUnitTest -PmeshAbis=arm64-v8a --no-daemon
         working-directory: android
       - name: Library size
         run: ls -l android/app/build/rustJniLibs/*/libmesh_ffi.so android/app/build/outputs/apk/debug/*.apk
+      - name: Check that the APK has the fixed key
+        if: env.ANDROID_USER_HOME != ''
+        run: |
+          key=$(keytool -exportcert -keystore "$ANDROID_USER_HOME/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | grep "certificate SHA-256 digest: $key"
       # The APK is a convenience for testing on a phone; the build and the
       # unit tests above are the check. Keep APKs a week, not GitHub's
       # default 90 days: ~35 MB per run filled the account's artifact
