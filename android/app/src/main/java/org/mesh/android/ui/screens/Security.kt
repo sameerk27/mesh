@@ -219,7 +219,8 @@ fun BackupSettings(repo: MeshRepository) {
         Text("Encrypted backup", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         Muted(
             "Saves your identity, contacts and messages to one file, locked with a passphrase you choose. " +
-                "Use it to move to a new phone. Restore it once, on a fresh install, before chatting there.",
+                "Use it to move to a new phone, or if you lose this one: save it somewhere other than this phone. " +
+                "Restore it once, on a fresh install, before chatting there.",
         )
         message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
         if (busy) {

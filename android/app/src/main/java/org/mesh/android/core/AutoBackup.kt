@@ -275,6 +275,15 @@ private const val BACKUP_SUFFIX = ".meshbackup"
 internal fun oldBackups(names: Collection<String>, prefix: String, keep: Int): List<String> =
     names.filter { it.startsWith(prefix) && it.endsWith(BACKUP_SUFFIX) }.sortedDescending().drop(keep)
 
+/**
+ * Whether Chats suggests a backup: from the first contact on, as then there is
+ * something to lose, until there is one. "Not now" ([putOffMs]) holds a month.
+ */
+internal fun remindBackup(hasContacts: Boolean, backedUp: Boolean, putOffMs: Long, nowMs: Long): Boolean =
+    hasContacts && !backedUp && (putOffMs == 0L || nowMs - putOffMs !in 0L until REMIND_AGAIN_MS)
+
+private const val REMIND_AGAIN_MS = 30L * 24 * 60 * 60 * 1000
+
 class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val auto = (applicationContext as MeshApp).repoOrNull()?.autoBackup ?: return Result.failure()

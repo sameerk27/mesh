@@ -94,6 +94,8 @@ import org.mesh.android.ui.screens.SafetyNumberScreen
 import org.mesh.android.ui.screens.SearchScreen
 import org.mesh.android.ui.screens.SendToScreen
 import org.mesh.android.ui.screens.SettingsScreen
+import org.mesh.android.ui.screens.BackupScreen
+import org.mesh.android.ui.screens.UseNodeScreen
 import org.mesh.android.ui.screens.ScanMode
 import org.mesh.android.ui.screens.ScanScreen
 import org.mesh.android.ui.theme.Mesh
@@ -118,6 +120,8 @@ object Routes {
     const val NETWORK = "network"
     const val ADD = "add"
     const val SETTINGS = "settings"
+    const val BACKUP = "backup"
+    const val USE_NODE = "use-node"
     const val NODE_SETUP = "node-setup"
     const val NODE_STATUS = "node-status"
     const val SEND_TO = "send-to"
@@ -360,6 +364,8 @@ fun MeshNav(repo: MeshRepository) {
         }
         screen("group-add/{id}", idArg) { AddGroupMembersScreen(repo, nav, it.arguments!!.getLong("id")) }
         screen(Routes.SETTINGS) { SettingsScreen(repo, nav) }
+        screen(Routes.BACKUP) { BackupScreen(repo, nav) }
+        screen(Routes.USE_NODE) { UseNodeScreen(repo, nav) }
         screen(Routes.NODE_SETUP) { NodeSetupScreen(repo, nav) }
         screen(Routes.NODE_STATUS) { NodeStatusScreen(repo, nav) }
         screen("request/{id}", idArg) {

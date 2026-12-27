@@ -689,6 +689,7 @@ class MeshRepository(context: Context) : EventListener {
             client.exportBackup(tmp.absolutePath, passphrase, media)
             val out = app.contentResolver.openOutputStream(dest, "wt") ?: error("could not write to the chosen file")
             out.use { o -> tmp.inputStream().use { it.copyTo(o) } }
+            settings.backedUp()
         } finally {
             tmp.delete()
         }
@@ -707,6 +708,7 @@ class MeshRepository(context: Context) : EventListener {
             // Before anything starts: the core is offline until MeshService brings it up.
             runCatching { appSettings.forEach { it.load(client::appSetting) } }
                 .onFailure { Log.w(TAG, "could not restore the app's settings", it) }
+            settings.backedUp() // the file it came from still is one
             _me.value = me
             loadChatState(client)
             Wake.schedulePeriodic(app)
@@ -1048,7 +1050,7 @@ fun MeshException.Internal.isStarting(): Boolean = msg.startsWith("Mesh is start
  */
 fun Throwable.userMessage(): String = when (this) {
     is MeshException.NoIdentity -> msg
-    is MeshException.NoNode -> "This phone can't be reached yet. Wait for Tor to connect. Groups also need a node to hold their mail: see Network, Advanced."
+    is MeshException.NoNode -> "This phone can't be reached yet. Wait for Tor to connect, then try again."
     is MeshException.InvalidInput -> msg
     is MeshException.NotFound -> msg
     is MeshException.Network -> "Network problem: $msg"

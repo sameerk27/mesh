@@ -111,6 +111,12 @@ fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit, onUseAsNode: () -
                 "Your phones talk to each other directly or through Tor, with no Mesh server in between.",
             ).forEach { Point(it) }
         }
+        // Said before it matters: with no account, nobody can give a lost identity back.
+        Text(
+            "No account also means nobody can restore yours. If you lose this phone without a backup, your identity, " +
+                "contacts and messages are gone. You can make a backup in Settings.",
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 14.sp), color = Mesh.Ink2,
+        )
         error?.let { Text(it, color = Mesh.Red, style = MaterialTheme.typography.bodySmall) }
         Spacer(Modifier.weight(1f))
         if (busy) {
