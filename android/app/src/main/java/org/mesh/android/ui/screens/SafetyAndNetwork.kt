@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -63,6 +64,7 @@ import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NodeRole
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.canHoldMail
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.BackButton
@@ -71,6 +73,7 @@ import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.HelperState
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.NodeKind
@@ -187,21 +190,8 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
         nodes = attempt { repo.io { nodeStatuses() } }.getOrNull() ?: nodes
         localReach = attempt { repo.io { localNode() } }.getOrNull()?.info?.reachability
     }
-    var code by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var removeError by remember { mutableStateOf<String?>(null) }
     var advanced by rememberSaveable { mutableStateOf(false) }
-
-    fun add() {
-        if (busy || code.isBlank()) return
-        busy = true
-        scope.launch {
-            message = runCatching { repo.io { addNode(code.trim()) } }
-                .fold({ code = ""; (if (it.isEmpty()) "You already have that node." else "Node added. Reconnecting…") to false }, { it.userMessage() to true })
-            repo.refresh()
-            busy = false
-        }
-    }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -285,9 +275,10 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 confirmButton = {
                     TextButton(onClick = {
                         removing = null
+                        removeError = null
                         scope.launch {
                             // A failure must show: otherwise the node looks removed but stays in use.
-                            runCatching { repo.io { removeNode(n.id) } }.onFailure { message = it.userMessage() to true }
+                            runCatching { repo.io { removeNode(n.id) } }.onFailure { removeError = it.userMessage() }
                             repo.refresh()
                         }
                     }) { Text("Remove", color = Mesh.Red) }
@@ -295,35 +286,105 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
                 dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel", color = Mesh.Muted) } },
             )
         }
-        // Outside the section below: removing a node reports here too.
-        message?.let { (text, isError) ->
-            Text(
-                text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-            )
-        }
+        removeError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) }
         // Nodes are optional (docs/P13_PLAN.md): contacts reach each other
         // without one, so nobody has to understand them first.
         TextButton(onClick = { advanced = !advanced }, modifier = Modifier.padding(start = 8.dp, top = 12.dp)) {
             Text(if (advanced) "Hide advanced" else "Advanced: use a node", color = Mesh.TealDark)
         }
-        if (advanced) Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                "A node is optional. It holds your messages while your phone is off, and groups need one. It only ever sees scrambled data.",
-                fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp,
-            )
-            OutlinedTextField(
-                value = code, onValueChange = { code = it; message = null },
-                label = { Text("Node code (MESHNODE1:… or /ip4/…/p2p/…)") },
-                modifier = Modifier.fillMaxWidth(), maxLines = 4, shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Mesh.Teal, unfocusedBorderColor = Mesh.Field, focusedContainerColor = Mesh.Surface, unfocusedContainerColor = Mesh.Surface),
-            )
-            PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
-            SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
+        if (advanced) {
+            NodeIntro("A node is optional. It holds your messages while your phone is off, and groups need one. It only ever sees scrambled data.")
+            AddNode(repo, nav)
         }
-        if (advanced) RunANode { nav.navigate(Routes.SETTINGS) }
         AutoDownloadRules(repo)
     }
+}
+
+/**
+ * Where a group that needs a node leads: contacts who offer theirs, which
+ * takes no setting up, then the ways the Network screen has under Advanced.
+ */
+@Composable
+fun UseNodeScreen(repo: MeshRepository, nav: NavHostController) {
+    val ready by rememberLoad(repo) { nodes().canHoldMail() }
+    val offering by rememberLoad(repo) {
+        contacts().filter { c -> c.status == ContactStatus.ACCEPTED && offeredNodes(c.id).isNotEmpty() }
+    }
+    Column(
+        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()
+            .verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
+    ) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Find a node", style = MaterialTheme.typography.headlineSmall)
+        }
+        if (ready?.getOrNull() == true) {
+            Notice(Mesh.TealTint, Mesh.TealDark, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text("This phone uses a node now, so you can start and join groups.", fontSize = 14.sp, lineHeight = 20.sp)
+            }
+        }
+        NodeIntro("A node holds your messages until your phone fetches them. It only ever sees scrambled data.")
+        val friends = offering?.getOrNull()
+        SectionLabel("FROM A CONTACT")
+        if (friends != null && friends.isEmpty()) {
+            NodeIntro("The easiest way is a friend's node. None of your contacts offers one yet; when one does, they appear here.")
+        } else if (friends != null) {
+            Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
+                friends.forEachIndexed { i, c ->
+                    if (i > 0) HorizontalDivider(color = Mesh.LineSoft)
+                    NodeOption(c.displayName, "Can hold messages for you.", action = "Open" to { nav.navigate(Routes.contact(c.id)) })
+                }
+            }
+        }
+        SectionLabel("BY ITS CODE")
+        AddNode(repo, nav)
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
+        modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 8.dp),
+    )
+}
+
+@Composable
+private fun NodeIntro(text: String) {
+    Text(text, fontSize = 14.sp, color = Mesh.Muted, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+}
+
+/** Add a node by its code or QR code, or run one. */
+@Composable
+private fun AddNode(repo: MeshRepository, nav: NavHostController) {
+    val scope = rememberCoroutineScope()
+    var code by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun add() {
+        if (busy || code.isBlank()) return
+        busy = true
+        scope.launch {
+            message = runCatching { repo.io { addNode(code.trim()) } }
+                .fold({ code = ""; (if (it.isEmpty()) "You already have that node." else "Node added. Reconnecting…") to false }, { it.userMessage() to true })
+            repo.refresh()
+            busy = false
+        }
+    }
+
+    Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedTextField(
+            value = code, onValueChange = { code = it; message = null },
+            label = { Text("Node code (MESHNODE1:… or /ip4/…/p2p/…)") },
+            modifier = Modifier.fillMaxWidth(), maxLines = 4, shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Mesh.Teal, unfocusedBorderColor = Mesh.Field, focusedContainerColor = Mesh.Surface, unfocusedContainerColor = Mesh.Surface),
+        )
+        message?.let { (text, isError) -> Text(text, color = if (isError) Mesh.Red else Mesh.TealDark, fontSize = 13.sp) }
+        PrimaryButton(if (busy) "Adding…" else "Add node", ::add, enabled = !busy && code.isNotBlank(), height = 52.dp)
+        SecondaryButton("Scan a node's QR code", { nav.navigate(Routes.scan(ScanMode.NODE)) })
+    }
+    RunANode { nav.navigate(Routes.SETTINGS) }
 }
 
 /** Screen 6: when photos, videos and files download without a tap (§8.3 step 4). */

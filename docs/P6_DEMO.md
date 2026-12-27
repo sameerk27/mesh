@@ -27,7 +27,7 @@ The node prints `UnifiedPush wake sender on`. It only accepts `https` endpoints 
 Build and install as in docs/P4_DEMO.md. The new build adds the UnifiedPush connector and WorkManager.
 
 1. Install **ntfy** on the receiving phone (F-Droid or Play). Open it once. Its default server, ntfy.sh, works. A self-hosted ntfy server works too: set it as the default server in ntfy's settings before the next step.
-2. In Mesh, open **Network**, tap the gear, and under **Push wake-ups** tap **Use ntfy**. Within a few seconds the line reads "Using ntfy. 1 of 1 nodes will wake this phone." If it says none of your nodes sends push wake-ups, the node is running without `--push`.
+2. In Mesh, open **Network**, tap the gear, and under **Push wake-ups** tap **Use ntfy**. The section appears only while Mesh uses a node on a server, since no other node sends push. Within a few seconds the line reads "Using ntfy. 1 of 1 nodes will wake this phone." If it says none of your nodes sends push wake-ups, the node is running without `--push`.
 3. On Android 13 and later, allow notifications when asked (or under **Notifications** on the same screen).
 
 **Done-criterion run.**

@@ -16,7 +16,7 @@ class MessagesAndRulesTest {
         assertEquals("Network problem: timed out.", MeshException.Network("timed out").userMessage())
         assertEquals("Storage problem: disk full.", MeshException.Storage("disk full").userMessage())
         assertEquals(
-            "This phone can't be reached yet. Wait for Tor to connect. Groups also need a node to hold their mail: see Network, Advanced.",
+            "This phone can't be reached yet. Wait for Tor to connect, then try again.",
             MeshException.NoNode("add a community node first").userMessage(),
         )
         assertEquals("That file is too large.", MediaTooLargeException("That file is too large").userMessage())

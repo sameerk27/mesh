@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -64,6 +65,7 @@ import org.mesh.android.core.NetKind
 import org.mesh.android.core.groupKey
 import org.mesh.android.core.inOrder
 import org.mesh.android.core.messagePreview
+import org.mesh.android.core.remindBackup
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.go
@@ -75,6 +77,7 @@ import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ChatSummary
 import org.mesh.ffi.ConnectionInfo
+import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.GroupItem
 import org.mesh.ffi.GroupStatus
 import org.mesh.ffi.HelperState
@@ -85,7 +88,10 @@ import org.mesh.ffi.TorState
 fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     val chats = rememberChats(repo)
     val archived by repo.archived.collectAsState()
-    val requests by rememberLoad(repo) { contacts().count { it.status == org.mesh.ffi.ContactStatus.REQUEST } }
+    val contacts by rememberLoad(repo) { contacts() }
+    val lastBackup by repo.settings.lastBackup.collectAsState()
+    val backupPutOff by repo.settings.backupPutOff.collectAsState()
+    val autoBackup by repo.autoBackup.state.collectAsState()
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
 
@@ -107,7 +113,8 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                 }
             }
             ConnectionStrip(connection, net) { go(nav, Routes.NETWORK) }
-            val pending = requests?.getOrNull() ?: 0
+            val people = contacts?.getOrNull().orEmpty()
+            val pending = people.count { it.status == ContactStatus.REQUEST }
             if (pending > 0) {
                 Row(
                     Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
@@ -119,6 +126,11 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                         color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                     )
                 }
+            }
+            val hasContacts = people.any { it.status == ContactStatus.ACCEPTED }
+            // Automatic backups that fail say so themselves.
+            if (remindBackup(hasContacts, lastBackup > 0 || autoBackup != null, backupPutOff, System.currentTimeMillis())) {
+                BackupCard(onOpen = { nav.navigate(Routes.BACKUP) }, onLater = { repo.settings.putOffBackup() })
             }
             val (away, list) = chats.orEmpty().partition { it.chat in archived }
             when {
@@ -138,6 +150,26 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).size(60.dp),
         ) { Icon(Icons.Filled.Add, contentDescription = "Add contact", modifier = Modifier.size(26.dp)) }
+    }
+}
+
+/** There is somebody to lose now, and no backup that we know of ([remindBackup]): older versions kept no record. */
+@Composable
+private fun BackupCard(onOpen: () -> Unit, onLater: () -> Unit) {
+    Column(
+        Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(Mesh.TealTint).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text("Make a backup", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Text(
+            "If you lose this phone, nobody can restore your identity and contacts without one.",
+            color = Mesh.TealDark, fontSize = 13.sp, lineHeight = 18.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onOpen) { Text("Back up", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+            TextButton(onClick = onLater) { Text("Not now", color = Mesh.TealDark) }
+        }
     }
 }
 

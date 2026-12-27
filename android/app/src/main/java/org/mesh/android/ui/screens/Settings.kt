@@ -60,6 +60,7 @@ import org.mesh.android.core.Appearance
 import org.mesh.android.core.BatteryExemption
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.ThemeChoice
+import org.mesh.android.core.canSendPush
 import org.mesh.android.core.userMessage
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.Push
@@ -85,6 +86,7 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
     val context = LocalContext.current
     val app = context.applicationContext as MeshApp
     val status by rememberLoad(repo) { pushStatus() }
+    val pushNodes by rememberLoad(repo) { nodes().canSendPush() }
     val alwaysOn by repo.settings.alwaysOn.collectAsState()
     val hide by repo.settings.hidePreviews.collectAsState()
     val lastWake by repo.settings.lastWake.collectAsState()
@@ -148,11 +150,17 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
         // ───── Screen 13: staying reachable ─────
         Heading("STAYING REACHABLE")
         Card {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Only a node on a server sends push (§7.5): without one, a push app would do nothing.
+            val canPush = pushNodes?.getOrNull()
+            if (current != null || canPush == true) Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Push wake-ups", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 val st = status?.getOrNull()
                 val label = distributors.firstOrNull { it.packageName == current }?.label ?: current
                 when {
+                    current != null && canPush == false -> {
+                        Body("$label is set up, but does nothing now: only a node on a server can wake this phone, and you use none.")
+                        SecondaryButton("Turn off push", { Push.disable(context); current = null; repo.refresh() })
+                    }
                     current != null -> {
                         val line = when {
                             st == null || st.endpoint == null -> "Waiting for $label…"
@@ -178,10 +186,10 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
                 }
                 pushError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
             }
-            HorizontalDivider(color = Mesh.LineSoft)
+            if (current != null || canPush == true) HorizontalDivider(color = Mesh.LineSoft)
             Toggle(
                 "Always connected",
-                "Keeps a connection open all the time, so messages arrive instantly even without push. " +
+                "Keeps a connection open all the time, so messages arrive instantly. " +
                     "Uses more battery and shows a permanent notification. Without it, Mesh disconnects a minute after you leave it.",
                 alwaysOn,
             ) { app.alwaysOnChanged(it) }
@@ -211,7 +219,7 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Background check", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Body(
-                    "Every 15 minutes Mesh also checks your mailboxes, in case a push goes missing. " +
+                    "Every 15 minutes Mesh also connects and checks for new messages. " +
                         "Android may delay this while the phone is idle." +
                         if (lastWake > 0) " Last check: ${timeLabel(lastWake)}." else "",
                 )
@@ -268,6 +276,22 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             AppLockSettings(repo)
         }
         Heading("BACKUP")
+        Card {
+            BackupSettings(repo)
+            HorizontalDivider(color = Mesh.LineSoft)
+            AutoBackupSettings(repo)
+        }
+    }
+}
+
+/** The backup part of [SettingsScreen] by itself: where the reminder on Chats leads. */
+@Composable
+fun BackupScreen(repo: MeshRepository, nav: NavHostController) {
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        Row(Modifier.padding(start = 4.dp, top = 8.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackButton("Back") { nav.popBackStack() }
+            Text("Backup", style = MaterialTheme.typography.headlineSmall)
+        }
         Card {
             BackupSettings(repo)
             HorizontalDivider(color = Mesh.LineSoft)

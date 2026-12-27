@@ -69,7 +69,9 @@ import org.mesh.android.core.ToSend
 import org.mesh.android.core.canChange
 import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
+import org.mesh.android.core.canHoldMail
 import org.mesh.android.core.groupKey
+import org.mesh.android.core.groupMessage
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
@@ -97,6 +99,22 @@ import org.mesh.ffi.MessageStatus
 /** Largest group, members included (PROTOCOL §5.5, D9). */
 private const val MAX_MEMBERS = 50
 
+/** Why there is no group yet, and the way to change that. */
+@Composable
+private fun NeedsNode(then: String, onSetUp: () -> Unit) {
+    Notice(Mesh.AmberBg, Mesh.AmberInk) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Groups need a node", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "A node is a phone or computer that holds a group's messages until your phone fetches them. " +
+                    "This phone doesn't use one yet. $then",
+                fontSize = 13.sp, lineHeight = 18.sp,
+            )
+            TextButton(onClick = onSetUp) { Text("Find a node", color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold) }
+        }
+    }
+}
+
 // ───────────── new group ─────────────
 
 /** Pick contacts whose app supports groups, then a name (§5.5.4 steps 1–2). */
@@ -108,7 +126,22 @@ fun NewGroupScreen(repo: MeshRepository, nav: NavHostController) {
     var picked by remember { mutableStateOf(setOf<Long>()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // Said first: without a node the core refuses at the end, after a name was typed and people picked.
+    val hasNode by rememberLoad(repo) { nodes().canHoldMail() }
+    val usable = hasNode ?: return
 
+    if (usable.getOrNull() == false) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                BackButton("Back") { nav.popBackStack() }
+                Text("New group", style = MaterialTheme.typography.headlineSmall)
+            }
+            Column(Modifier.padding(20.dp)) {
+                NeedsNode("Chats with one person work without it.") { nav.navigate(Routes.USE_NODE) }
+            }
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BackButton("Back") { nav.popBackStack() }
@@ -123,7 +156,8 @@ fun NewGroupScreen(repo: MeshRepository, nav: NavHostController) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
         )
         Text(
-            "Everyone you add sees every member's name and ID, even people who aren't their contacts.",
+            "Everyone you add sees every member's name and ID, even people who aren't their contacts. " +
+                "To join, each of them needs a node too.",
             fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
@@ -148,7 +182,7 @@ fun NewGroupScreen(repo: MeshRepository, nav: NavHostController) {
                             repo.refresh()
                             nav.navigate(Routes.group(id)) { popUpTo(Routes.NEW_GROUP) { inclusive = true } }
                         }
-                        .onFailure { error = it.userMessage(); busy = false }
+                        .onFailure { error = it.groupMessage(); busy = false }
                 }
             },
         )
@@ -245,6 +279,8 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmDecline by remember { mutableStateOf(false) }
+    val hasNode by rememberLoad(repo) { nodes().canHoldMail() }
+    val noNode = hasNode?.getOrNull() == false
     val g = group?.getOrNull() ?: return
 
     fun answer(accept: Boolean) {
@@ -258,7 +294,7 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
                     nav.popBackStack()
                     if (accept) nav.navigate(Routes.group(groupId))
                 }
-                .onFailure { error = it.userMessage() }
+                .onFailure { error = it.groupMessage() }
             busy = false
         }
     }
@@ -284,6 +320,8 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
                 Notice(Mesh.TealTint, Mesh.TealDark) {
                     Text(if (g.status == GroupStatus.JOINING) "You accepted. Waiting for an admin to add you." else "This invite was answered.")
                 }
+            } else if (noNode) {
+                NeedsNode("Once it does, come back here to join.") { nav.navigate(Routes.USE_NODE) }
             }
             Notice(Mesh.AmberBg, Mesh.AmberInk) {
                 Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -298,7 +336,7 @@ fun GroupInviteScreen(repo: MeshRepository, nav: NavHostController, groupId: Lon
         error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp)) }
         if (g.status == GroupStatus.INVITED) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                PrimaryButton("Join group", onClick = { answer(true) }, enabled = !busy)
+                PrimaryButton("Join group", onClick = { answer(true) }, enabled = !busy && !noNode)
                 SecondaryButton("Decline", onClick = { confirmDecline = true }, danger = true, enabled = !busy)
             }
         }

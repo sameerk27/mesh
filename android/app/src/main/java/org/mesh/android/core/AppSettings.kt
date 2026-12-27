@@ -117,6 +117,24 @@ class AppSettings(context: Context) {
         _lastWake.value = ms
     }
 
+    private val _lastBackup = MutableStateFlow(prefs.getLong(LAST_BACKUP, 0L))
+    /** When a backup was last written, or this phone restored from one; 0 if never. */
+    val lastBackup: StateFlow<Long> = _lastBackup.asStateFlow()
+
+    fun backedUp(ms: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(LAST_BACKUP, ms).apply()
+        _lastBackup.value = ms
+    }
+
+    private val _backupPutOff = MutableStateFlow(prefs.getLong(BACKUP_PUT_OFF, 0L))
+    /** When the user said "Not now" to the backup reminder ([remindBackup]); 0 if never. */
+    val backupPutOff: StateFlow<Long> = _backupPutOff.asStateFlow()
+
+    fun putOffBackup(ms: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(BACKUP_PUT_OFF, ms).apply()
+        _backupPutOff.value = ms
+    }
+
     /** Whether we already asked for the notification permission (API 33+). */
     var askedNotifications: Boolean
         get() = prefs.getBoolean(ASKED_NOTIFICATIONS, false)
@@ -134,6 +152,8 @@ class AppSettings(context: Context) {
         const val LAST_WAKE = "last_wake"
         const val PUSH_ERROR = "push_error"
         const val ASKED_NOTIFICATIONS = "asked_notifications"
+        const val LAST_BACKUP = "last_backup"
+        const val BACKUP_PUT_OFF = "backup_put_off"
         const val NODE_ROLE = "node_role"
         const val DEDICATED_STORAGE = "dedicated_storage_mib"
         const val HELPER_OFFERED = "helper_offered"
