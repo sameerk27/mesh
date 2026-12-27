@@ -25,7 +25,8 @@ import org.mesh.android.R
  * Background wake-ups (PROTOCOL.md §7.5 tiers 2 and 3): a push asks for an
  * expedited run now, and a periodic job checks every 15 minutes in case
  * pushes are missing. Each run connects, drains the mailboxes, lets
- * receipts go out, and disconnects unless the app is open.
+ * receipts go out, and disconnects unless the app is open. It also brings
+ * "Always connected" back after Android stopped it.
  */
 object Wake {
     private const val NOW = "wake-now"
@@ -53,6 +54,11 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     override suspend fun doWork(): Result {
         // Start-up failed (R10): nothing to wake; don't retry in a loop.
         val repo = (applicationContext as MeshApp).repoOrNull() ?: return Result.failure()
+        if (repo.me.value != null && repo.settings.alwaysOn.value && !MeshService.running && !MeshService.start(applicationContext)) {
+            // From the background Android lets us only without battery
+            // optimisation; otherwise the user has to open Mesh.
+            repo.notifier.connectionStopped()
+        }
         return runCatching { repo.wake() }
             .onFailure { Log.w("MeshWake", "wake failed", it) }
             .fold({ Result.success() }, { Result.retry() })

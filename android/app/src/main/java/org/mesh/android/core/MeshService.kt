@@ -26,7 +26,8 @@ import org.mesh.android.R
  *
  * - **Always connected** (default, screen 13): all the time, as a
  *   `specialUse` service on Android 14+ (§10.2; no 6-hour limit), restarted
- *   after a reboot by [BootReceiver].
+ *   after a reboot by [BootReceiver], and by [WakeWorker] if Android stopped
+ *   it.
  * - **App open** (when that is turned off): while the UI is visible plus a
  *   short grace period, as a `dataSync` service.
  *
@@ -99,6 +100,7 @@ class MeshService : Service() {
                 else -> {
                     opened = r
                     r.hold(HOLD)
+                    r.notifier.connectionBack()
                     cm.registerDefaultNetworkCallback(callback)
                 }
             }
@@ -116,6 +118,7 @@ class MeshService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        running = false
         if (opened != null) {
             runCatching { cm.unregisterNetworkCallback(callback) }
             repo.release(HOLD)
@@ -148,6 +151,7 @@ class MeshService : Service() {
         return runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(always), type) }
             .onFailure { android.util.Log.w("MeshService", "could not start in the foreground", it) }
             .isSuccess
+            .also { running = it }
     }
 
     private fun dataSyncType() =
@@ -171,12 +175,18 @@ class MeshService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val HOLD = "service"
 
-        /** Start or update the service. Only from the foreground or boot. */
-        fun start(context: Context) {
-            runCatching {
-                ContextCompat.startForegroundService(context, Intent(context, MeshService::class.java))
-            }
-        }
+        /** Whether the service is there. A new process starts without one. */
+        @Volatile var running = false
+            private set
+
+        /**
+         * Start or update the service. Android 12+ allows it only from the
+         * foreground, at boot, or without battery optimisation. False if it
+         * refused.
+         */
+        fun start(context: Context): Boolean = runCatching {
+            ContextCompat.startForegroundService(context, Intent(context, MeshService::class.java))
+        }.isSuccess
 
         fun stop(context: Context) = context.stopService(Intent(context, MeshService::class.java))
     }

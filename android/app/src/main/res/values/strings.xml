@@ -10,6 +10,7 @@
     <string name="channel_messages">Messages</string>
     <string name="channel_requests">Contact requests</string>
     <string name="channel_backups">Backups</string>
+    <string name="channel_problems">Connection problems</string>
     <string name="unlock_title">Unlock Mesh</string>
     <string name="confirm_title">Confirm it\'s you</string>
     <string name="notify_new_message">New message</string>
@@ -21,6 +22,8 @@
     <string name="notify_request_text">%1$s wants to chat</string>
     <string name="notify_request_hidden">Someone wants to chat</string>
     <string name="notify_backup_failed">Automatic backup failed</string>
+    <string name="notify_stopped">Mesh isn\'t always connected</string>
+    <string name="notify_stopped_text">Android stopped it in the background, so messages may come late. Tap to connect again.</string>
     <plurals name="new_messages">
         <item quantity="one">%d new message</item>
         <item quantity="other">%d new messages</item>

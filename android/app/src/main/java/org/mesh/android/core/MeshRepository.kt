@@ -9,6 +9,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,6 +105,10 @@ class MeshRepository(context: Context) : EventListener {
     /** App lock (screen 14). */
     val lock = AppLock(context)
 
+    /** Keeps the core online while something needs it (§7.5 tiers). */
+    private val presence = Presence(scope, networking(), onUp = { wentOnline() }, onDown = { wentOffline() })
+    private val wakeSeq = AtomicLong()
+
     init {
         MediaPrep.cleanUp(context)
         sweepPlaintext(context)
@@ -144,15 +149,6 @@ class MeshRepository(context: Context) : EventListener {
     private val _pendingChat = MutableStateFlow<Long?>(null)
     /** A notification was tapped: open this chat, then [chatShown]. */
     val pendingChat: StateFlow<Long?> = _pendingChat.asStateFlow()
-
-    // Presence: the core is online while anything holds it (§7.5 tiers).
-    private val holds = mutableSetOf<String>()
-    private val presence = Mutex()
-    private var online = false
-    private var wakeSeq = 0L
-    /** A failed start is tried again after this long (doubling, capped). */
-    private var startBackoffMs = START_RETRY_MIN_MS
-    private var startRetry: Job? = null
 
     /** Held while online. Without it many phones drop the multicast that finds contacts on the same Wi-Fi. */
     private val multicast by lazy {
@@ -726,62 +722,42 @@ class MeshRepository(context: Context) : EventListener {
      * Keep the core online for `reason` until [release]. Reasons: the
      * foreground service (app open or always-on) and each wake-up run.
      */
-    fun hold(reason: String): Job {
-        synchronized(holds) { holds.add(reason) }
-        return reconcile()
+    fun hold(reason: String): Job = presence.hold(reason)
+
+    fun release(reason: String): Job = presence.release(reason)
+
+    // A function, as `client` opens after `presence` is there.
+    private fun networking() = object : Networking {
+        override suspend fun start() = client.start()
+        override suspend fun stop() = client.stop()
+
+        // Without an identity the core has nothing to go online as.
+        override suspend fun isRunning(): Boolean? =
+            if (_me.value == null) null else runCatching { client.connection().online }.getOrNull()
     }
 
-    fun release(reason: String): Job {
-        synchronized(holds) { holds.remove(reason) }
-        return reconcile()
-    }
-
-    /** Start or stop the core to match [holds]; transitions run one at a time. */
-    private fun reconcile(): Job = scope.launch {
-        presence.withLock {
-            val want = synchronized(holds) { holds.isNotEmpty() }
-            if (want == online) return@withLock
-            if (want) {
-                val started = runCatching { client.start() }
-                if (started.isFailure) {
-                    // The core keeps working offline; stay "not online" so
-                    // the next reconcile tries again, and schedule one.
-                    Log.w(TAG, "start failed; retrying in ${startBackoffMs / 1000} s", started.exceptionOrNull())
+    private fun wentOnline() {
+        runCatching { multicast?.acquire() }
+        if (poller?.isActive != true) {
+            // Only while a screen shows it (A8): always-connected mode
+            // otherwise asked the core every 4 s with nobody looking.
+            poller = scope.launch {
+                while (isActive) {
+                    _uiVisible.first { it }
                     _connection.value = runCatching { client.connection() }.getOrNull()
-                    val wait = startBackoffMs
-                    startBackoffMs = (startBackoffMs * 2).coerceAtMost(START_RETRY_MAX_MS)
-                    startRetry?.cancel()
-                    startRetry = scope.launch {
-                        delay(wait)
-                        reconcile()
-                    }
-                    return@withLock
+                    delay(4_000)
                 }
-                startBackoffMs = START_RETRY_MIN_MS
-                online = true
-                runCatching { multicast?.acquire() }
-                if (poller?.isActive != true) {
-                    // Only while a screen shows it (A8): always-connected mode
-                    // otherwise asked the core every 4 s with nobody looking.
-                    poller = scope.launch {
-                        while (isActive) {
-                            _uiVisible.first { it }
-                            _connection.value = runCatching { client.connection() }.getOrNull()
-                            delay(4_000)
-                        }
-                    }
-                }
-            } else {
-                poller?.cancel()
-                poller = null
-                startRetry?.cancel()
-                runCatching { client.stop() }
-                online = false
-                runCatching { multicast?.release() }
-                _connection.value = runCatching { client.connection() }.getOrNull()
             }
-            refresh()
         }
+        refresh()
+    }
+
+    private suspend fun wentOffline() {
+        poller?.cancel()
+        poller = null
+        runCatching { multicast?.release() }
+        _connection.value = runCatching { client.connection() }.getOrNull()
+        refresh()
     }
 
     /**
@@ -791,7 +767,7 @@ class MeshRepository(context: Context) : EventListener {
      */
     suspend fun wake(): Int {
         if (_me.value == null) return 0
-        val reason = synchronized(holds) { "wake-${wakeSeq++}" }
+        val reason = "wake-${wakeSeq.getAndIncrement()}"
         hold(reason).join()
         try {
             return withContext(Dispatchers.IO) { client.onWake().toInt() }
@@ -930,9 +906,7 @@ class MeshRepository(context: Context) : EventListener {
             runCatching { client.onNetworkChanged() }
             _connection.value = runCatching { client.connection() }.getOrNull()
         }
-        // A start that failed for want of a network: try again now.
-        startBackoffMs = START_RETRY_MIN_MS
-        reconcile()
+        presence.retryNow()
     }
 
     // ───── EventListener: background thread, never block ─────
@@ -1011,6 +985,8 @@ class MeshRepository(context: Context) : EventListener {
     override fun onResync() = guard("onResync") {
         _me.value = runCatching { client.me() }.getOrNull()
         notifier.chatsShown().forEach { followShown(it) }
+        // The core restarted itself, for a new node say. It may have failed.
+        presence.check()
         refresh()
     }
 
@@ -1036,8 +1012,6 @@ class MeshRepository(context: Context) : EventListener {
         private const val STARTING_WAIT_MS = 15_000L
         /** Android gives a receiver 10 seconds. */
         private const val RECEIVER_MS = 8_000L
-        private const val START_RETRY_MIN_MS = 5_000L
-        private const val START_RETRY_MAX_MS = 5 * 60_000L
     }
 }
 

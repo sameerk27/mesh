@@ -836,6 +836,13 @@ impl<'c> Db<'c> {
         Ok(())
     }
 
+    /// Put a new envelope in the place of one the recipient couldn't read. If
+    /// the old one waits in a mailbox ([`Db::outbox_hold`]), this one doesn't
+    /// yet. Returns whether the entry still existed.
+    pub fn outbox_reseal(&self, seq: i64, envelope: &[u8]) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE outbox SET envelope = ?2, held = 0 WHERE seq = ?1", params![seq, envelope])? == 1)
+    }
+
     /// Only an intermittent mailbox took this entry: keep it, retry it
     /// directly from `next_attempt_ms` on (§7.6.6).
     pub fn outbox_hold(&self, seq: i64, next_attempt_ms: u64) -> Result<()> {
@@ -1892,6 +1899,13 @@ mod tests {
         assert!(db.outbox_heads().unwrap().iter().all(|r| r.seq != a2));
         assert_eq!(db.outbox_retry_all_now(20).unwrap(), 1);
         assert_eq!(db.outbox_entry(a1).unwrap().unwrap().next_attempt_ms, 20);
+
+        // Held, it is no longer in the way; encrypted again, it comes first.
+        db.outbox_hold(a1, 600).unwrap();
+        assert!(db.outbox_heads().unwrap().iter().any(|r| r.seq == a2));
+        assert!(db.outbox_reseal(a1, b"a1 again").unwrap());
+        assert!(db.outbox_heads().unwrap().iter().all(|r| r.seq != a2));
+        assert_eq!(db.outbox_entry(a1).unwrap().unwrap().envelope, b"a1 again");
 
         assert!(db.outbox_remove(a1).unwrap());
         assert!(!db.outbox_remove(a1).unwrap());

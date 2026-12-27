@@ -414,21 +414,21 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             dismissButton = { TextButton(onClick = { confirmUnblock = false }) { Text("Cancel") } },
         )
     }
+    // Deleting or blocking them ends that (another contact may offer the same node).
+    val nodeGoes = when {
+        offered?.getOrNull().orEmpty().none { it.nodeId != null } -> ""
+        connection?.nodes == 1u ->
+            "If your node is theirs, Mesh stops using it, and messages can't wait for you while this phone is off until you add another. "
+        else -> "If one of your nodes is theirs, Mesh stops using it. "
+    }
     if (confirmRemove) {
-        val usesTheirNode = offered?.getOrNull().orEmpty().any { it.nodeId != null }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirmRemove = false },
             title = { Text("Delete ${c.displayName}?") },
             text = {
                 Text(
                     "They leave your contacts, and your chat is deleted from this phone. They can no longer reach you, and aren't told. " +
-                        "Groups you share stay. " +
-                        when {
-                            !usesTheirNode -> ""
-                            connection?.nodes == 1u ->
-                                "If your node is theirs, Mesh stops using it, and messages can't wait for you while this phone is off until you add another. "
-                            else -> "If one of your nodes is theirs, Mesh stops using it. "
-                        } +
+                        "Groups you share stay. " + nodeGoes +
                         "To talk again, scan their code. They could still scan yours and send you a request; to stop that, block them instead.",
                 )
             },
@@ -472,7 +472,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             title = { Text("Block ${c.displayName}?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("You won't get their messages any more. You can unblock them later here.")
+                    Text("You won't get their messages any more. ${nodeGoes}You can unblock them later here.")
                     // Stay here on failure: leaving would look as if they were blocked.
                     blockError?.let { Text("Not blocked: $it", color = Mesh.Red, fontSize = 14.sp) }
                 }

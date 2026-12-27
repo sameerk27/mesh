@@ -989,6 +989,34 @@ async fn removing_a_contact_leaves_their_node() {
     }
 }
 
+/// So does blocking one: their node would go on seeing our address and when
+/// we are online. The card our other contacts get doesn't name it any more.
+#[tokio::test]
+async fn blocking_a_contact_leaves_their_node() {
+    const HOME: &str = "/dns4/home.example/udp/4001/quic-v1/p2p/12D3KooWHome";
+    let net = FakeNet::new(29, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    let carol = Peer::mem(&net, "Carol");
+    bob.core.add_paired_node(HOME).unwrap();
+    let (bob_id, _) = pair(&alice, &bob);
+    let (carol_id, _) = pair(&alice, &carol);
+    let node = alice.core.use_offered_node(bob_id, HOME).unwrap();
+    let carol_knows = || carol.core.contact_node_addrs().unwrap().contains(&HOME.to_string());
+    until("Carol learns of the node", 10, carol_knows).await;
+
+    assert!(alice.core.block_contact(bob_id).unwrap());
+    assert!(alice.core.nodes().unwrap().iter().all(|n| n.id != node));
+    assert!(!alice.core.nodes().unwrap().is_empty(), "our other nodes stay");
+    until("Carol forgets it", 10, || !carol_knows()).await;
+    alice.core.unblock_contact(bob_id).unwrap();
+    assert!(alice.core.nodes().unwrap().iter().all(|n| n.id != node), "unblocking doesn't take it again");
+    assert!(!alice.core.block_contact(carol_id).unwrap(), "she offers no node");
+    for p in [alice, bob, carol] {
+        p.stop().await;
+    }
+}
+
 /// P11-d: after unblocking, both sides can message again.
 #[tokio::test]
 async fn an_unblocked_contact_can_message_again() {

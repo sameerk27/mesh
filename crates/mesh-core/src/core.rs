@@ -458,10 +458,10 @@ fn take_node(db: &Db<'_>, contact: ContactId, addrs: &[String], availability: u3
     Ok(id)
 }
 
-/// Stop using the nodes we have from `contact`, who is about to be removed:
-/// their owner would go on seeing our address and when we are online. One that
-/// another contact offers too is from that contact now. Returns whether a node
-/// went.
+/// Stop using the nodes we have from `contact`, who is about to be removed or
+/// blocked: their owner would go on seeing our address and when we are online.
+/// One that another contact offers too is from that contact now. Returns
+/// whether a node went.
 fn leave_nodes_of(db: &Db<'_>, contact: ContactId) -> Result<bool> {
     let mut left = false;
     for n in db.nodes()? {
@@ -643,6 +643,31 @@ impl Inner {
             }
         }
         route_of(&c).ok()
+    }
+
+    /// Their phone couldn't read `row` (§6.4): encrypt its message again, on
+    /// the session we write on by now, and keep that in its place. Returns it
+    /// with the session's ID, or `None` if the message is gone; then so is
+    /// the entry.
+    pub(crate) fn seal_again(&self, row: &OutboxRow) -> Result<Option<(Vec<u8>, String)>> {
+        let sealed = {
+            let mut st = self.lock();
+            let State { store, me, .. } = &mut *st;
+            let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+            store.write(|db| {
+                let m = row.message_id.as_ref().map(|id| db.message(id)).transpose()?.flatten();
+                let (Some(Ok(p)), Some(c)) = (m.map(payload_again), db.contact(row.contact_id)?) else {
+                    db.outbox_remove(row.seq)?;
+                    return Ok(None);
+                };
+                let (env, session) = seal_next(db, me, &c, row.group, p)?;
+                Ok::<_, CoreError>(db.outbox_reseal(row.seq, &env)?.then_some((env, session)))
+            })?
+        };
+        if sealed.is_none() {
+            self.wake.notify_one(); // for what was behind it
+        }
+        Ok(sealed)
     }
 
     /// Seal "typing" for a contact, unless something is still queued for
@@ -1017,14 +1042,45 @@ pub(crate) fn enqueue_via(
     p: Payload,
     message_id: Option<&MessageId>,
 ) -> Result<()> {
+    let (env, _) = seal_next(db, me, c, group, p)?;
+    db.push_outbox_to(c.id, group, message_id, &env, now_ms())?;
+    Ok(())
+}
+
+/// Encrypt `p` for contact `c` on the session we write on, or on a new one.
+/// Returns the envelope and the session's ID.
+fn seal_next(db: &Db<'_>, me: &mut Me, c: &ContactRow, group: Option<GroupRef>, p: Payload) -> Result<(Vec<u8>, String)> {
     let card = card_of(c)?;
     let mut session = match db.sending_session(c.id)? {
         Some(s) => OlmSession::from_pickle(&s.pickle, &me.pickle_key)?,
         None => open_outbound(db, me, c, group, &card, None)?,
     };
     let env = seal(&mut session, me, &card, p)?;
-    db.push_outbox_to(c.id, group, message_id, &env, now_ms())?;
-    save_session(db, me, c.id, &session)
+    save_session(db, me, c.id, &session)?;
+    Ok((env, session.session_id()))
+}
+
+/// What we sent as message `m`, to send it again. The ID stays the same, so
+/// whoever has it already shows it once.
+fn payload_again(m: MessageRow) -> Result<Payload> {
+    let expire_after_s = changes::lasted(&m);
+    let body = match m.kind {
+        MessageKind::Text => Body::Text(Text {
+            body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))?,
+        }),
+        MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
+        MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
+        MessageKind::Deleted => return Err(CoreError::CannotRetry("this message was deleted")),
+    };
+    Ok(Payload {
+        message_id: m.id.to_vec(),
+        sent_at_ms: m.sent_at_ms,
+        reply_to: m.reply_to.map(|r| r.to_vec()),
+        group: None,
+        expire_after_s,
+        body: Some(body),
+        padding: Vec::new(),
+    })
 }
 
 /// Start an outbound session with a claimed one-time key (§7.4) or the
@@ -1682,38 +1738,48 @@ impl MeshCore {
     /// Block a contact: drop their envelopes and anything queued for them,
     /// and rotate our locator secret so they can no longer find where we
     /// are (§6.3). The other contacts get our new card.
-    pub fn block_contact(&self, id: ContactId) -> Result<()> {
-        let rotated = {
+    ///
+    /// As when removing them, we stop using nodes we have from them, and our
+    /// groups learn it. Returns whether there were any: a running
+    /// [`crate::Agent`] keeps to its nodes until it restarts.
+    pub fn block_contact(&self, id: ContactId) -> Result<bool> {
+        let mut events = Vec::new();
+        let left_node = {
             let mut st = self.inner.lock();
-            let State { store, me, .. } = &mut *st;
+            let State { store, me, groups } = &mut *st;
             let me_ref = me.as_mut();
             let mut fresh: Option<Zeroizing<[u8; 32]>> = None;
-            store.write(|db| {
+            let left_node = store.write(|db| {
                 let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
                 let had_our_card = c.state == ContactState::Accepted;
+                // Before the new cards go out, so that they don't name them.
+                let left_node = leave_nodes_of(db, id)?;
                 db.set_contact_state(id, ContactState::Blocked)?;
                 db.outbox_clear_contact(id)?;
                 changes::share_photo_again(db, id)?;
                 // Their deposits are refused once the node deletes the inbox (§7.2).
                 db.retire_contact_inboxes(id)?;
-                if had_our_card && let Some(me) = me_ref {
-                    fresh = Some(rotate_locator_secret(db, me)?);
+                if let Some(me) = me_ref {
+                    if had_our_card {
+                        fresh = Some(rotate_locator_secret(db, me)?);
+                    }
+                    if left_node {
+                        // Members would go on leaving messages for us there.
+                        Cx::new(db, me, groups, &mut events).refresh_own_group_cards()?;
+                    }
                 }
-                Ok::<_, CoreError>(())
+                Ok::<_, CoreError>(left_node)
             })?;
             // Only once the transaction committed does memory follow.
             if let (Some(ls), Some(me)) = (fresh, me.as_mut()) {
                 me.locator_secret = ls;
-                true
-            } else {
-                false
             }
+            self.emit_all(events);
+            left_node
         };
-        if rotated {
-            self.inner.locator_wake.notify_one();
-            self.wake();
-        }
-        Ok(())
+        self.inner.locator_wake.notify_one();
+        self.wake();
+        Ok(left_node)
     }
 
     /// Remove a contact and our chat with them, on this phone only; they
@@ -1899,24 +1965,7 @@ impl MeshCore {
                 let contact = m.contact_id.ok_or(CoreError::NoSuchContact)?;
                 let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
                 check_direct(&c)?;
-                let expire_after_s = changes::lasted(&m);
-                let body = match m.kind {
-                    MessageKind::Text => Body::Text(Text {
-                        body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))?,
-                    }),
-                    MessageKind::Media => Body::Media(mesh_proto::MediaManifest::decode(m.body.as_slice())?),
-                    MessageKind::System => return Err(CoreError::CannotRetry("system lines aren't sent")),
-                    MessageKind::Deleted => return Err(CoreError::CannotRetry("this message was deleted")),
-                };
-                let p = Payload {
-                    message_id: id.to_vec(),
-                    sent_at_ms: m.sent_at_ms,
-                    reply_to: m.reply_to.map(|r| r.to_vec()),
-                    group: None,
-                    expire_after_s,
-                    body: Some(body),
-                    padding: Vec::new(),
-                };
+                let p = payload_again(m)?;
                 db.requeue_failed(id)?;
                 enqueue(db, me, &c, p, Some(id))?;
                 Ok(contact)
@@ -2480,6 +2529,9 @@ fn receive_in_tx(
         // They started a new session: perhaps they removed us once and lost
         // our photo, so they get it again.
         db.set_photo_sent(contact.id, None)?;
+        // Or their phone came back from a backup, and couldn't read what we
+        // wrote on the old one. Now it can (`Inner::seal_again`).
+        db.retry_contact_now(contact.id, now)?;
     }
     db.mark_seen(hash, now)?;
     // The ratchet has moved on and is saved. A payload we can't use (bad

@@ -8,7 +8,7 @@ On one machine, `cargo test -p mesh-core --test wake` runs the network half: Bob
 
 1. **Push (default).** A UnifiedPush distributor app on the phone (ntfy, for example) gives Mesh an endpoint URL. Mesh hands it to every mailbox node with `Register`. When an envelope is deposited, the node POSTs an empty body to that URL. The distributor wakes Mesh, which connects, drains its mailboxes, lets delivery receipts out, shows notifications and disconnects. The distributor only ever learns that something arrived.
 2. **Every 15 minutes (fallback).** A WorkManager job does the same check. It needs no setup. Android may stretch the interval while the phone is idle (Doze).
-3. **Always connected (on by default since 2026-12-26).** A foreground service keeps the connection open all the time. On Android 14 and later it is a `specialUse` service, so the 6-hour `dataSync` limit doesn't apply. It comes back after a reboot.
+3. **Always connected (on by default since 2026-12-26).** A foreground service keeps the connection open all the time. On Android 14 and later it is a `specialUse` service, so the 6-hour `dataSync` limit doesn't apply. It comes back after a reboot, and within about 15 minutes if Android stopped it. Android 12 and later allow that only without battery optimisation; otherwise a notification asks to open Mesh.
 
 Push is rate limited to one per minute per account. The first message after a quiet minute wakes the phone at once. A message that lands within a minute of the previous push waits for the end of that minute.
 

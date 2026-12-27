@@ -22,7 +22,7 @@ use mesh_net::{Multiaddr, NetHandle, PeerId, is_onion, is_relayed, peer_id_from_
 use mesh_proto::{Envelope, Locator, MailboxRef, MailboxRequest, MbxDeposit, MbxStatus, Message, availability, mailbox_request};
 use tokio::time::timeout;
 
-use crate::transport::{BoxFuture, Delivery, Route, SealFn, Transport, TransportError};
+use crate::transport::{BoxFuture, Delivery, Route, SealFn, Transport, TransportError, UNREADABLE};
 
 /// How an envelope actually travelled; finer than [`Delivery`], for the CLI
 /// and tests (BUILD_PLAN P3 checks the first paths). Best first.
@@ -44,6 +44,20 @@ impl Path {
             Path::Relay => Delivery::Relayed,
             Path::Mailbox => Delivery::Mailbox,
         }
+    }
+}
+
+/// The contact's device took an envelope.
+#[derive(Debug, Clone, Copy)]
+struct Taken {
+    path: Path,
+    /// Whether it could read it.
+    read: bool,
+}
+
+impl Taken {
+    fn delivery(self) -> Delivery {
+        if self.read { self.path.delivery() } else { Delivery::Unreadable }
     }
 }
 
@@ -267,7 +281,7 @@ impl Shared {
         let mut refused = HashSet::new();
         if !self.policy.force_mailbox {
             match self.direct(&route, &envelope).await {
-                Ok(path) => return Ok((path.delivery(), path)),
+                Ok(taken) => return Ok((taken.delivery(), taken.path)),
                 Err(e) => why.push(e),
             }
         }
@@ -276,7 +290,7 @@ impl Shared {
         }
         if !device_onions.is_empty() {
             match self.through_tor(&route, device_onions, &envelope).await {
-                Ok(path) => return Ok((path.delivery(), path)),
+                Ok(taken) => return Ok((taken.delivery(), taken.path)),
                 Err(e) => why.push(e),
             }
         }
@@ -286,9 +300,9 @@ impl Shared {
         // They may have connected to us while we tried all that.
         if !self.policy.force_mailbox
             && let Ok(peer) = peer_id_from_device_key(&route.device_key)
-            && let Some(path) = self.send_msg(peer, &envelope).await
+            && let Some(taken) = self.send_msg(peer, &envelope).await
         {
-            return Ok((path.delivery(), path));
+            return Ok((taken.delivery(), taken.path));
         }
         if !route.direct_only && order.is_empty() {
             why.push("no mailbox".into());
@@ -305,12 +319,12 @@ impl Shared {
     }
 
     /// Steps 1 and 2.
-    async fn direct(&self, route: &Route, envelope: &Envelope) -> Result<Path, String> {
+    async fn direct(&self, route: &Route, envelope: &Envelope) -> Result<Taken, String> {
         let ik = route.identity_key;
         let card_peer = peer_id_from_device_key(&route.device_key).map_err(|e| e.to_string())?;
         if self.connected(card_peer).await.is_some()
-            && let Some(path) = self.send_msg(card_peer, envelope).await {
-                return Ok(path);
+            && let Some(taken) = self.send_msg(card_peer, envelope).await {
+                return Ok(taken);
             }
         if recently(&self.unreachable, &ik, DIRECT_BACKOFF) {
             return Err("recently unreachable".into());
@@ -321,14 +335,14 @@ impl Shared {
     }
 
     /// Step 2: dial the device, then send.
-    async fn dial_and_send(&self, route: &Route, card_peer: PeerId, envelope: &Envelope) -> Result<Path, String> {
+    async fn dial_and_send(&self, route: &Route, card_peer: PeerId, envelope: &Envelope) -> Result<Taken, String> {
         let peer = self.dial(route, card_peer).await?;
         self.send_msg(peer, envelope).await.ok_or_else(|| "no ACK".into())
     }
 
     /// Step 4: the contact's phone at its onion address. It lets us in once
     /// they have added us too.
-    async fn through_tor(&self, route: &Route, addrs: Vec<Multiaddr>, envelope: &Envelope) -> Result<Path, String> {
+    async fn through_tor(&self, route: &Route, addrs: Vec<Multiaddr>, envelope: &Envelope) -> Result<Taken, String> {
         let peer = self.dial_onion(route, addrs).await?;
         self.send_msg(peer, envelope).await.ok_or_else(|| "onion: no ACK".into())
     }
@@ -433,12 +447,12 @@ impl Shared {
         conns.iter().map(|c| if c.relayed { Path::Relay } else if c.tor() { Path::Tor } else { Path::Direct }).min()
     }
 
-    async fn send_msg(&self, peer: PeerId, envelope: &Envelope) -> Option<Path> {
+    async fn send_msg(&self, peer: PeerId, envelope: &Envelope) -> Option<Taken> {
         let path = self.connected(peer).await?;
         // libp2p gives up on its own before this.
         let patience = if path == Path::Tor { ONION_REQUEST } else { REQUEST };
         match timeout(patience, self.net.send_envelope(peer, Vec::new(), envelope.clone())).await {
-            Ok(Ok(ack)) if ack.ok => Some(path),
+            Ok(Ok(ack)) if ack.ok => Some(Taken { path, read: ack.error != UNREADABLE }),
             Ok(Ok(ack)) => {
                 tracing::info!(%peer, error = %ack.error, "peer refused envelope");
                 None

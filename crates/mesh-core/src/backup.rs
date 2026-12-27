@@ -359,6 +359,83 @@ mod tests {
         }
     }
 
+    /// §6.4: a restored phone can't read what people wrote while it was being
+    /// set up. Their phones encrypt it again, and nothing waits behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_was_written_meanwhile_reaches_the_restored_phone() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn texts(core: &MeshCore, contact: i64) -> Vec<String> {
+            let text = |m: MessageView| match m.body {
+                MessageBody::Text(t) => Some(t),
+                _ => None,
+            };
+            core.messages(contact).unwrap().into_iter().filter_map(text).collect()
+        }
+        let net = FakeNet::new(11, Faults::default());
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, alice_pump) = online(&net, Store::open(dir.path().join("a.db"), &[1; 32]).unwrap(), "Alice", None);
+        let (bob, bob_pump) = online(&net, Store::open_in_memory(&[2; 32]).unwrap(), "Bob", None);
+        let to_bob = alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
+        let to_alice = bob.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        let file = dir.path().join("mesh.backup");
+        for i in 0..4 {
+            if i == 2 {
+                alice.export_backup_with(&file, "a long passphrase", false, FAST).unwrap();
+            }
+            alice.send_text(to_bob, &format!("a{i}"), None).unwrap();
+            until("Bob reads it", || texts(&bob, to_alice).contains(&format!("a{i}"))).await;
+            bob.send_text(to_alice, &format!("b{i}"), None).unwrap();
+            until("Alice reads it", || texts(&alice, to_bob).contains(&format!("b{i}"))).await;
+        }
+        until("nothing on its way", || alice.outbox_len().unwrap() == 0 && bob.outbox_len().unwrap() == 0).await;
+        alice_pump.abort();
+        alice.shutdown().await;
+
+        // Her phone is gone, and there is no mailbox. Bob goes on writing.
+        let ik = alice.identity_key().unwrap();
+        let _inbox = net.register(ik, false);
+        net.set_online(&ik, false);
+        bob.send_text(to_alice, "m0", None).unwrap();
+        bob.set_timer(to_alice, 7 * 86_400).unwrap(); // not a message: nothing to encrypt again
+        bob.send_text(to_alice, "m1", None).unwrap();
+        bob.send_text(to_alice, "m2", None).unwrap();
+        assert!(bob.outbox_len().unwrap() >= 4);
+
+        // The new phone answers for itself, once its core is open.
+        let phone: Arc<OnceLock<Arc<MeshCore>>> = Arc::default();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let (core, count) = (phone.clone(), refused.clone());
+        net.set_device(&ik, move |envelope| {
+            let answer = crate::transport::ack(&core.wait().receive(envelope));
+            if answer.error == crate::transport::UNREADABLE {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            answer
+        });
+        net.set_online(&ik, true);
+        let path = dir.path().join("restored.db");
+        restore_backup(&file, "a long passphrase", &path, &[9; 32]).unwrap();
+        let restored = Arc::new(MeshCore::open(Store::open(&path, &[9; 32]).unwrap(), net.transport(), Config::default()).unwrap());
+        assert!(phone.set(restored.clone()).is_ok());
+
+        until("what Bob wrote meanwhile", || {
+            let got = texts(&restored, to_bob);
+            ["m0", "m1", "m2"].iter().all(|m| got.iter().filter(|t| t == m).count() == 1)
+        })
+        .await;
+        assert!(refused.load(Ordering::Relaxed) >= 4, "the old session is of no use to the new phone");
+        until("nothing left at Bob's", || bob.outbox_len().unwrap() == 0).await;
+        bob.send_text(to_alice, "m3", None).unwrap();
+        until("the next one", || texts(&restored, to_bob).contains(&"m3".to_string())).await;
+        restored.send_text(to_bob, "I'm back", None).unwrap();
+        until("Alice's answer", || texts(&bob, to_alice).contains(&"I'm back".to_string())).await;
+        bob_pump.abort();
+        bob.shutdown().await;
+        restored.shutdown().await;
+    }
+
     #[tokio::test]
     async fn damaged_backups_are_refused() {
         let dir = tempfile::tempdir().unwrap();

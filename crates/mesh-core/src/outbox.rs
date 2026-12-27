@@ -15,7 +15,7 @@ use mesh_store::{ContactId, DeliveryStatus, OutboxRow, TransferState};
 use tokio::task::JoinSet;
 
 use crate::core::{Inner, now_ms};
-use crate::transport::{Delivery, TransportError};
+use crate::transport::{Delivery, TransportError, UNREADABLE};
 
 /// Retry delay after `attempts` failures: `base · 2^(attempts−1)`, capped,
 /// plus up to 10% jitter so many queued messages don't retry in lockstep.
@@ -39,7 +39,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
         inner.housekeeping();
         let now = now_ms();
         let mut next_due = inner.expire();
-        for head in inner.outbox_heads() {
+        for mut head in inner.outbox_heads() {
             if in_flight.contains(&head.contact_id) {
                 continue;
             }
@@ -49,6 +49,23 @@ pub(crate) async fn run(inner: Arc<Inner>) {
             }
             let Some(mut route) = inner.route(&head) else { continue };
             route.direct_only = head.held;
+            let mut sealed_on = None;
+            if head.last_error.as_deref() == Some(UNREADABLE) {
+                match inner.seal_again(&head) {
+                    Ok(Some((envelope, session))) => {
+                        head.envelope = envelope;
+                        sealed_on = Some(session);
+                        // A copy that waits in their mailbox is no use either.
+                        head.held = false;
+                        route.direct_only = false;
+                    }
+                    Ok(None) => continue, // deleted meanwhile
+                    Err(e) => {
+                        tracing::warn!(error = %e, seq = head.seq, "could not encrypt a message again; will retry");
+                        continue;
+                    }
+                }
+            }
             // One that is held also waits at their helper, so no hurry.
             let cap = if route.device_addrs.is_empty() || head.held {
                 inner.config.retry_cap
@@ -64,7 +81,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
                 // The network changed meanwhile: failing on the old one is no
                 // reason to wait long.
                 let cap = if inner.retry_round.load(Ordering::Relaxed) == round { cap } else { inner.config.retry_base };
-                inner.on_send_result(&head, result, cap);
+                inner.on_send_result(&head, sealed_on.as_deref(), result, cap);
                 contact
             });
         }
@@ -88,14 +105,20 @@ pub(crate) async fn run(inner: Arc<Inner>) {
 
 impl Inner {
     /// Apply a transport result to the outbox and the message status. `cap`
-    /// is the longest to wait before the next try.
-    pub(crate) fn on_send_result(&self, row: &OutboxRow, result: Result<Delivery, TransportError>, cap: Duration) {
+    /// is the longest to wait before the next try, `sealed_on` the session
+    /// that [`Self::seal_again`] used, if it was needed.
+    fn on_send_result(&self, row: &OutboxRow, sealed_on: Option<&str>, result: Result<Delivery, TransportError>, cap: Duration) {
         let now = now_ms();
+        let too_old = Duration::from_millis(now.saturating_sub(row.created_ms)) >= self.config.max_age;
         // A media manifest that didn't go over a direct connection: the
         // recipient may not reach us for the chunks, so copy them to their
         // mailbox chunk store too (§8.3 step 2).
         let needs_upload =
             !row.held && matches!(result, Ok(Delivery::Mailbox | Delivery::IntermittentMailbox | Delivery::Relayed));
+        // Hold the lock until the status event is out, so it is ordered
+        // with every other change (a receipt's `Delivered` can't overtake
+        // our `Sent`).
+        let mut st = self.lock();
         let outcome = match result {
             Ok(Delivery::Direct | Delivery::Relayed) => Outcome::Done(DeliveryStatus::Sent),
             Ok(Delivery::Mailbox) => Outcome::Done(DeliveryStatus::Mailbox),
@@ -104,10 +127,24 @@ impl Inner {
                 let delay = backoff(1, self.config.retry_base, cap);
                 Outcome::Held(now + delay.as_millis() as u64)
             }
+            // Their phone came back from a backup, say, without the session
+            // this was sealed for. A message is still here to be sealed again.
+            // Anything else must not hold up what is behind it.
+            Ok(Delivery::Unreadable) if row.message_id.is_none() || row.group.is_some() || too_old => {
+                Outcome::Fail(UNREADABLE.into())
+            }
+            Ok(Delivery::Unreadable) => {
+                // At once, as they may have opened a new session already. If it
+                // was sealed on the one we'd use again, that takes until they
+                // do (`retry_contact_now`).
+                let ours = st.store.db().sending_session(row.contact_id).ok().flatten().map(|s| s.session_id);
+                let again = sealed_on.is_some() && sealed_on == ours.as_deref();
+                let delay = if again { backoff(row.attempts + 1, self.config.retry_base, cap) } else { Duration::ZERO };
+                Outcome::Retry(now + delay.as_millis() as u64, UNREADABLE.into())
+            }
             Err(TransportError::Rejected(e)) => Outcome::Fail(e),
             Err(TransportError::Unreachable(e)) => {
-                let age = Duration::from_millis(now.saturating_sub(row.created_ms));
-                if age >= self.config.max_age {
+                if too_old {
                     Outcome::Fail(format!("expired: {e}"))
                 } else {
                     let delay = backoff(row.attempts + 1, self.config.retry_base, cap);
@@ -115,10 +152,6 @@ impl Inner {
                 }
             }
         };
-        // Hold the lock until the status event is out, so it is ordered
-        // with every other change (a receipt's `Delivered` can't overtake
-        // our `Sent`).
-        let mut st = self.lock();
         let changed = st.store.write(|db| {
             match &outcome {
                 Outcome::Retry(at, e) => {

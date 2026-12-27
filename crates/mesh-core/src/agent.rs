@@ -28,7 +28,7 @@ use mesh_net::{
 use mesh_proto::{
     AdmPair, AdmSetAllowlist, AdmSetScope, AdmStats, AdmUnpair, AdminResponse, AllowedContact, ChunkResponse,
     KeysClaim, KeysRequest, KeysUpload, MbxCreateInbox, MbxDelete, MbxDeleteInbox, MbxFetch, MbxList, MbxRegister,
-    MbxStatus, MsgAck, NodeScope, NodeStats, admin_request, keys_request, mailbox_request,
+    MbxStatus, NodeScope, NodeStats, admin_request, keys_request, mailbox_request,
 };
 use mesh_store::NodeKind;
 use mesh_store::{ContactId, Store};
@@ -37,9 +37,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::core::Inner;
+use crate::transport::ack;
 pub use crate::wire::Path;
 use crate::wire::{NetTransport, ONION_REQUEST, Policy, dial_order};
-use crate::{Config, CoreError, Inbound, MailboxAccount, MeshCore, Result};
+use crate::{Config, CoreError, MailboxAccount, MeshCore, Result};
 
 /// Agent settings.
 #[derive(Debug, Clone)]
@@ -390,14 +391,11 @@ async fn event_loop(s: Arc<Shared>, mut events: tokio::sync::mpsc::Receiver<NetE
         match ev {
             NetEvent::Envelope { peer, envelope, reply } => {
                 use mesh_proto::Message;
-                let ack = match s.core.receive(&envelope.encode_to_vec()) {
-                    Ok(Inbound::Accepted | Inbound::Duplicate | Inbound::Dropped | Inbound::Held) => MsgAck { ok: true, error: String::new() },
-                    Err(e) => {
-                        tracing::info!(%peer, error = %e, "rejected direct envelope");
-                        MsgAck { ok: false, error: "rejected".into() }
-                    }
-                };
-                reply.send(ack);
+                let received = s.core.receive(&envelope.encode_to_vec());
+                if let Err(e) = &received {
+                    tracing::info!(%peer, error = %e, "could not take a direct envelope");
+                }
+                reply.send(ack(&received));
             }
             NetEvent::Chunk { request, reply, .. } => {
                 let data = request
@@ -430,6 +428,9 @@ async fn event_loop(s: Arc<Shared>, mut events: tokio::sync::mpsc::Receiver<NetE
 async fn relay_loop(s: Arc<Shared>, nodes: Vec<Multiaddr>) {
     let nodes: Vec<(PeerId, Multiaddr)> =
         nodes.into_iter().filter_map(|a| peer_of(&a).map(|p| (p, a))).take(s.cfg.relays).collect();
+    if nodes.is_empty() {
+        return; // a change of nodes restarts the agent
+    }
     let mut last_try: std::collections::HashMap<PeerId, tokio::time::Instant> = Default::default();
     loop {
         let reserved = s.net.addresses().await.map(|a| a.relayed).unwrap_or_default();
@@ -478,7 +479,7 @@ async fn tor_loop(s: Arc<Shared>) {
     let mut last: Option<Instant> = None;
     loop {
         let tor = s.net.addresses().await.ok().and_then(|a| a.tor);
-        let was = std::mem::replace(&mut up, tor.is_some_and(|t| t.state == mesh_net::TorState::Reachable));
+        let was = std::mem::replace(&mut up, tor.is_some_and(|t| t.state.is_up()));
         due |= up && !was;
         if due && up && last.is_none_or(|t| t.elapsed() >= TOR_BACK_GAP) {
             due = false;
@@ -808,7 +809,9 @@ impl Shared {
             tracing::info!(error = %e, "one-time key upload failed");
         }
 
-        let mut processed = 0;
+        // Every round has to bring something new: a faulty node that ignores
+        // our deletes, or says "more" without giving any, isn't asked forever.
+        let mut handled = HashSet::new();
         loop {
             let list = call(mailbox_request::Op::List(MbxList { since: 0, limit: 100 })).await?;
             if list.status() == MbxStatus::MbxFriendsOnly {
@@ -840,15 +843,15 @@ impl Shared {
                 }
                 done.push(item.id);
             }
+            let news = done.iter().filter(|id| handled.insert(**id)).count();
             if !done.is_empty() {
-                processed += done.len();
                 expect_ok(&call(mailbox_request::Op::Delete(MbxDelete { ids: done })).await?, "delete")?;
             }
-            if stalled || (!list.more && !fetched.more) {
+            if stalled || news == 0 || (!list.more && !fetched.more) {
                 break;
             }
         }
-        Ok(processed)
+        Ok(handled.len())
     }
 
     fn next_admin_ts(&self) -> u64 {

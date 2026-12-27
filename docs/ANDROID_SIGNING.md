@@ -38,4 +38,21 @@ Once the secret is set, every later CI build is signed with the same key and ins
 
 ## Release builds
 
-Release builds need their own key, separate from this debug one and never in CI logs. That is out of scope here (BUILD_PLAN.md D2: F-Droid/APK first).
+Release builds need their own key, separate from this debug one and never in the repository or in CI logs. Make it once, and keep it and its password somewhere safe: without it, nobody who installed Mesh can update it.
+
+```bash
+keytool -genkeypair -v -keystore mesh-release.jks -alias mesh -keyalg RSA -keysize 4096 -validity 10000
+```
+
+`./gradlew assembleRelease` signs with it when these environment variables are set. Without the first one, release builds come out unsigned.
+
+| Variable | Value |
+|---|---|
+| `MESH_RELEASE_KEYSTORE` | Full path of the keystore |
+| `MESH_RELEASE_STORE_PASSWORD` | Its password |
+| `MESH_RELEASE_KEY_ALIAS` | `mesh`, as above |
+| `MESH_RELEASE_KEY_PASSWORD` | Only if the key has a password of its own |
+
+## Version numbers
+
+Android installs an update only if its version code isn't lower than the installed one. CI builds use the number of the workflow run, so a later build always updates an earlier one, and an older APK doesn't install over a newer one without uninstalling Mesh first (make a backup). Builds made by hand have version code 1; set `GITHUB_RUN_NUMBER` to give them another.

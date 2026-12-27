@@ -102,6 +102,11 @@ class AppSettings(context: Context) {
         _alwaysOn.value = on
     }
 
+    /** The user was told that Android stopped "Always connected" ([Notifier.connectionStopped]). */
+    var toldStopped: Boolean
+        get() = prefs.getBoolean(TOLD_STOPPED, false)
+        set(v) = prefs.edit().putBoolean(TOLD_STOPPED, v).apply()
+
     fun setHidePreviews(hide: Boolean) {
         prefs.edit().putBoolean(HIDE_PREVIEWS, hide).apply()
         _hidePreviews.value = hide
@@ -124,6 +129,7 @@ class AppSettings(context: Context) {
 
     private companion object {
         const val ALWAYS_ON = "always_on"
+        const val TOLD_STOPPED = "told_stopped"
         const val HIDE_PREVIEWS = "hide_previews"
         const val LAST_WAKE = "last_wake"
         const val PUSH_ERROR = "push_error"
