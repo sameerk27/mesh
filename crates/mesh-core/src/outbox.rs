@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mesh_store::{ContactId, DeliveryStatus, OutboxRow, TransferState};
+use mesh_store::{ContactId, ContactState, DeliveryStatus, OutboxRow, TransferState};
 use tokio::task::JoinSet;
 
-use crate::core::{Inner, now_ms};
+use crate::core::{Inner, State, now_ms, send_new_card};
 use crate::transport::{Delivery, TransportError, UNREADABLE};
 
 /// Retry delay after `attempts` failures: `base · 2^(attempts−1)`, capped,
@@ -152,7 +152,10 @@ impl Inner {
                 }
             }
         };
-        let changed = st.store.write(|db| {
+        let State { store, me, .. } = &mut *st;
+        let changed = store.write(|db| {
+            // Not from `row`: it may have changed while this was on its way.
+            let new_card = db.outbox_entry(row.seq)?.is_some_and(|e| e.outdated);
             match &outcome {
                 Outcome::Retry(at, e) => {
                     db.outbox_retry_later(row.seq, *at, e)?;
@@ -164,6 +167,14 @@ impl Inner {
                         return Ok(None); // a receipt or block already removed it
                     }
                 }
+            }
+            if new_card
+                && let Some(me) = me.as_mut()
+                && let Some(c) = db.contact(row.contact_id)?
+                && c.state == ContactState::Accepted
+                && let Err(e) = db.savepoint(|db| send_new_card(db, me, &c))
+            {
+                tracing::info!(error = %e, contact = c.id, "could not queue our new card");
             }
             let to = match &outcome {
                 Outcome::Done(s) => *s,

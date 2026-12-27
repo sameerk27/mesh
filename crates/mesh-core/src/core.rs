@@ -146,8 +146,7 @@ fn send_card_after_removal(db: &Db<'_>, me: &mut Me, contact: ContactId) -> Resu
     if removed_sessions(db, &c.identity_key)?.is_none() || !has_address(db)? {
         return Ok(());
     }
-    let card = me.make_card(db, Some(contact))?;
-    enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+    enqueue_card(db, me, &c)
 }
 
 /// The name our onion service is kept under ([`mesh_net::TorConfig::onion_name`]).
@@ -900,26 +899,45 @@ fn set_retired_secrets(db: &Db<'_>, secrets: &[Zeroizing<[u8; 32]>]) -> Result<(
     Ok(())
 }
 
-/// Queue our current card (`ContactIntro`) to every accepted contact, after
-/// something in it changed. One contact with a broken card doesn't stop
-/// the rest.
+/// Queue our current card (`ContactIntro`) for `c`, behind what waits already.
+fn enqueue_card(db: &Db<'_>, me: &mut Me, c: &ContactRow) -> Result<()> {
+    let card = me.make_card(db, Some(c.id))?;
+    let (env, _) = seal_next(db, me, c, None, payload(Body::Intro(ContactIntro { card: Some(card) }), None))?;
+    db.push_card(c.id, &env, now_ms())?;
+    Ok(())
+}
+
+/// Our card changed: `c` gets the new one. While an older one still waits
+/// for them, that happens once it has left (`Inner::on_send_result`), so
+/// however often our address changes, one card at most waits for a contact
+/// who is offline.
+pub(crate) fn send_new_card(db: &Db<'_>, me: &mut Me, c: &ContactRow) -> Result<()> {
+    if db.sending_session(c.id)?.is_none() {
+        // A new session opens with exactly that card.
+        open_outbound(db, me, c, None, &card_of(c)?, None)?;
+        return Ok(());
+    }
+    if db.card_changed(c.id)? {
+        return Ok(());
+    }
+    enqueue_card(db, me, c)
+}
+
+/// Send our current card to every accepted contact, after something in it
+/// changed. One contact with a broken card doesn't stop the rest.
 fn send_card_to_contacts(db: &Db<'_>, me: &mut Me) -> Result<()> {
     for c in db.contacts()? {
         if c.state != ContactState::Accepted {
             continue;
         }
-        let r = db.savepoint(|db| {
-            let card = me.make_card(db, Some(c.id))?;
-            enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
-        });
-        if let Err(e) = r {
+        if let Err(e) = db.savepoint(|db| send_new_card(db, me, &c)) {
             tracing::info!(error = %e, contact = c.id, "could not queue our new card");
         }
     }
     Ok(())
 }
 
-/// A node moved, so our cards that name it are out of date: queue our card
+/// A node moved, so our cards that name it are out of date: send our card
 /// again to the contacts who may hold one. Returns whether there were any.
 fn resend_cards_naming(db: &Db<'_>, me: &mut Me, node_id: i64) -> Result<bool> {
     let mut sent = false;
@@ -934,13 +952,7 @@ fn resend_cards_naming(db: &Db<'_>, me: &mut Me, node_id: i64) -> Result<bool> {
         if !(bound.is_empty() || bound.iter().any(|(_, node)| *node == node_id)) {
             continue;
         }
-        if db.sending_session(c.id)?.is_none() {
-            // A new session opens with exactly that card.
-            open_outbound(db, me, &c, None, &card_of(&c)?, None)?;
-        } else {
-            let card = me.make_card(db, Some(c.id))?;
-            enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)?;
-        }
+        send_new_card(db, me, &c)?;
         sent = true;
     }
     Ok(sent)
@@ -1100,7 +1112,12 @@ fn open_outbound(
     if c.state != ContactState::GroupPeer {
         let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
         let env = seal(&mut s, me, card, payload(Body::Intro(intro), None))?;
-        db.push_outbox_to(c.id, group, None, &env, now_ms())?;
+        match group {
+            // Leaving the group drops it, and with it the note that a newer
+            // card has to follow.
+            Some(_) => db.push_outbox_to(c.id, group, None, &env, now_ms())?,
+            None => db.push_card(c.id, &env, now_ms())?,
+        };
     } else if removed_sessions(db, &c.identity_key)?.is_some() {
         // Their app may send its cards on this one too. That is no request:
         // we opened it, for a group.
@@ -1852,8 +1869,7 @@ impl MeshCore {
                 }
                 db.set_contact_state(id, ContactState::Accepted)?;
                 let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
-                let card = me.make_card(db, Some(id))?;
-                enqueue(db, me, &c, payload(Body::Intro(ContactIntro { card: Some(card) }), None), None)
+                enqueue_card(db, me, &c)
             })?;
         }
         self.wake();
