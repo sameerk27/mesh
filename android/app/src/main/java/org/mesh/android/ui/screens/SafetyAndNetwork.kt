@@ -430,7 +430,7 @@ private fun Stat(label: String, value: String) {
 }
 
 private fun torStatus(t: TorState?): String = when (t) {
-    TorState.REACHABLE -> "Ready"
+    TorState.REACHABLE, TorState.RENEWING -> "Ready"
     TorState.STARTING -> "Connecting\u2026"
     TorState.UNAVAILABLE -> "Blocked here"
     TorState.FAILED -> "Not working"
@@ -443,7 +443,7 @@ internal fun reachLine(c: ConnectionInfo, net: NetKind, localReach: Reachability
     net == NetKind.NONE -> "No internet: messages wait on this phone." to false
     c.direct || localReach == Reachability.PUBLIC -> "Reachable directly: contacts connect straight to this phone." to true
     c.relays > 0u -> "Reachable through a relay: contacts connect through your node, and directly when the networks allow." to true
-    c.tor == TorState.REACHABLE -> when {
+    c.tor.letsIn -> when {
         c.nodes == 0u -> "Contacts you added reach this phone through Tor while Mesh is running. Nobody else can."
         c.nodesConnected == 0u ->
             "Reachable through Tor: contacts you added connect while Mesh is running. Your nodes can't be reached right now."

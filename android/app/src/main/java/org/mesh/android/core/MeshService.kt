@@ -24,11 +24,11 @@ import org.mesh.android.R
  * Keeps the core online (§7.5 tier 1) and tells it when the network changes
  * so the outbox retries at once (§6.4 step 4). It runs in one of two modes:
  *
- * - **App open** (default): while the UI is visible plus a short grace
- *   period, as a `dataSync` service.
- * - **Always connected** (opt-in, screen 13): all the time, as a
+ * - **Always connected** (default, screen 13): all the time, as a
  *   `specialUse` service on Android 14+ (§10.2; no 6-hour limit), restarted
  *   after a reboot by [BootReceiver].
+ * - **App open** (when that is turned off): while the UI is visible plus a
+ *   short grace period, as a `dataSync` service.
  *
  * When neither applies, push wake-ups and the 15-minute job ([Wake]) bring
  * the core online briefly instead.

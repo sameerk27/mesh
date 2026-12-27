@@ -17,10 +17,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -102,6 +100,8 @@ import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.DarkSystemBars
+import org.mesh.android.ui.components.bottomBarPadding
+import org.mesh.android.ui.components.topBarPadding
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
@@ -513,7 +513,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             }
         }
         Row(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(4.dp),
+            Modifier.fillMaxWidth().topBarPadding().padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White) }
@@ -532,11 +532,11 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
             Text(
                 caption, color = Color.White, fontSize = 15.sp, lineHeight = 21.sp, maxLines = 6, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
-                    .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+                    .bottomBarPadding().padding(horizontal = 20.dp, vertical = 12.dp),
             )
         }
         if (file != null && error != null) {
-            Text(error!!, color = Mesh.Red, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp))
+            Text(error!!, color = Mesh.Red, modifier = Modifier.align(Alignment.BottomCenter).bottomBarPadding().padding(16.dp))
         }
     }
 }
@@ -594,6 +594,6 @@ private fun VideoPlayer(file: File, paused: Boolean) {
     }
     AndroidView(
         factory = { PlayerView(it).apply { this.player = player } },
-        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
+        modifier = Modifier.fillMaxSize().bottomBarPadding(),
     )
 }

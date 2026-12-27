@@ -57,6 +57,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
 import org.mesh.android.core.Appearance
+import org.mesh.android.core.BatteryExemption
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.ThemeChoice
 import org.mesh.android.core.userMessage
@@ -95,7 +96,9 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
     var distributors by remember { mutableStateOf(Push.distributors(context)) }
     var current by remember { mutableStateOf(Push.current(context)) }
     var notifications by remember { mutableStateOf(repo.notifier.allowed()) }
+    var exempt by remember { mutableStateOf(BatteryExemption.granted(context)) }
     LifecycleResumeEffect(Unit) {
+        exempt = BatteryExemption.granted(context)
         distributors = Push.distributors(context)
         current = Push.current(context)
         notifications = repo.notifier.allowed()
@@ -179,9 +182,22 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             Toggle(
                 "Always connected",
                 "Keeps a connection open all the time, so messages arrive instantly even without push. " +
-                    "Uses more battery and shows a permanent notification.",
+                    "Uses more battery and shows a permanent notification. Without it, Mesh disconnects a minute after you leave it.",
                 alwaysOn,
             ) { app.alwaysOnChanged(it) }
+            if (alwaysOn && !exempt) {
+                Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                    Notice(Mesh.AmberBg, Mesh.AmberInk) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Android may still disconnect Mesh to save battery. Let it run in the background so it stays connected.", fontSize = 13.sp, lineHeight = 18.sp)
+                            TextButton(onClick = {
+                                repo.lock.leavingOnPurpose()
+                                BatteryExemption.request(context)
+                            }) { Text("Allow", color = Mesh.AmberInk, fontWeight = FontWeight.SemiBold) }
+                        }
+                    }
+                }
+            }
             HorizontalDivider(color = Mesh.LineSoft)
             if (hasTor) {
                 Toggle(

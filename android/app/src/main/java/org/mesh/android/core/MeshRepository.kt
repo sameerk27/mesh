@@ -669,6 +669,17 @@ class MeshRepository(context: Context) : EventListener {
     /** The held choice, once: null if the process was restarted meanwhile. */
     fun takePendingBackup(): Pair<String, Boolean>? = pendingBackup.also { pendingBackup = null }
 
+    /** The app's settings that a backup takes along. */
+    private val appSettings: List<Carried> = listOf(
+        carried("always_on", { settings.alwaysOn.value }, settings::setAlwaysOn),
+        carried("hide_previews", { settings.hidePreviews.value }, settings::setHidePreviews),
+        carried("tor_dialing", { settings.torDialing.value }, this::setTorDialing),
+        carried("helper_tor", { settings.helperTor.value }, this::setHelperTor),
+        carried("images", AutoDownload.entries, { mediaRules.rules.value.images }) { mediaRules.set(mediaRules.rules.value.copy(images = it)) },
+        carried("videos", AutoDownload.entries, { mediaRules.rules.value.videos }) { mediaRules.set(mediaRules.rules.value.copy(videos = it)) },
+        carried("files", AutoDownload.entries, { mediaRules.rules.value.files }) { mediaRules.set(mediaRules.rules.value.copy(files = it)) },
+    )
+
     /**
      * Write an encrypted backup (screen 14) to a file the user picked. The
      * core writes into the app cache first; the copy is deleted afterwards.
@@ -676,6 +687,9 @@ class MeshRepository(context: Context) : EventListener {
     suspend fun exportBackup(dest: Uri, passphrase: String, media: Boolean): Unit = withContext(Dispatchers.IO) {
         val tmp = File(app.cacheDir, "backup-${System.nanoTime()}.meshbackup")
         try {
+            // A backup without them is still a backup.
+            runCatching { appSettings.forEach { it.save(client::setAppSetting) } }
+                .onFailure { Log.w(TAG, "the backup goes without the app's settings", it) }
             client.exportBackup(tmp.absolutePath, passphrase, media)
             val out = app.contentResolver.openOutputStream(dest, "wt") ?: error("could not write to the chosen file")
             out.use { o -> tmp.inputStream().use { it.copyTo(o) } }
@@ -687,13 +701,16 @@ class MeshRepository(context: Context) : EventListener {
     /** Backups by themselves, if the user turned them on. */
     val autoBackup = AutoBackup(app, notifier, scope) { dest, passphrase, media -> exportBackup(dest, passphrase, media) }
 
-    /** Restore a backup on a fresh install (screen 1), then go online as that identity. */
+    /** Restore a backup on a fresh install (screen 1). [MeshService] then goes online as that identity. */
     suspend fun restoreBackup(src: Uri, passphrase: String): MyIdentity = withContext(Dispatchers.IO) {
         val tmp = File(app.cacheDir, "restore-${System.nanoTime()}.meshbackup")
         try {
             val input = app.contentResolver.openInputStream(src) ?: error("could not read the chosen file")
             input.use { i -> tmp.outputStream().use { i.copyTo(it) } }
             val me = client.restoreBackup(tmp.absolutePath, passphrase)
+            // Before anything starts: the core is offline until MeshService brings it up.
+            runCatching { appSettings.forEach { it.load(client::appSetting) } }
+                .onFailure { Log.w(TAG, "could not restore the app's settings", it) }
             _me.value = me
             loadChatState(client)
             Wake.schedulePeriodic(app)

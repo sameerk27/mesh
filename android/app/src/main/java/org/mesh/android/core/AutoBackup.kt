@@ -103,6 +103,7 @@ class AutoBackup(
     suspend fun turnOn(folder: Uri, passphrase: String, media: Boolean) = withContext(Dispatchers.IO) {
         savePassphrase(passphrase)
         prefs.edit().putString(FOLDER, folder.toString()).putBoolean(MEDIA, media).remove(ERROR).apply()
+        notifier.backupFailureOver()
         _state.value = read()
         schedule()
     }
@@ -111,6 +112,7 @@ class AutoBackup(
     fun move(folder: Uri) {
         val old = _state.value?.folder
         prefs.edit().putString(FOLDER, folder.toString()).remove(ERROR).apply()
+        notifier.backupFailureOver()
         _state.value = read()
         if (old != null) leave(old)
         schedule()
@@ -129,6 +131,7 @@ class AutoBackup(
         WorkManager.getInstance(context).cancelUniqueWork(WORK)
         val old = _state.value?.folder
         prefs.edit().remove(FOLDER).remove(ERROR).remove(LAST).apply()
+        notifier.backupFailureOver()
         secret.delete()
         _state.value = null
         if (old != null) leave(old)
@@ -154,6 +157,7 @@ class AutoBackup(
                 withContext(Dispatchers.IO) { write(now) }
                 // Unless it was switched off meanwhile.
                 if (_state.value != null) prefs.edit().putLong(LAST, System.currentTimeMillis()).remove(ERROR).apply()
+                notifier.backupFailureOver()
                 true
             } catch (e: CancellationException) {
                 throw e

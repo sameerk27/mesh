@@ -385,6 +385,19 @@ How it works, and what differs from the T4 plan above:
   unavailable on this network" appears when Arti reports that it is blocked:
   after a minute and six failed connections at the earliest. It is Arti's
   best guess, not a certainty.
+- **Publishing anew is not down.** Arti publishes the service again every
+  hour or two, and when it changes its introduction points. It calls the
+  service "bootstrapping" all the while: up to a minute before it uploads,
+  then until the slowest directory has answered, or five minutes. It can
+  also last until the next upload, up to two hours: a service is published
+  for two time periods, and when only the second one is due, Arti 0.49
+  finds the first in order, stops there (`upload_all` returns instead of
+  going on) and reports nothing. What it published for the current period
+  holds for three hours, so contacts still get in. Mesh calls this
+  *renewing* and shows it as reachable, for up to 130 minutes, or one
+  minute once introduction points fail. After a longer cut it takes a new
+  upload. From Arti's source; seen on a phone on 2026-12-25, where the
+  line said "Connecting to Tor…" for minutes.
 - **One more state.** If Tor can't start on the phone at all, the line says
   so instead of blaming the network.
 - **Data use** counts the TCP connections to Tor relays, both ways, since

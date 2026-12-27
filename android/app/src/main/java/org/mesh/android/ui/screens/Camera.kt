@@ -22,10 +22,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -62,6 +60,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.atomic.AtomicBoolean
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.android.ui.components.bottomBarPadding
+import org.mesh.android.ui.components.topBarPadding
 
 /**
  * Take a photo without leaving Mesh. Neither the gallery nor another app
@@ -170,11 +170,11 @@ private fun CameraContent(onTaken: (Uri) -> Unit, onClose: () -> Unit) {
             "Mesh needs the camera to take a photo. You can allow it in Android's settings for Mesh.",
             color = Color.White, textAlign = TextAlign.Center, modifier = Modifier.align(Alignment.Center).padding(32.dp),
         )
-        IconButton(onClick = onClose, modifier = Modifier.statusBarsPadding().padding(4.dp)) {
+        IconButton(onClick = onClose, modifier = Modifier.topBarPadding().padding(4.dp)) {
             Icon(Icons.Filled.Close, contentDescription = "Close the camera", tint = Color.White)
         }
         Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.35f)).navigationBarsPadding().padding(vertical = 20.dp),
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.35f)).bottomBarPadding().padding(vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

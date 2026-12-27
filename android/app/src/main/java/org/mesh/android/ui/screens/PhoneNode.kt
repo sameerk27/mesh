@@ -288,7 +288,7 @@ fun reachabilityText(r: Reachability): Pair<String, String> = when (r) {
 internal fun helperReach(r: Reachability, tor: TorState?): String {
     val public = r == Reachability.PUBLIC
     return when (tor) {
-        TorState.REACHABLE -> if (public) "reachable directly and through Tor" else "reachable through Tor"
+        TorState.REACHABLE, TorState.RENEWING -> if (public) "reachable directly and through Tor" else "reachable through Tor"
         TorState.STARTING -> if (public) "reachable directly, starting Tor\u2026" else "starting Tor\u2026"
         TorState.UNAVAILABLE, TorState.FAILED, null -> reachabilityText(r).first.lowercase()
     }
@@ -298,7 +298,7 @@ internal fun helperReach(r: Reachability, tor: TorState?): String {
 internal fun torProblem(tor: TorState?): String? = when (tor) {
     TorState.UNAVAILABLE -> "Tor unavailable on this network."
     TorState.FAILED -> "Tor couldn't start. It is tried again the next time this phone starts helping."
-    TorState.STARTING, TorState.REACHABLE, null -> null
+    TorState.STARTING, TorState.REACHABLE, TorState.RENEWING, null -> null
 }
 
 /** "holding mail for 2 of your contacts", without "1 … contacts" or "0 of". */

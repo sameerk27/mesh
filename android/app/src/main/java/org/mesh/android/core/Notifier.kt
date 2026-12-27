@@ -258,6 +258,9 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         )
     }
 
+    /** They work again, or in another folder, or are off: no longer news. */
+    fun backupFailureOver() = nm.cancel(BACKUP_ID)
+
     /** The user is looking at this chat: its notification has done its job. */
     @Synchronized
     fun clear(contact: Long) {

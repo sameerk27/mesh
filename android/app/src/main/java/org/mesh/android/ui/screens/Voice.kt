@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -275,6 +276,7 @@ internal fun StopWhenGone(player: VoicePlayer, window: ChatWindow) {
 @Composable
 fun MicButton(repo: MeshRepository, chat: Long, player: VoicePlayer, onError: (String) -> Unit) {
     val context = LocalContext.current
+    val focus = LocalFocusManager.current
     fun record() {
         player.stop()
         runCatching { repo.voice.start(chat) }.onFailure { onError(it.userMessage()) }
@@ -284,6 +286,9 @@ fun MicButton(repo: MeshRepository, chat: Long, player: VoicePlayer, onError: (S
     }
     IconButton(
         onClick = {
+            // Off the text box: or Android brings the keyboard back over the
+            // recording once its question about the microphone is answered.
+            focus.clearFocus()
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) record()
             else ask.launch(Manifest.permission.RECORD_AUDIO)
         },

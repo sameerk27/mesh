@@ -49,6 +49,15 @@ class ReachLineTest {
         listOf(TorState.STARTING, TorState.UNAVAILABLE, TorState.FAILED).forEach { assertFalse(alone(it).second) }
     }
 
+    /** Every hour or two Tor publishes our address anew. Contacts get in meanwhile, so nothing changes on screen. */
+    @Test
+    fun publishingAnewLooksConnected() {
+        val c = conn(nodes = 0u, connected = 0u, tor = TorState.RENEWING)
+        assertEquals("Connected \u00b7 through Tor" to true, stripLine(c, NetKind.WIFI))
+        assertEquals(line(c.copy(tor = TorState.REACHABLE)), line(c))
+        assertEquals("No internet connection" to false, stripLine(c, NetKind.NONE))
+    }
+
     /** Nodes that are away don't hide that contacts get in through Tor. */
     @Test
     fun torCountsWhileNodesAreAway() {

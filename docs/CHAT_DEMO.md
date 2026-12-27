@@ -61,6 +61,7 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 - While a backup is being written, chats may load slowly; with photos and files in it, for longer.
 - Sharing several files into Mesh: on Android 11 and older, leaving Mesh with Back before they are sent may lose the ones it hadn't read yet. The chat says so.
 - A backup doesn't bring back messages and contacts from after it was made.
+- It brings back the app's connection, preview and download settings, but not the app lock, automatic backups, push, the theme or "Help the network": those are set up again on each phone.
 
 ## 6. For the review
 

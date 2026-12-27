@@ -100,6 +100,8 @@ pub(crate) const RESTORED: &str = "restored";
 pub(crate) const PUSH_ENDPOINT: &str = "push_endpoint";
 /// Settings keys, set while the user has these turned off.
 const READ_RECEIPTS_OFF: &str = "read_receipts_off";
+/// Before the name of a setting that is the app's own ([`MeshCore::app_setting`]).
+const APP_SETTING: &str = "app:";
 const TYPING_OFF: &str = "typing_off";
 /// Settings keys: this phone's own onion address, without `/p2p/`, and how
 /// often blocking someone replaced it.
@@ -1972,6 +1974,16 @@ impl MeshCore {
 
     pub fn muted_contacts(&self) -> Result<Vec<ContactId>> {
         Ok(self.inner.lock().store.db().muted_contacts()?)
+    }
+
+    /// A setting that means nothing to the core. The app keeps its own
+    /// elsewhere, and leaves a copy here for backups to carry.
+    pub fn app_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.inner.lock().store.db().setting(&format!("{APP_SETTING}{key}"))?)
+    }
+
+    pub fn set_app_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        Ok(self.inner.lock().store.db().set_setting(&format!("{APP_SETTING}{key}"), value)?)
     }
 
     /// Whether people learn that we read their messages, in 1:1 chats and

@@ -14,12 +14,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
@@ -102,6 +107,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
+import androidx.navigation.NamedNavArgument
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavGraphBuilder
 
 object Routes {
     const val ONBOARDING = "onboarding"
@@ -312,16 +320,16 @@ fun MeshNav(repo: MeshRepository) {
     AskNotificationsOnce(repo)
     HelperOfferDialog(repo)
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
-        composable(Routes.ONBOARDING) {
+        screen(Routes.ONBOARDING) {
             OnboardingScreen(repo, onDone = {
                 nav.navigate(Routes.CHATS) { popUpTo(Routes.ONBOARDING) { inclusive = true } }
             }, onUseAsNode = { nav.navigate(Routes.NODE_SETUP) })
         }
-        composable(Routes.CHATS) { TopLevel(nav, Routes.CHATS) { ChatsScreen(repo, nav) } }
-        composable(Routes.CONTACTS) { TopLevel(nav, Routes.CONTACTS) { ContactsScreen(repo, nav) } }
-        composable(Routes.NETWORK) { TopLevel(nav, Routes.NETWORK) { NetworkScreen(repo, nav) } }
-        composable(Routes.ADD) { AddContactScreen(repo, nav) }
-        composable("chat/{id}?at={at}", chatArgs) {
+        screen(Routes.CHATS) { TopLevel(nav, Routes.CHATS) { ChatsScreen(repo, nav) } }
+        screen(Routes.CONTACTS) { TopLevel(nav, Routes.CONTACTS) { ContactsScreen(repo, nav) } }
+        screen(Routes.NETWORK) { TopLevel(nav, Routes.NETWORK) { NetworkScreen(repo, nav) } }
+        screen(Routes.ADD) { AddContactScreen(repo, nav) }
+        screen("chat/{id}?at={at}", chatArgs) {
             val id = it.arguments!!.getLong("id")
             DisposableEffect(id) {
                 repo.chatOpened(id)
@@ -331,13 +339,13 @@ fun MeshNav(repo: MeshRepository) {
             // a draft for one person would stay in the box and go to the next.
             key(id) { ConversationScreen(repo, nav, id, it.arguments!!.getString("at")) }
         }
-        composable(Routes.ARCHIVED) { ArchivedScreen(repo, nav) }
-        composable("search?chat={chat}", listOf(navArgument("chat") { type = NavType.LongType; defaultValue = 0L })) {
+        screen(Routes.ARCHIVED) { ArchivedScreen(repo, nav) }
+        screen("search?chat={chat}", listOf(navArgument("chat") { type = NavType.LongType; defaultValue = 0L })) {
             SearchScreen(repo, nav, it.arguments!!.getLong("chat").takeIf { c -> c != 0L })
         }
-        composable(Routes.SEND_TO) { SendToScreen(repo, nav) }
-        composable(Routes.NEW_GROUP) { NewGroupScreen(repo, nav) }
-        composable("group/{id}?at={at}", chatArgs) {
+        screen(Routes.SEND_TO) { SendToScreen(repo, nav) }
+        screen(Routes.NEW_GROUP) { NewGroupScreen(repo, nav) }
+        screen("group/{id}?at={at}", chatArgs) {
             val id = it.arguments!!.getLong("id")
             DisposableEffect(id) {
                 repo.chatOpened(groupKey(id))
@@ -345,21 +353,22 @@ fun MeshNav(repo: MeshRepository) {
             }
             key(id) { GroupConversationScreen(repo, nav, id, it.arguments!!.getString("at")) }
         }
-        composable("group-info/{id}", idArg) { GroupInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
-        composable("group-invite/{id}", idArg) {
+        screen("group-info/{id}", idArg) { GroupInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
+        screen("group-invite/{id}", idArg) {
             val id = it.arguments!!.getLong("id")
             key(id) { GroupInviteScreen(repo, nav, id) }
         }
-        composable("group-add/{id}", idArg) { AddGroupMembersScreen(repo, nav, it.arguments!!.getLong("id")) }
-        composable(Routes.SETTINGS) { SettingsScreen(repo, nav) }
-        composable(Routes.NODE_SETUP) { NodeSetupScreen(repo, nav) }
-        composable(Routes.NODE_STATUS) { NodeStatusScreen(repo, nav) }
-        composable("request/{id}", idArg) {
+        screen("group-add/{id}", idArg) { AddGroupMembersScreen(repo, nav, it.arguments!!.getLong("id")) }
+        screen(Routes.SETTINGS) { SettingsScreen(repo, nav) }
+        screen(Routes.NODE_SETUP) { NodeSetupScreen(repo, nav) }
+        screen(Routes.NODE_STATUS) { NodeStatusScreen(repo, nav) }
+        screen("request/{id}", idArg) {
             val id = it.arguments!!.getLong("id")
             key(id) { RequestScreen(repo, nav, id) }
         }
-        composable("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
-        composable("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }
+        screen("contact/{id}", idArg) { ContactInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
+        screen("safety/{id}", idArg) { SafetyNumberScreen(repo, nav, it.arguments!!.getLong("id")) }
+        // Full-screen pictures reach under the bars; their buttons keep clear by themselves.
         composable(
             "media/{id}/{msg}",
             listOf(navArgument("id") { type = NavType.LongType }, navArgument("msg") { type = NavType.StringType }),
@@ -373,6 +382,18 @@ fun MeshNav(repo: MeshRepository) {
             ScanScreen(repo, nav, ScanMode.valueOf(it.arguments!!.getString("mode")!!), it.arguments!!.getLong("id"))
         }
     }
+}
+
+/**
+ * A screen that keeps clear of what lies beside it when the phone is turned:
+ * the navigation buttons and the camera's cutout.
+ */
+private fun NavGraphBuilder.screen(
+    route: String,
+    arguments: List<NamedNavArgument> = emptyList(),
+    content: @Composable (NavBackStackEntry) -> Unit,
+) = composable(route, arguments) { entry ->
+    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) { content(entry) }
 }
 
 /**

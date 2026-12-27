@@ -273,7 +273,7 @@ impl RunningNode {
         let Ok(a) = self.net.addresses().await else { return false };
         a.reachability == Reachability::Public
             || !a.relayed.is_empty()
-            || a.tor.is_some_and(|t| t.state == mesh_net::TorState::Reachable)
+            || a.tor.is_some_and(|t| t.state.is_up())
     }
 
     /// Reachability, accounts, storage, uptime, scope and addresses.

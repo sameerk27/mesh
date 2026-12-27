@@ -194,6 +194,7 @@ mod tests {
         alice.create_identity("Alice").unwrap();
         bob.create_identity("Bob").unwrap();
         alice.set_push_endpoint(Some("https://ntfy.example/old-phone")).unwrap();
+        alice.set_app_setting("always_on", Some("true")).unwrap();
         let bob_id = alice.add_contact(&bob.my_contact_card_qr().unwrap()).unwrap();
         alice.send_text(bob_id, "kept in the backup", None).unwrap();
 
@@ -223,6 +224,8 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(restored.mailbox_accounts().unwrap().iter().all(|a| !a.registered), "registers again");
         assert_eq!(restored.push_endpoint().unwrap(), None, "the old phone's push endpoint is dropped");
+        assert_eq!(restored.app_setting("always_on").unwrap().as_deref(), Some("true"), "the app's settings come along");
+        assert_eq!(restored.app_setting("unknown").unwrap(), None);
         // The restored phone can keep talking, on a fresh session: the one
         // restored from the backup may decrypt but never encrypt again (R4).
         restored.send_text(contacts[0].id, "after restore", None).unwrap();

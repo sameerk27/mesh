@@ -14,6 +14,7 @@ class HelperReachTest {
         assertEquals("reachable directly and through Tor", helperReach(Reachability.PUBLIC, TorState.REACHABLE))
         assertEquals("reachable through Tor", helperReach(Reachability.UNREACHABLE, TorState.REACHABLE))
         assertEquals("reachable through Tor", helperReach(Reachability.UNKNOWN, TorState.REACHABLE))
+        assertEquals("reachable through Tor", helperReach(Reachability.UNREACHABLE, TorState.RENEWING))
         assertEquals("reachable directly, starting Tor\u2026", helperReach(Reachability.PUBLIC, TorState.STARTING))
         assertEquals("starting Tor\u2026", helperReach(Reachability.UNREACHABLE, TorState.STARTING))
         assertEquals("reachable", helperReach(Reachability.PUBLIC, TorState.UNAVAILABLE))
@@ -25,6 +26,6 @@ class HelperReachTest {
     fun onlyTorThatDoesNotWorkIsAProblem() {
         assertEquals("Tor unavailable on this network.", torProblem(TorState.UNAVAILABLE))
         assertNotNull(torProblem(TorState.FAILED))
-        listOf(TorState.STARTING, TorState.REACHABLE, null).forEach { assertNull(torProblem(it)) }
+        listOf(TorState.STARTING, TorState.REACHABLE, TorState.RENEWING, null).forEach { assertNull(torProblem(it)) }
     }
 }

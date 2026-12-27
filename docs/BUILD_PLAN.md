@@ -221,7 +221,7 @@ Expect about 15 weeks to a beta, 18 weeks to one that works without project serv
 | Hole punching fails on carrier NAT | Relay plus mailbox fallback already in the design; measure the success rate in P3 |
 | UniFFI + Tokio problems on Android | Start the runtime once in `open`, and make every FFI call non-blocking |
 | vodozemac API changes | Pin the version and keep the wrapper thin |
-| Battery drain | Always-on mode is opt-in; profile with Battery Historian in P6 |
+| Battery drain | Always-on mode is on by default since 2026-12-26 and can be turned off; its overnight cost is still to be measured (P13-a) |
 | Google Play rejects `specialUse` | Ship on F-Droid first; Play gets the UnifiedPush-only build |
 | Few home routers allow UPnP, and IPv6 inbound is firewalled (P8) | Unreachable phone nodes still serve mail through a relay; measure reachability rates in the P8 demo; project nodes stay as the fallback |
 | Phone node exposes the owner's home IP (P8) | Explained on the setup screen; `friends` scope by default keeps the audience small |

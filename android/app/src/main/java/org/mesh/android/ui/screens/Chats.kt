@@ -298,9 +298,12 @@ private fun ArchivedRow(chats: List<ChatEntry>, onClick: () -> Unit) {
  */
 internal val ConnectionInfo.connected: Boolean
     get() = online && (
-        nodesConnected > 0u || relays > 0u || direct || tor == TorState.REACHABLE ||
+        nodesConnected > 0u || relays > 0u || direct || tor.letsIn ||
             (helper == HelperState.REACHABLE && tor != TorState.STARTING)
         )
+
+/** Contacts get in through Tor; also while it publishes our address anew, as it does every hour or two. */
+internal val TorState?.letsIn: Boolean get() = this == TorState.REACHABLE || this == TorState.RENEWING
 
 /** The connection strip's text, and whether it is good news. */
 internal fun stripLine(c: ConnectionInfo?, net: NetKind): Pair<String, Boolean> =
@@ -312,7 +315,7 @@ internal fun stripLine(c: ConnectionInfo?, net: NetKind): Pair<String, Boolean> 
             val parts = buildList {
                 if (c.direct) add("direct")
                 if (c.relays > 0u) add("${c.relays} relay${if (c.relays == 1u) "" else "s"}")
-                if (c.tor == TorState.REACHABLE) add("through Tor")
+                if (c.tor.letsIn) add("through Tor")
                 if (isEmpty()) add(if (c.nodesConnected > 0u) "via mailbox" else "through this phone's helper")
             }
             "Connected · ${parts.joinToString(" + ")}" to true
