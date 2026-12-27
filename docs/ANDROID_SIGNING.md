@@ -12,7 +12,7 @@ Debug builds use the application ID `org.mesh.android.debug`. If a clean install
 
 ## Fix: one fixed debug key, kept as a repository secret
 
-The `android` job in `.github/workflows/ci.yml` writes the secret `DEBUG_KEYSTORE_B64` to `~/.android/debug.keystore` before building. It skips that step while the secret doesn't exist.
+The `android` job in `.github/workflows/ci.yml` writes the secret `DEBUG_KEYSTORE_B64` to `~/.android/debug.keystore` before building, and points Gradle there with `ANDROID_USER_HOME`: GitHub's runners set `XDG_CONFIG_HOME`, where Gradle would look first. After the build it checks that the APK is signed with that key. It skips both steps while the secret doesn't exist.
 
 Do **not** commit the keystore. Whoever holds it can build an APK that installs over Mesh as an "update" and reads its data. Treat it like any signing key.
 
