@@ -261,6 +261,32 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
     /** They work again, or in another folder, or are off: no longer news. */
     fun backupFailureOver() = nm.cancel(BACKUP_ID)
 
+    /**
+     * "Always connected" is on, but Android stopped it and won't let us start
+     * it again. Said once, until it was back: this is found out every 15
+     * minutes, and whoever swiped it away knows.
+     */
+    fun connectionStopped() {
+        if (settings.toldStopped || !allowed()) return
+        settings.toldStopped = true
+        val text = context.getString(R.string.notify_stopped_text)
+        post(
+            STOPPED_ID,
+            base(PROBLEMS, null)
+                .setContentTitle(context.getString(R.string.notify_stopped))
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setCategory(NotificationCompat.CATEGORY_ERROR)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT),
+        )
+    }
+
+    /** It runs again. */
+    fun connectionBack() {
+        settings.toldStopped = false
+        nm.cancel(STOPPED_ID)
+    }
+
     /** The user is looking at this chat: its notification has done its job. */
     @Synchronized
     fun clear(contact: Long) {
@@ -330,6 +356,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         const val REQUESTS = "requests"
         const val CONNECTION = "connection"
         const val BACKUPS = "backups"
+        const val PROBLEMS = "problems"
         private const val MAX_LINES = 6
         private const val REPLIED_MS = 4_000L
         private const val KEPT_MS = 30 * 24 * 60 * 60 * 1_000L
@@ -341,6 +368,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
         private const val SHOWN_REPLY = "org.mesh.android.CAN_REPLY"
         private const val HIDDEN_ID = 10
         private const val BACKUP_ID = 11
+        private const val STOPPED_ID = 12
         private const val CHAT_ID_BASE = 1_000_000
         private const val REQUEST_ID_BASE = 2_000_000
 
@@ -352,6 +380,7 @@ class Notifier(private val context: Context, private val settings: AppSettings) 
                     NotificationChannel(MESSAGES, context.getString(R.string.channel_messages), NotificationManager.IMPORTANCE_HIGH),
                     NotificationChannel(REQUESTS, context.getString(R.string.channel_requests), NotificationManager.IMPORTANCE_DEFAULT),
                     NotificationChannel(BACKUPS, context.getString(R.string.channel_backups), NotificationManager.IMPORTANCE_DEFAULT),
+                    NotificationChannel(PROBLEMS, context.getString(R.string.channel_problems), NotificationManager.IMPORTANCE_DEFAULT),
                     NotificationChannel(CONNECTION, context.getString(R.string.service_channel), NotificationManager.IMPORTANCE_MIN),
                 ),
             )

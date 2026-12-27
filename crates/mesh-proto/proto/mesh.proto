@@ -188,8 +188,8 @@ message MailboxChunkRef {
 // Request: an Envelope. Response:
 
 message MsgAck {
-  bool   ok = 1;                      // stored (or already had it)
-  string error = 2;
+  bool   ok = 1;                      // done with it: stored, already had it, or can't read it
+  string error = 2;                   // with ok, "unreadable": no use to them, seal it again (§6.4)
 }
 
 // ───────────── §6.2 /mesh/chunk ─────────────

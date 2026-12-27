@@ -543,7 +543,7 @@ Pinning, the archive, search, drafts and muting are local. Search goes through t
 
 | Protocol | Pattern | Purpose |
 |---|---|---|
-| `/mesh/msg/1.0.0` | request-response | Deliver one `Envelope` directly; the reply is an ACK |
+| `/mesh/msg/1.0.0` | request-response | Deliver one `Envelope` directly; the reply is an ACK, also for one the receiver can't read (§6.4) |
 | `/mesh/chunk/1.0.0` | request-response | Fetch media chunks by ID (§8) |
 | `/mesh/mailbox/1.0.0` | request-response | Deposit, list, fetch, delete, register (§7) |
 | `/mesh/keys/1.0.0` | request-response | Upload and fetch one-time key bundles (§7.4) |
@@ -599,6 +599,8 @@ send(envelope, contact):
 
 "Delivered" ticks come from a `Receipt` payload, never from a transport ACK.
 
+**Envelopes the receiver can't read** (sealed for a session a restored phone doesn't have, §9) get an ACK that says `unreadable`. Refusing them would hold up everything behind them in the sender's queue. A sender who gets that answer to a 1:1 message encrypts it again on its newest session, at once and then with the backoff above, and immediately when the contact opens a new session. The `message_id` stays, so nothing shows twice. Anything else the receiver couldn't read (a card, a receipt, a reaction) is dropped, and a group message is marked as failed, to be sent again by hand. Only a fault of the receiver's own, such as a full disk, is answered with a refusal and tried again unchanged. In a mailbox there is nobody to answer: there an unreadable envelope is discarded.
+
 ### 6.5 Relay limits
 
 rust-libp2p's default circuit relay limits (about 2 minutes and 128 KiB per circuit) are designed for hole-punch coordination, not for carrying data. `mesh-node` raises them to **10 minutes and 8 MiB per circuit**, configurable. Traffic larger than that, such as most media, goes direct when hole punching works, and through the mailbox's chunk store (§8.3) when it doesn't.
@@ -637,7 +639,7 @@ The app ships a default list of bootstrap nodes run by the project and lets user
 
 - Alice registers with a mailbox using her MOK, a key unique to that mailbox, so the operator never sees her IK.
 - She creates **one inbox ID per contact** (32 random bytes) and puts that ID in the card she gives the contact. Remote cards get a fresh inbox ID each time they are shared.
-- **Blocking** a contact deletes their inbox, so their deposits are refused. There's no need to rotate anything else.
+- **Blocking** a contact deletes their inbox, so their deposits are refused. As when removing them, we stop using any node of theirs that no other contact offers, and our groups then get our new group card.
 - **Removing** a contact deletes their inbox too, along with the chat, open group invites to them and any node of theirs that no other contact offers (our groups then get our new group card). It is local: nobody tells them. The phone remembers the IK and the IDs of the sessions it had with them, because their app may go on sending: what comes on those sessions, or can't be decrypted, is dropped with an ACK, since a refusal would hold up the sender's queue. Only a session they opened since, starting with their card, is a contact request: they scanned the code again. Someone who shares a group stays as a group peer (§5.5.2) and keeps the sessions, for the group's sake; a card on one of those is no request either. Scanning a newer code of a contact or group peer opens a new session, which carries our current card. While a request of theirs waits, scanning accepts it, and our card goes out on their session.
 - The operator learns how many inboxes Alice has, when they receive mail, and Alice's IP when she polls. It does not learn who the senders are (sealed sender, §5.4) or her identity.
 
@@ -869,7 +871,7 @@ A random key per file means the same photo sent twice produces different chunk I
 
   Restore checks the hash before opening anything, refuses KDF parameters above 1 GiB / 16 passes / 8 lanes, then re-keys the copy under the new device's Keystore-wrapped key. It runs only on a fresh install. It drops the old phone's push endpoint and marks every mailbox account for re-registration. Media chunks are left out unless the user asks for them.
 
-  **Restoring rolls the Olm sessions back** to when the backup was made. Sending on them again would reuse message keys, so restore marks every session receive-only and makes every group's sender session (§5.5.5) start anew. When the core first opens it sends our card to every contact, which opens a new session with each, and asks the members of our groups for the commits since the backup (`GroupSync`, §5.5.3). Until that arrives, people go on writing on the old sessions: what they send there can be read only if the old phone hadn't moved the ratchet on after the backup. The weekly fallback key rotation, which commits to every group, waits a day, since a commit on an old state could undo newer ones.
+  **Restoring rolls the Olm sessions back** to when the backup was made. Sending on them again would reuse message keys, so restore marks every session receive-only and makes every group's sender session (§5.5.5) start anew. When the core first opens it sends our card to every contact, which opens a new session with each, and asks the members of our groups for the commits since the backup (`GroupSync`, §5.5.3). Until that arrives, people go on writing on the old sessions: what they send there can be read only if the old phone hadn't moved the ratchet on after the backup. A message that comes straight to the phone and can't be read is encrypted again by its sender (§6.4); one that waited in a mailbox is lost. The weekly fallback key rotation, which commits to every group, waits a day, since a commit on an old state could undo newer ones.
 
   What a restore can't bring back: messages and contacts from after the backup, and first messages from people who claimed a one-time key (§7.4) that the old phone uploaded after the backup. Backups are for moving to a new phone or replacing a lost one (restore once, and stop using the old phone), not for keeping two devices in sync. This is listed for the external review (§11, weakness 6).
 

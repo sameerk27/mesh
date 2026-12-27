@@ -8,6 +8,10 @@ val meshAbis = (findProperty("meshAbis") as String).split(",").map { it.trim() }
 // Cargo features for mesh-ffi: Tor, unless switched off (gradle.properties).
 val meshFeatures = (findProperty("meshFeatures") as String?).orEmpty().trim()
 
+// The release key stays outside the repository (docs/ANDROID_SIGNING.md).
+// Without it, release builds come out unsigned.
+val releaseKeystore: String? = System.getenv("MESH_RELEASE_KEYSTORE")?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "org.mesh.android"
     compileSdk = 35
@@ -17,10 +21,22 @@ android {
         applicationId = "org.mesh.android"
         minSdk = 26 // D4
         targetSdk = 35
-        versionCode = 1
+        // Goes up with every CI build; 1 when built by hand.
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "0.1.0"
         // Only ABIs the Rust core was built for; others would crash at load.
         ndk { abiFilters += meshAbis }
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("MESH_RELEASE_STORE_PASSWORD")
+                keyAlias = System.getenv("MESH_RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("MESH_RELEASE_KEY_PASSWORD") ?: storePassword
+            }
+        }
     }
 
     buildTypes {
@@ -33,6 +49,7 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

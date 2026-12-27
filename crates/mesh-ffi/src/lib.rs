@@ -524,6 +524,15 @@ impl MeshClient {
         self.rt().spawn(f(self.shared.clone())).await.map_err(|e| MeshError::internal(e.to_string()))?
     }
 
+    /// Restart networking for a change that is saved already. If it can't
+    /// start now (no network, say), the change still holds, so that is no
+    /// error. The app hears of it through `on_resync` and starts it again.
+    async fn restart_for(&self, why: &'static str) {
+        if let Err(e) = self.run(|s| async move { s.restart(true).await }).await {
+            tracing::warn!(error = %e, why, "restarting networking failed");
+        }
+    }
+
     fn core<T>(&self, f: impl FnOnce(&MeshCore) -> mesh_core::Result<T>) -> Result<T> {
         let s = self.shared.session()?;
         Ok(f(s.core())?)
@@ -764,7 +773,7 @@ impl MeshClient {
     pub async fn rotate_device_key(&self) -> Result<()> {
         self.core(|c| c.rotate_device_key().map(|_| ()))?;
         if matches!(self.shared.session()?.as_ref(), Session::Online(_)) {
-            self.run(|s| async move { s.restart(true).await }).await?;
+            self.restart_for("a new device key").await;
         }
         self.allowlist_changed();
         Ok(())
@@ -791,7 +800,7 @@ impl MeshClient {
             ids.push(self.core(|c| c.add_node(a))?);
         }
         if !ids.is_empty() {
-            self.run(|s| async move { s.restart(true).await }).await?;
+            self.restart_for("adding a node").await;
         }
         Ok(ids)
     }
@@ -876,7 +885,17 @@ impl MeshClient {
                     }
                 })
             });
-            let info = local_node_info(mode, &node).await;
+            let info = match local_node_info(mode, &node).await {
+                Ok(info) => info,
+                Err(e) => {
+                    // The caller takes it for not running, and tries again.
+                    if let Some(t) = task {
+                        t.abort();
+                    }
+                    node.stop().await;
+                    return Err(e);
+                }
+            };
             if helper {
                 // List the helper in our cards (§7.6.1) so contacts can use it.
                 s.refresh_own_node(&node).await;
@@ -891,7 +910,7 @@ impl MeshClient {
                     a.sync_soon();
                 }
             }
-            info
+            Ok(info)
         })
         .await
     }
@@ -994,9 +1013,11 @@ impl MeshClient {
                 Session::Online(a) => a.unpair_node(id).await?,
                 Session::Offline(c) => c.remove_node(id)?,
             }
-            s.restart(true).await
+            Ok(())
         })
-        .await
+        .await?;
+        self.restart_for("removing a paired node").await;
+        Ok(())
     }
 
     /// Every node with its live state (screen 6). Poll every few seconds.
@@ -1045,13 +1066,14 @@ impl MeshClient {
     /// with [`Self::remove_node`].
     pub async fn use_offered_node(&self, contact: i64, addr: String) -> Result<i64> {
         let id = self.core(|c| c.use_offered_node(contact, &addr))?;
-        self.run(|s| async move { s.restart(true).await }).await?;
+        self.restart_for("using a contact's node").await;
         Ok(id)
     }
 
     pub async fn remove_node(&self, id: i64) -> Result<()> {
         self.core(|c| c.remove_node(id))?;
-        self.run(|s| async move { s.restart(true).await }).await
+        self.restart_for("removing a node").await;
+        Ok(())
     }
 
     /// Our `MESH1:` card for the QR code (screen 4). Registers its inboxes
@@ -1164,12 +1186,13 @@ impl MeshClient {
 
     /// Block (screen 12). Their inboxes are dropped at our nodes on the next
     /// sync, they leave our phone nodes' allowlists, and this phone gets a
-    /// new onion address.
+    /// new onion address. We stop using their nodes.
     pub fn block_contact(&self, id: i64) -> Result<()> {
-        self.core(|c| c.block_contact(id))?;
+        let left_node = self.core(|c| c.block_contact(id))?;
         self.allowlist_changed();
-        if self.shared.uses_tor() {
-            // Moves our onion service, and drops their open connection.
+        if left_node || self.shared.uses_tor() {
+            // Moves our onion service, and drops the connections to them and
+            // to their node.
             self.reconnect("blocking a contact");
         }
         Ok(())

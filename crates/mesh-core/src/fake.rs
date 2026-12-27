@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use mesh_proto::MsgAck;
 use tokio::sync::mpsc;
 
-use crate::transport::{BoxFuture, Delivery, Route, SealFn, Transport, TransportError};
+use crate::transport::{BoxFuture, Delivery, Route, SealFn, Transport, TransportError, UNREADABLE};
 
 /// Fault probabilities, each in `0.0..=1.0`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -36,8 +37,13 @@ pub struct Stats {
     pub reordered: u64,
 }
 
+/// What a peer's device answers to an envelope, as `/mesh/msg` does.
+type Device = Arc<dyn Fn(&[u8]) -> MsgAck + Send + Sync>;
+
 struct Peer {
     inbox: mpsc::UnboundedSender<Vec<u8>>,
+    /// Asked before a send counts as delivered, instead of using `inbox`.
+    device: Option<Device>,
     online: bool,
     has_mailbox: bool,
     /// The mailbox is a helper phone (§7.6.6).
@@ -104,6 +110,7 @@ impl FakeNet {
         let (tx, rx) = mpsc::unbounded_channel();
         let peer = Peer {
             inbox: tx,
+            device: None,
             online: true,
             has_mailbox,
             intermittent: false,
@@ -122,6 +129,14 @@ impl FakeNet {
     pub fn set_intermittent(&self, identity_key: &[u8; 32], intermittent: bool) {
         if let Some(peer) = self.lock().peers.get_mut(identity_key) {
             peer.intermittent = intermittent;
+        }
+    }
+
+    /// Let a peer answer each envelope itself while it is online. Otherwise
+    /// everything counts as delivered, whether or not the peer can read it.
+    pub fn set_device(&self, identity_key: &[u8; 32], device: impl Fn(&[u8]) -> MsgAck + Send + Sync + 'static) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.device = Some(Arc::new(device));
         }
     }
 
@@ -219,6 +234,18 @@ impl Transport for FakeTransport {
             if peer.capture {
                 peer.captured.push(envelope.clone());
             }
+            if peer.online
+                && let Some(device) = peer.device.clone()
+            {
+                n.stats.direct += 1;
+                drop(guard); // the device takes its core's lock
+                let ack = device(&envelope);
+                return match (ack.ok, ack.error.as_str()) {
+                    (false, e) => Err(TransportError::Unreachable(e.into())),
+                    (true, UNREADABLE) => Ok(Delivery::Unreadable),
+                    (true, _) => Ok(Delivery::Direct),
+                };
+            }
             let delivery = if peer.online {
                 if peer.inbox.is_closed() {
                     return Err(TransportError::Unreachable("peer stopped".into()));
@@ -245,6 +272,7 @@ impl Transport for FakeTransport {
             match delivery {
                 Delivery::Direct | Delivery::Relayed => n.stats.direct += 1,
                 Delivery::Mailbox | Delivery::IntermittentMailbox => n.stats.mailbox += 1,
+                Delivery::Unreadable => unreachable!("only a device says that"),
             }
             if lost_ack {
                 n.stats.lost_acks += 1;
