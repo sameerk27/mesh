@@ -678,6 +678,100 @@ async fn contacts_learn_our_helpers_new_address() {
     bob.stop().await;
 }
 
+/// Our helper at its `i`th address.
+fn helper_at(i: usize) -> String {
+    format!("/ip4/192.168.1.{i}/tcp/4001/p2p/12D3KooWH7wFFqqbtsVnt6QVT4fDnwSAmowAmHW3NhZARLSKXaMa")
+}
+
+/// Whether the card `peer` has from `contact` lists that address.
+fn card_lists(peer: &Peer, contact: ContactId, addr: &str) -> bool {
+    use mesh_proto::{ContactCard, Message, SignedContactCard};
+    let row = peer.core.contact(contact).unwrap();
+    let signed = SignedContactCard::decode(row.card.as_slice()).unwrap();
+    let card = ContactCard::decode(signed.card.as_slice()).unwrap();
+    card.mailboxes.iter().any(|m| m.node_addrs == [addr])
+}
+
+/// However often our address changes, only one card waits for a contact who
+/// is offline. What we wrote meanwhile arrives, and they end up with the
+/// address we have by then. There are more changes here than the 40 skipped
+/// envelopes whose keys a receiver keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_card_waits_for_an_offline_contact() {
+    let net = FakeNet::new(80, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::new(&net, "Bob", false, Store::open_in_memory(&[80; 32]).unwrap(), fast());
+    alice.core.set_own_node(&[helper_at(1)]).unwrap();
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "before", None).unwrap();
+    until("before", 10, || texts(&bob.core, alice_id, false) == ["before"]).await;
+    until("nothing on its way", 10, || alice.core.outbox_len().unwrap() == 0).await;
+
+    net.set_online(&bob.ik, false);
+    let mut sent = vec!["before".to_string()];
+    for i in 2..=60 {
+        alice.core.set_own_node(&[helper_at(i)]).unwrap();
+        if i % 20 == 0 {
+            sent.push(format!("at {i}"));
+            alice.core.send_text(bob_id, &sent[sent.len() - 1], None).unwrap();
+        }
+    }
+    assert_eq!(alice.core.outbox_len().unwrap(), 4, "one card and three texts");
+
+    net.set_online(&bob.ik, true);
+    alice.core.on_network_changed().unwrap();
+    until("every text", 10, || texts(&bob.core, alice_id, false) == sent).await;
+    until("Bob has the address she has now", 10, || card_lists(&bob, alice_id, &helper_at(60))).await;
+    until("nothing left", 10, || alice.core.outbox_len().unwrap() == 0).await;
+    bob.core.send_text(alice_id, "all here", None).unwrap();
+    until("Bob's answer", 10, || texts(&alice.core, bob_id, false) == ["all here"]).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// §7.6.6: cards that only a helper phone took are kept for a direct try. A
+/// newer one makes them pointless, except the first, which what we wrote
+/// after it may need.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_cards_make_way_for_newer_ones() {
+    let net = FakeNet::new(81, Faults::default());
+    let alice = Peer::mem(&net, "Alice");
+    let bob = Peer::mem(&net, "Bob");
+    alice.core.set_own_node(&[helper_at(1)]).unwrap();
+    let (bob_id, alice_id) = pair(&alice, &bob);
+    alice.core.send_text(bob_id, "before", None).unwrap();
+    until("before", 10, || texts(&bob.core, alice_id, false) == ["before"]).await;
+    until("nothing on its way", 10, || alice.core.outbox_len().unwrap() == 0).await;
+
+    net.set_intermittent(&bob.ik, true);
+    net.set_online(&bob.ik, false);
+    let before = net.stats().mailbox;
+    alice.core.set_own_node(&[helper_at(2)]).unwrap();
+    alice.core.send_text(bob_id, "meanwhile", None).unwrap();
+    until("card and text at the helper", 10, || net.stats().mailbox == before + 2).await;
+    for i in 3..=12 {
+        if i == 12 {
+            // Direct tries come in any order, and of two cards from the same
+            // second the later to arrive counts.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let deposits = net.stats().mailbox;
+        alice.core.set_own_node(&[helper_at(i)]).unwrap();
+        until("the new card is there too", 10, || net.stats().mailbox > deposits).await;
+    }
+    assert_eq!(alice.core.outbox_len().unwrap(), 3, "the first card, the text and the last card");
+
+    // The helper is unplugged before Bob fetches anything.
+    net.lose_mailbox(&bob.ik);
+    net.set_online(&bob.ik, true);
+    alice.core.on_network_changed().unwrap();
+    until("the text", 10, || texts(&bob.core, alice_id, false) == ["before", "meanwhile"]).await;
+    until("Bob has the address she has now", 10, || card_lists(&bob, alice_id, &helper_at(12))).await;
+    until("nothing left", 10, || alice.core.outbox_len().unwrap() == 0).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// docs/TOR_PLAN.md T2: when our helper gets an onion address, contacts get
 /// our card with it after the direct one; and without it once it is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

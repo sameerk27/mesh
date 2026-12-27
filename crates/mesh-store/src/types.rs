@@ -249,6 +249,9 @@ pub struct OutboxRow {
     pub held: bool,
     /// Group traffic: deposit in the member's inbox for this group (§5.5.7).
     pub group: Option<GroupRef>,
+    /// Our card, which has changed since: the new one goes out once this one
+    /// has left ([`crate::Db::card_changed`]).
+    pub outdated: bool,
 }
 
 /// Our account on one mailbox node (§7.3).

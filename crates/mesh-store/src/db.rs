@@ -109,6 +109,7 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
         last_error: r.get(7)?,
         held: r.get(8)?,
         group: r.get(9)?,
+        outdated: r.get(10)?,
     })
 }
 
@@ -139,7 +140,7 @@ fn finish_media((mut m, d, u): (MediaRow, i64, i64)) -> Result<MediaRow> {
 }
 
 const OUTBOX_COLS: &str =
-    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held, group_ref";
+    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held, group_ref, card = 2";
 
 impl<'c> Db<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
@@ -787,6 +788,31 @@ impl<'c> Db<'c> {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Our card changed. If one still waits to be sent to `contact`, note on
+    /// it that the new one has to follow, and return true: a card for every
+    /// change would only hold up what is queued behind them.
+    ///
+    /// The one that waits stays, although it is out of date. What is behind it
+    /// may need it, and the receiver keeps the keys of only few envelopes that
+    /// never came.
+    pub fn card_changed(&self, contact: ContactId) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE outbox SET card = 2 WHERE contact_id = ?1 AND card > 0 AND held = 0", [contact])? > 0)
+    }
+
+    /// Queue an envelope with our card. Older ones that a mailbox has already
+    /// needn't be tried directly any more, except the first: what is behind it
+    /// may need it.
+    pub fn push_card(&self, contact: ContactId, envelope: &[u8], now_ms: u64) -> Result<i64> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE contact_id = ?1 AND card > 0 AND held = 1
+               AND seq > (SELECT min(seq) FROM outbox WHERE contact_id = ?1 AND card > 0)",
+            [contact],
+        )?;
+        let seq = self.push_outbox(contact, None, envelope, now_ms)?;
+        self.conn.execute("UPDATE outbox SET card = 1 WHERE seq = ?1", [seq])?;
+        Ok(seq)
+    }
+
     /// The oldest entry of every contact's queue, plus held entries (§7.6.6).
     /// Only heads are ever sent, so envelopes leave in ratchet order; a held
     /// entry already left once, so it no longer blocks the ones behind it.
@@ -844,10 +870,12 @@ impl<'c> Db<'c> {
     }
 
     /// Only an intermittent mailbox took this entry: keep it, retry it
-    /// directly from `next_attempt_ms` on (§7.6.6).
+    /// directly from `next_attempt_ms` on (§7.6.6). It no longer counts as
+    /// waiting, so if it is an outdated card, the caller sends the new one.
     pub fn outbox_hold(&self, seq: i64, next_attempt_ms: u64) -> Result<()> {
         self.conn.execute(
-            "UPDATE outbox SET held = 1, attempts = attempts + 1, next_attempt_ms = ?2, last_error = NULL WHERE seq = ?1",
+            "UPDATE outbox SET held = 1, attempts = attempts + 1, next_attempt_ms = ?2, last_error = NULL,
+                 card = min(card, 1) WHERE seq = ?1",
             params![seq, next_attempt_ms],
         )?;
         Ok(())
@@ -1915,6 +1943,38 @@ mod tests {
         assert_eq!(db.outbox_clear_contact(b).unwrap(), 1);
         assert_eq!(db.outbox_len().unwrap(), 0);
         assert!(db.outbox_entry(b1).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_card_waits_per_contact() {
+        let s = store();
+        let db = s.db();
+        let a = contact(&db, 1);
+        let b = contact(&db, 2);
+        assert!(!db.card_changed(a).unwrap(), "none waits yet");
+        let first = db.push_card(a, b"card", 10).unwrap();
+        db.push_outbox(a, Some(&[1; 16]), b"text", 10).unwrap();
+        let other = db.push_card(b, b"card", 10).unwrap();
+        let outdated = |seq| db.outbox_entry(seq).unwrap().unwrap().outdated;
+        assert!(!outdated(first));
+        for _ in 0..3 {
+            assert!(db.card_changed(a).unwrap());
+        }
+        assert!(outdated(first) && !outdated(other));
+        assert_eq!(db.outbox_len().unwrap(), 3, "nothing was added or dropped");
+
+        // At their mailbox, it no longer waits: the new one goes there too.
+        db.outbox_hold(first, 20).unwrap();
+        assert!(!outdated(first));
+        assert!(!db.card_changed(a).unwrap());
+        let second = db.push_card(a, b"card 2", 20).unwrap();
+        assert!(db.outbox_entry(first).unwrap().is_some(), "the text may need it");
+        db.outbox_hold(second, 30).unwrap();
+        let third = db.push_card(a, b"card 3", 30).unwrap();
+        assert!(db.outbox_entry(first).unwrap().is_some());
+        assert!(db.outbox_entry(second).unwrap().is_none(), "the third says it all");
+        assert!(db.outbox_entry(third).unwrap().is_some() && db.outbox_entry(other).unwrap().is_some());
+        assert_eq!(db.outbox_len().unwrap(), 4);
     }
 
     #[test]

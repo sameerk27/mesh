@@ -371,6 +371,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         image           BLOB    NOT NULL
     );
     "#,
+    // v11: which outbox entries are our card, so that only one waits per
+    // contact. 0 = none, 1 = our card, 2 = our card, but it changed since.
+    r#"
+    ALTER TABLE outbox ADD COLUMN card INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's
