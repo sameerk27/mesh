@@ -636,7 +636,7 @@ private fun ReceiptsDialog(repo: MeshRepository, messageId: String, onDismiss: (
     val receipts by rememberLoad(repo, messageId) { messageReceipts(messageId) }
     val list = receipts?.getOrNull().orEmpty()
     // P11-d: a copy that failed for some members can go again, to them only.
-    // The bubble can't show it: its status is the best any member reached.
+    // The bubble can't show it: it leaves failed copies out while any other is left.
     val failed = list.count { it.status == MessageStatus.FAILED }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
