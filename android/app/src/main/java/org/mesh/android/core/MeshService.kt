@@ -92,6 +92,7 @@ class MeshService : Service() {
     private val settings by lazy { AppSettings(this) }
     private var destroyed = false
     private val scope = MainScope()
+    private val notices by lazy { getSystemService(NotificationManager::class.java) }
 
     /** What the notification says. */
     private var state = stateLine(null, NetKind.NONE)
@@ -105,7 +106,8 @@ class MeshService : Service() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_ON -> screenOn = true
                 Intent.ACTION_SCREEN_OFF -> screenOn = false
-                DISMISSED -> dismissed = true
+                // Unless an update crossed the swipe and brought it back: then keep that one true.
+                DISMISSED -> dismissed = notices.activeNotifications.none { it.id == NOTIFICATION_ID }
             }
             noticeChanged()
         }
@@ -119,7 +121,7 @@ class MeshService : Service() {
     private fun show(line: String) {
         state = line
         if (running && !dismissed) {
-            runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification()) }
+            runCatching { notices.notify(NOTIFICATION_ID, notification()) }
         }
     }
 
@@ -140,6 +142,9 @@ class MeshService : Service() {
                     opened = r
                     r.hold(HOLD)
                     r.notifier.connectionBack()
+                    // Without a network the callback says nothing, and the
+                    // repository may still know the one an earlier service had.
+                    if (cm.activeNetwork == null) report(null, null)
                     cm.registerDefaultNetworkCallback(callback)
                     watch(r)
                 }
@@ -177,6 +182,9 @@ class MeshService : Service() {
         destroyed = true
         running = false
         scope.cancel()
+        // An update while Android was already stopping us is no longer the
+        // service's own, and would stay behind.
+        notices.cancel(NOTIFICATION_ID)
         if (opened != null) {
             runCatching { cm.unregisterNetworkCallback(callback) }
             runCatching { unregisterReceiver(watcher) }

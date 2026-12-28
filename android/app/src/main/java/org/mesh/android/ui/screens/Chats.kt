@@ -381,7 +381,7 @@ private fun ChatRow(modifier: Modifier, s: ChatSummary, draft: String?, muted: B
 
 /** Under a chat's name: the unsent draft, or else the last message, marked while it is still on this phone. */
 @Composable
-private fun ChatPreview(draft: String?, last: String, unsent: Unsent?, modifier: Modifier) {
+private fun ChatPreview(draft: String?, last: String, unsent: Unsent?, modifier: Modifier, waiting: String = "Waiting to send") {
     val mark = unsent.takeIf { draft == null }
     val color = when {
         draft != null -> Mesh.TealDark
@@ -390,7 +390,7 @@ private fun ChatPreview(draft: String?, last: String, unsent: Unsent?, modifier:
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         when (mark) {
-            Unsent.WAITING -> Icon(Icons.Outlined.Schedule, contentDescription = "Waiting to send", tint = color, modifier = Modifier.size(14.dp))
+            Unsent.WAITING -> Icon(Icons.Outlined.Schedule, contentDescription = waiting, tint = color, modifier = Modifier.size(14.dp))
             // The text says it.
             Unsent.FAILED -> Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = color, modifier = Modifier.size(14.dp))
             null -> {}
@@ -466,7 +466,10 @@ private fun GroupChatRow(modifier: Modifier, g: GroupItem, draft: String?, pinne
                     } ?: "${g.memberCount} members · say hello"
                 }
                 // Out of the group, or not in it yet, the line isn't about a message.
-                ChatPreview(draft, preview, g.last?.unsent().takeIf { g.status == GroupStatus.JOINED }, Modifier.weight(1f))
+                ChatPreview(
+                    draft, preview, g.last?.unsent().takeIf { g.status == GroupStatus.JOINED }, Modifier.weight(1f),
+                    waiting = "Not sent to everyone yet",
+                )
                 ChatBadges(g.unread, g.muted, pinned)
             }
         }

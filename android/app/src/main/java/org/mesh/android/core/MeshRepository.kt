@@ -1043,10 +1043,10 @@ fun messagePreview(m: MessageItem): String {
     return m.media?.caption?.let { "$kind: $it" } ?: kind
 }
 
-/** Our last message in a chat hasn't left this phone, so the chats list must not show it as sent. */
+/** Our last message in a chat still waits on this phone, or failed, so the chats list must not show it as sent. */
 internal enum class Unsent { WAITING, FAILED }
 
-/** A group message counts as sent once it reached any member. */
+/** A group message waits until every member's copy is on its way (§5.5.7), and failed only if all of them did. */
 internal fun MessageItem.unsent(): Unsent? = when {
     !outgoing || isDeleted || isSystem -> null
     status == MessageStatus.QUEUED -> Unsent.WAITING
