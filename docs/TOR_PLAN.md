@@ -488,7 +488,8 @@ real thing is docs/P8_DEMO.md, section 5.
 - Both phones have to be online at the same time. Without "Always
   connected", that means both have Mesh open, or their 15-minute checks
   overlap.
-- Groups need a node or a helper.
+- In a group, members who aren't contacts reach each other only through a
+  member in between (PROTOCOL.md §5.5.7), who has to be online too.
 - Media through Tor is slow: two chunks at a time.
 - Someone with the address can see that the phone is online. Tor's client
   authorization (Arti calls it restricted discovery) would hide that.
