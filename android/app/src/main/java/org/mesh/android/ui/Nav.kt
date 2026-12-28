@@ -70,6 +70,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NodeRole
+import org.mesh.android.core.canAskNotifications
 import org.mesh.android.core.groupKey
 import org.mesh.android.ui.screens.AddContactScreen
 import org.mesh.android.ui.screens.AddGroupMembersScreen
@@ -82,7 +83,6 @@ import org.mesh.ffi.GroupStatus
 import org.mesh.android.ui.screens.ChatsScreen
 import org.mesh.android.ui.screens.ContactInfoScreen
 import org.mesh.android.ui.screens.ContactsScreen
-import org.mesh.android.ui.screens.HelperOfferDialog
 import org.mesh.android.ui.screens.NodeSetupScreen
 import org.mesh.android.ui.screens.NodeStatusScreen
 import org.mesh.android.ui.screens.ConversationScreen
@@ -321,8 +321,6 @@ fun MeshNav(repo: MeshRepository) {
         if (repo.me.value == null) repo.sendDone() else nav.navigate(Routes.SEND_TO) { launchSingleTop = true }
     }
 
-    AskNotificationsOnce(repo)
-    HelperOfferDialog(repo)
     NavHost(nav, startDestination = start, modifier = Modifier.fillMaxSize().background(Mesh.Ground)) {
         screen(Routes.ONBOARDING) {
             OnboardingScreen(repo, onDone = {
@@ -342,6 +340,7 @@ fun MeshNav(repo: MeshRepository) {
             // A tapped notification swaps the id in place: without the key,
             // a draft for one person would stay in the box and go to the next.
             key(id) { ConversationScreen(repo, nav, id, it.arguments!!.getString("at")) }
+            AskNotificationsOnce(repo)
         }
         screen(Routes.ARCHIVED) { ArchivedScreen(repo, nav) }
         screen("search?chat={chat}", listOf(navArgument("chat") { type = NavType.LongType; defaultValue = 0L })) {
@@ -356,6 +355,7 @@ fun MeshNav(repo: MeshRepository) {
                 onDispose { repo.chatClosed(groupKey(id)) }
             }
             key(id) { GroupConversationScreen(repo, nav, id, it.arguments!!.getString("at")) }
+            AskNotificationsOnce(repo)
         }
         screen("group-info/{id}", idArg) { GroupInfoScreen(repo, nav, it.arguments!!.getLong("id")) }
         screen("group-invite/{id}", idArg) {
@@ -403,21 +403,20 @@ private fun NavGraphBuilder.screen(
 }
 
 /**
- * Ask once for notifications (API 33+) after onboarding; screen 14 offers it
- * again. Its own composable so the identity appearing doesn't recompose the
- * NavHost (that would drop the onboarding screen mid-call).
+ * Ask once for notifications (API 33+), in the first chat somebody opens:
+ * without them the answer to what they write there would come silently. Chats
+ * asks too, for who never got here, and screen 14 offers it again.
  */
 @Composable
 private fun AskNotificationsOnce(repo: MeshRepository) {
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    val me by repo.me.collectAsState()
-    LaunchedEffect(me) {
-        if (me != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !repo.notifier.allowed() && !repo.settings.askedNotifications
-        ) {
-            repo.settings.askedNotifications = true
-            ask.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+    val canSee = rememberUserCanSee(repo)
+    LaunchedEffect(canSee) {
+        if (!canSee || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !repo.canAskNotifications()) return@LaunchedEffect
+        // The chat opens together with the share sheet for our code: stay out of its way until it is gone.
+        delay(1_000)
+        repo.settings.askedNotifications = true
+        ask.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 }
 

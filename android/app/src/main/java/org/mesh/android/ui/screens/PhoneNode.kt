@@ -413,7 +413,7 @@ private fun startHelper(repo: MeshRepository, context: Context, mobileData: Bool
  * the action to run and the dialog to place in the composition.
  */
 @Composable
-private fun rememberHelperStarter(repo: MeshRepository): Pair<() -> Unit, @Composable () -> Unit> {
+internal fun rememberHelperStarter(repo: MeshRepository): Pair<() -> Unit, @Composable () -> Unit> {
     val context = LocalContext.current
     var prompt by remember { mutableStateOf<NetworkPrompt?>(null) }
     val start: () -> Unit = {
@@ -452,36 +452,6 @@ private fun rememberHelperStarter(repo: MeshRepository): Pair<() -> Unit, @Compo
         }
     }
     return start to dialog
-}
-
-/** Suggested once after onboarding; off until accepted. */
-@Composable
-fun HelperOfferDialog(repo: MeshRepository) {
-    val me by repo.me.collectAsState()
-    var show by remember { mutableStateOf(false) }
-    val (turnOn, networkDialog) = rememberHelperStarter(repo)
-    networkDialog()
-    LaunchedEffect(me) {
-        if (me != null && !repo.settings.helperOffered && repo.settings.nodeRole.value == NodeRole.OFF) show = true
-    }
-    val locked by repo.lock.locked.collectAsState()
-    if (!show || locked) return // a dialog that comes now would lie above the lock
-    fun done() {
-        repo.settings.helperOffered = true
-        show = false
-    }
-    AlertDialog(
-        onDismissRequest = ::done,
-        title = { Text("Hold messages for friends?") },
-        text = { Text("$HELPER_TEXT\n\n$HOME_IP_NOTE People who have your code can also tell when it is running. You can change this in Settings.") },
-        confirmButton = {
-            TextButton(onClick = {
-                done()
-                turnOn()
-            }) { Text("Turn on", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
-        },
-        dismissButton = { TextButton(onClick = ::done) { Text("Not now", color = Mesh.Muted) } },
-    )
 }
 
 /** Settings → Help the network. */

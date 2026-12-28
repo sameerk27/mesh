@@ -11,7 +11,7 @@ Rule: each phase ends with a demo that runs. Don't start the next phase until th
 | D2 | Distribution | F-Droid/APK first, Google Play later |
 | D3 | Who hosts the first 2 nodes | Two small VPSs, 1 vCPU / 1 GB each |
 | D4 | Minimum Android version | API 26 (Android 8.0) |
-| D5 | Helper mode: suggested at onboarding, or Settings only (P8) | Suggested once at onboarding, off until accepted |
+| D5 | Helper mode: suggested at onboarding, or Settings only (P8) | Suggested once in Chats after the first contact, off until accepted |
 | D6 | Helper phones relay traffic, or hold mail only (P8) | Relay only when reachable, `friends` scope |
 | D7 | Default scope of a dedicated node (P8) | `friends` |
 | D8 | Group crypto: Megolm (vodozemac, already used) or MLS (`openmls`) (P9) | Megolm over pairwise Olm (§5.5.1) |
