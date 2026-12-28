@@ -245,13 +245,28 @@ pub struct OutboxRow {
     pub next_attempt_ms: u64,
     pub created_ms: u64,
     pub last_error: Option<String>,
-    /// Deposited at an intermittent mailbox only; retried directly (§7.6.6).
+    /// Somebody else may have it already: an intermittent mailbox (§7.6.6), or
+    /// a member who passes it on ([`crate::Db::push_copy`]). Tried directly,
+    /// without holding up what is behind it.
     pub held: bool,
     /// Group traffic: deposit in the member's inbox for this group (§5.5.7).
     pub group: Option<GroupRef>,
     /// Our card, which has changed since: the new one goes out once this one
     /// has left ([`crate::Db::card_changed`]).
     pub outdated: bool,
+    /// `contact_id` passes this on; it is for this member (§5.5.7).
+    pub member: Option<ContactId>,
+    /// We pass this on; this contact gave it to us.
+    pub passed_from: Option<ContactId>,
+    /// The entry this is a copy of ([`crate::Db::push_copy`]).
+    pub copy_of: Option<i64>,
+}
+
+impl OutboxRow {
+    /// Whom it is for in the end: not always who gets it next.
+    pub fn recipient(&self) -> ContactId {
+        self.member.unwrap_or(self.contact_id)
+    }
 }
 
 /// Our account on one mailbox node (§7.3).

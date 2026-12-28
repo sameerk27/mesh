@@ -197,7 +197,8 @@ fun Notice(bg: Color, fg: Color, modifier: Modifier = Modifier, content: @Compos
 fun StatusIcon(status: MessageStatus, tint: Color, readTint: Color) {
     val (icon, label) = when (status) {
         MessageStatus.QUEUED -> Icons.Outlined.Schedule to "Queued"
-        MessageStatus.MAILBOX -> Icons.Outlined.Email to "In their mailbox"
+        // In their mailbox, or in a group with a member who passes it on.
+        MessageStatus.MAILBOX -> Icons.Outlined.Email to "On its way"
         MessageStatus.SENT -> Icons.Filled.Done to "Sent"
         MessageStatus.DELIVERED -> Icons.Filled.DoneAll to "Delivered"
         MessageStatus.READ -> Icons.Filled.DoneAll to "Read"

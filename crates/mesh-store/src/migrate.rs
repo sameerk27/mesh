@@ -376,6 +376,24 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE outbox ADD COLUMN card INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v12: group members pass envelopes on for each other (§5.5.7).
+    r#"
+    -- Set when contact_id passes this on: the member it is for.
+    ALTER TABLE outbox ADD COLUMN member INTEGER REFERENCES contacts(id) ON DELETE CASCADE;
+    -- Set when we pass this on: who gave it to us.
+    ALTER TABLE outbox ADD COLUMN passed_from INTEGER REFERENCES contacts(id) ON DELETE CASCADE;
+    -- The seq of the entry this is a copy of; that one has held = 2.
+    ALTER TABLE outbox ADD COLUMN copy_of INTEGER;
+
+    -- Who added each member. Stays when they leave: whoever they were added
+    -- by still reaches them with the news.
+    CREATE TABLE group_adders (
+        group_ref       INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        identity_key    BLOB    NOT NULL,
+        added_by        BLOB    NOT NULL,
+        PRIMARY KEY (group_ref, identity_key)
+    ) WITHOUT ROWID;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

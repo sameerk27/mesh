@@ -51,6 +51,10 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 | Settings, Privacy: read receipts off | The other side sees "delivered", not "read"; you don't see theirs either |
 | Mute a contact | Messages arrive without a notification |
 | The same in a group of three | Only the author can edit or delete; only an admin sets the timer |
+| Three phones without a node, where A has B and C as contacts but B and C don't have each other: A makes a group with both | Both can join. Group info on B says that C gets the messages through A |
+| B and C write there, also a photo, with all three online | Each message arrives once and ends as "Delivered". The photo loads on C once A has loaded it |
+| The same with A offline | It waits, and arrives after A is back |
+| A leaves the group | Group info on B says that C doesn't get the messages. After B and C add each other, what waited arrives |
 | Restore a backup that is some messages old, after erasing Mesh on that phone | Same identity and chats. The contact can write first and is understood, also what they wrote while Mesh was erased; a group renamed meanwhile gets its new name by itself; a group message from the restored phone arrives |
 
 ## 5. Known limits

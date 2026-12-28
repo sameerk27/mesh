@@ -53,6 +53,29 @@ impl Peer {
         Self { core, ik, pump }
     }
 
+    /// A phone without a node: only who has its address, from its card, gets
+    /// through to it, and only while it is online.
+    fn without_node(net: &FakeNet, name: &str, address: char) -> Self {
+        let p = Self::with(net, name, fast(), false);
+        for n in p.core.nodes().unwrap() {
+            p.core.remove_node(n.id).unwrap();
+        }
+        p.move_to(net, address);
+        p
+    }
+
+    /// Give this phone another address. Its contacts get to know it.
+    fn move_to(&self, net: &FakeNet, address: char) {
+        let address = format!("/onion3/{}:4001", address.to_string().repeat(56));
+        self.core.set_device_onion(Some(&address)).unwrap();
+        net.set_address(&self.ik, &address);
+    }
+
+    /// How our messages get to another member.
+    fn reach(&self, g: GroupRef, other: &Peer) -> Reach {
+        self.core.group_members(g).unwrap().into_iter().find(|m| m.identity_key == other.ik).expect("in the group").reach
+    }
+
     async fn stop(self) {
         self.pump.abort();
         self.core.shutdown().await;
@@ -654,7 +677,7 @@ async fn groups_learn_that_we_left_a_node() {
 }
 
 /// docs/TOR_PLAN.md T7: our phone's own address is for contacts. A group's
-/// members never get it, and joining one still takes a node.
+/// members never get it, with a node or without.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn groups_never_get_our_phones_address() {
     use mesh_proto::{ContactCard, Message, SignedGroupCard};
@@ -674,8 +697,16 @@ async fn groups_never_get_our_phones_address() {
     for n in b.core.nodes().unwrap() {
         b.core.remove_node(n.id).unwrap();
     }
-    let alone = b.core.contacts().unwrap()[0].id;
-    assert!(matches!(b.core.create_group("No node", &[alone]), Err(CoreError::NoMailboxNode)));
+    // His card names no way to him now: who can't reach him goes through Alice.
+    let card = |p: &Peer, g: GroupRef| p.core.debug_group_card(g, &b.ik).unwrap().unwrap();
+    until("they have his new card", 30, || card(&a, refs[0]).mailboxes.is_empty() && card(&c, refs[2]).mailboxes.is_empty()).await;
+    assert!(card(&a, refs[0]).device_addrs.is_empty() && card(&c, refs[2]).device_addrs.is_empty());
+    let alice = b.core.contacts().unwrap()[0].id;
+    b.core.create_group("No node", &[alice]).unwrap();
+
+    // Without either, nobody could reach him.
+    b.core.set_device_onion(None).unwrap();
+    assert!(matches!(b.core.create_group("Alone", &[alice]), Err(CoreError::NoMailboxNode)));
     for p in [a, b, c] {
         p.stop().await;
     }
@@ -778,6 +809,226 @@ async fn changes_reach_the_whole_group() {
         until("deleted", 10, || body(p, &id) == MessageBody::Deleted).await;
     }
     for p in [alice, bob, carol] {
+        p.stop().await;
+    }
+}
+
+/// `admin` adds one more contact of theirs. Returns the newcomer's group.
+async fn add_member(admin: &Peer, who: &Peer, gid: &GroupId) -> GroupRef {
+    let (id, _) = pair(admin, who);
+    admin.core.invite_to_group(admin.group(gid).unwrap().id, &[id]).unwrap();
+    until("the invite arrives", 30, || who.group(gid).is_some_and(|v| v.state == GroupState::Invited)).await;
+    let g = who.group(gid).unwrap().id;
+    who.core.accept_group_invite(g).unwrap();
+    until("they are in", 30, || who.group(gid).is_some_and(|v| v.state == GroupState::Joined)).await;
+    g
+}
+
+/// §5.5.7: three phones without any node, two of which aren't contacts, all
+/// get every message once: Alice passes on what Bob and Carol write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_works_without_any_node() {
+    const N: usize = 20;
+    let net = FakeNet::new(0xF0D, Faults { drop: 0.1, lost_ack: 0.1, reorder: 0.3 });
+    let names = ["Alice", "Bob", "Carol"];
+    let peers = [
+        Peer::without_node(&net, names[0], 'a'),
+        Peer::without_node(&net, names[1], 'b'),
+        Peer::without_node(&net, names[2], 'c'),
+    ];
+    let [a, b, c] = &peers;
+    let (gid, refs) = form_group(a, &[b, c], "No nodes").await;
+    assert_eq!(b.reach(refs[1], c), Reach::Through("Alice".into()));
+    assert_eq!(c.reach(refs[2], b), Reach::Through("Alice".into()));
+    assert_eq!((a.reach(refs[0], b), b.reach(refs[1], a)), (Reach::Direct, Reach::Direct));
+
+    let mut sent: Vec<Vec<MessageId>> = vec![Vec::new(); 3];
+    for k in 0..N {
+        for (i, p) in peers.iter().enumerate() {
+            sent[i].push(p.core.send_group_text(refs[i], &format!("{} {k}", names[i]), None).unwrap());
+        }
+        tokio::task::yield_now().await;
+    }
+    let want: HashSet<String> = names.iter().flat_map(|n| (0..N).map(move |k| format!("{n} {k}"))).collect();
+    until("every message everywhere", 120, || {
+        peers.iter().zip(&refs).all(|(p, g)| p.texts(*g).len() >= want.len())
+    })
+    .await;
+    // The receipts take the same way back.
+    until("all delivered", 120, || {
+        peers.iter().zip(&sent).all(|(p, ids)| {
+            ids.iter().all(|id| {
+                let all = p.core.message_receipts(id).unwrap();
+                all.len() == 2 && all.iter().all(|(_, s)| *s == DeliveryStatus::Delivered)
+            })
+        })
+    })
+    .await;
+    until("nothing is left to send", 60, || settled(&net, &[a, b, c], &gid, 3)).await;
+    for (p, g) in peers.iter().zip(&refs) {
+        let texts = p.texts(*g);
+        assert_eq!(texts.len(), want.len(), "duplicates");
+        assert_eq!(texts.into_iter().collect::<HashSet<_>>(), want);
+    }
+
+    // Leaving reaches those who aren't our contacts, too.
+    c.core.leave_group(refs[2]).unwrap();
+    until("both see Carol leave", 30, || converged(&[a, b], &gid, 2)).await;
+    for p in peers {
+        p.stop().await;
+    }
+}
+
+/// Bob, whom Alice added, added Dave, who added Erin: each knows only who is
+/// next to them. What Alice writes goes all the way, and so does the news
+/// that she removed Erin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_go_through_more_than_one_member() {
+    let net = FakeNet::new(0xF0E, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let d = Peer::without_node(&net, "Dave", 'd');
+    let e = Peer::without_node(&net, "Erin", 'e');
+    let (gid, refs) = form_group(&a, &[&b], "Chain").await;
+    let (ga, gb) = (refs[0], refs[1]);
+    a.core.set_group_role(ga, &b.ik, GroupRole::Admin).unwrap();
+    until("Bob is an admin", 30, || b.group(&gid).unwrap().epoch == a.group(&gid).unwrap().epoch).await;
+    let gd = add_member(&b, &d, &gid).await;
+    until("all know Dave", 30, || converged(&[&a, &b, &d], &gid, 3)).await;
+    b.core.set_group_role(gb, &d.ik, GroupRole::Admin).unwrap();
+    until("Dave is an admin", 30, || {
+        d.group(&gid).unwrap().epoch == b.group(&gid).unwrap().epoch && converged(&[&a, &b, &d], &gid, 3)
+    })
+    .await;
+    let ge = add_member(&d, &e, &gid).await;
+    let all = [&a, &b, &d, &e];
+    until("all know Erin", 30, || settled(&net, &all, &gid, 4)).await;
+    assert_eq!((a.reach(ga, &d), a.reach(ga, &e)), (Reach::Through("Bob".into()), Reach::Through("Bob".into())));
+    assert_eq!((e.reach(ge, &a), e.reach(ge, &b)), (Reach::Through("Dave".into()), Reach::Through("Dave".into())));
+
+    a.core.send_group_text(ga, "from Alice", None).unwrap();
+    until("Erin has it", 30, || e.texts(ge) == ["from Alice"]).await;
+    e.core.send_group_text(ge, "from Erin", None).unwrap();
+    until("Alice has it", 30, || a.texts(ga) == ["from Alice", "from Erin"]).await;
+    until("quiet", 30, || settled(&net, &all, &gid, 4)).await;
+
+    a.core.remove_group_member(ga, &e.ik).unwrap();
+    until("Erin knows", 30, || e.group(&gid).unwrap().state == GroupState::Removed).await;
+    a.core.send_group_text(ga, "without Erin", None).unwrap();
+    until("Dave has it", 30, || d.texts(gd).contains(&"without Erin".to_string())).await;
+    until("nothing is left to send", 30, || settled(&net, &[&a, &b, &d], &gid, 3)).await;
+    assert_eq!(e.texts(ge).len(), 2);
+    for p in [a, b, d, e] {
+        p.stop().await;
+    }
+}
+
+/// Carol deleted Bob, and her address changed. He still has her as a contact
+/// and doesn't know. His messages to the group reach her through Alice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_member_helps_when_a_contact_is_out_of_reach() {
+    let net = FakeNet::new(0xF0F, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let (gid, refs) = form_group(&a, &[&b, &c], "One way").await;
+    let (_, bob_at_carol) = pair(&b, &c);
+    b.core.send_group_text(refs[1], "before", None).unwrap();
+    until("quiet", 30, || c.texts(refs[2]) == ["before"] && settled(&net, &[&a, &b, &c], &gid, 3)).await;
+    assert_eq!(b.reach(refs[1], &c), Reach::Direct);
+
+    c.core.remove_contact(bob_at_carol).unwrap();
+    c.move_to(&net, 'd');
+    until("Alice knows where Carol is", 30, || c.core.outbox_len().unwrap() == 0).await;
+    let mut ids = Vec::new();
+    for text in ["one", "two", "three"] {
+        ids.push(b.core.send_group_text(refs[1], text, None).unwrap());
+    }
+    until("Carol has them", 30, || c.texts(refs[2]).len() >= 4).await;
+    until("all delivered", 30, || {
+        ids.iter().all(|id| b.core.message_receipts(id).unwrap().iter().all(|(_, s)| *s == DeliveryStatus::Delivered))
+    })
+    .await;
+    c.core.send_group_text(refs[2], "four", None).unwrap();
+    until("Bob has it", 30, || b.texts(refs[1]).contains(&"four".to_string())).await;
+    until("nothing is left to send", 30, || settled(&net, &[&a, &b, &c], &gid, 3)).await;
+    let mut texts = c.texts(refs[2]);
+    texts.sort();
+    assert_eq!(texts, ["before", "four", "one", "three", "two"], "each once");
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// When the only one between two members leaves, their messages wait, and go
+/// once they have each other as contacts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cut_off_members_need_each_other_as_contacts() {
+    let net = FakeNet::new(0xF10, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let (gid, refs) = form_group(&a, &[&b, &c], "Without Alice").await;
+    until("quiet", 30, || settled(&net, &[&a, &b, &c], &gid, 3)).await;
+    a.core.leave_group(refs[0]).unwrap();
+    until("Alice left", 30, || converged(&[&b, &c], &gid, 2)).await;
+    assert_eq!((b.reach(refs[1], &c), c.reach(refs[2], &b)), (Reach::Nobody, Reach::Nobody));
+
+    let id = b.core.send_group_text(refs[1], "anyone?", None).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(b.core.message(&id).unwrap().unwrap().status, DeliveryStatus::Queued);
+    assert!(c.texts(refs[2]).is_empty());
+    pair(&b, &c);
+    until("Carol has it", 30, || c.texts(refs[2]) == ["anyone?"]).await;
+    assert_eq!(b.reach(refs[1], &c), Reach::Direct);
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// §5.5.2: an app from before refuses a card without a mailbox, so nobody
+/// brings one into a group with it.
+#[tokio::test]
+async fn older_apps_keep_a_group_on_nodes() {
+    use mesh_crypto::{DeviceKey, IdentityKey, OlmAccount, encode_qr, sign_card};
+    use mesh_proto::{ContactCard, MailboxRef, PROTOCOL_VERSION, card_features};
+
+    let net = FakeNet::new(0xF11, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::new(&net, "Bob");
+    let ik = IdentityKey::generate();
+    let mut olm = OlmAccount::new();
+    let fallback = olm.rotate_fallback_key();
+    let card = ContactCard {
+        version: PROTOCOL_VERSION,
+        identity_key: ik.public().to_vec(),
+        display_name: "Older".into(),
+        device_key: DeviceKey::generate().public().to_vec(),
+        olm_curve25519: olm.curve25519().to_vec(),
+        olm_ed25519: olm.ed25519().to_vec(),
+        fallback_key: fallback.to_vec(),
+        locator_secret: vec![3; 32],
+        mailboxes: vec![MailboxRef { node_addrs: vec![NODE.into()], inbox_id: vec![1; 32], availability: 0 }],
+        issued_at: 1,
+        features: card_features::GROUPS | card_features::CHANGES,
+        device_addrs: vec![],
+    };
+    let code = encode_qr(&sign_card(&ik, &card).unwrap());
+    let old = a.core.add_contact(&code).unwrap();
+    let (bob, _) = pair(&a, &b);
+    // Alice took the nodes that came with those cards (D23). Without them:
+    for n in a.core.nodes().unwrap() {
+        a.core.remove_node(n.id).unwrap();
+    }
+    assert!(matches!(a.core.create_group("x", &[bob, old]), Err(CoreError::GroupNeedsUpdate)));
+    assert!(a.core.groups().unwrap().is_empty(), "nothing created");
+    let g = a.core.create_group("x", &[bob]).unwrap();
+    assert!(matches!(a.core.invite_to_group(g, &[old]), Err(CoreError::GroupNeedsUpdate)));
+
+    // With a node of our own it works as before.
+    let old = b.core.add_contact(&code).unwrap();
+    b.core.create_group("y", &[old]).unwrap();
+    for p in [a, b] {
         p.stop().await;
     }
 }

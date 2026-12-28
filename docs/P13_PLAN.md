@@ -115,6 +115,8 @@ A helper can't read the messages. In `friends` scope it knows which contacts use
 
 ### P13-e · Groups through Tor (J5) · L
 
+**Status (2026-12-29):** option A is built, photos included (PROTOCOL §5.5.7 and §5.5.8). Not yet tried on phones; the steps are in CHAT_DEMO.md.
+
 Group members may not be each other's contacts, and today group cards hide the phone's onion address on purpose.
 
 | Option | How | Cost |

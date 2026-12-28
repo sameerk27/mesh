@@ -559,11 +559,38 @@ impl Db<'_> {
         )?)
     }
 
-    /// Drop queued envelopes of one group to one member (they left or were removed).
+    /// Drop our queued envelopes of one group to one member (they left or were
+    /// removed). What we pass on for others stays: it may be how the member
+    /// learns that they were removed.
     pub fn outbox_clear_group_member(&self, group: GroupRef, contact: ContactId) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM outbox WHERE group_ref = ?1 AND ?2 IN (contact_id, member) AND passed_from IS NULL",
+            params![group, contact],
+        )?)
+    }
+
+    // ───────────── who added whom ─────────────
+
+    /// Note that `added_by` added `member` to the group (§5.5.7).
+    pub fn set_group_adder(&self, group: GroupRef, member: &[u8; 32], added_by: &[u8; 32]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO group_adders (group_ref, identity_key, added_by) VALUES (?1, ?2, ?3)
+             ON CONFLICT (group_ref, identity_key) DO UPDATE SET added_by = excluded.added_by",
+            params![group, member, added_by],
+        )?;
+        Ok(())
+    }
+
+    /// Who added this member, if we know. Also for those who have left.
+    pub fn group_adder(&self, group: GroupRef, member: &[u8; 32]) -> Result<Option<[u8; 32]>> {
         Ok(self
             .conn
-            .execute("DELETE FROM outbox WHERE group_ref = ?1 AND contact_id = ?2", params![group, contact])?)
+            .query_row(
+                "SELECT added_by FROM group_adders WHERE group_ref = ?1 AND identity_key = ?2",
+                params![group, member],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 }
 
@@ -618,6 +645,34 @@ mod tests {
             created_at: 1,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn remembers_who_added_whom() {
+        let s = Store::open_in_memory(&[7; 32]).unwrap();
+        let db = s.db();
+        let g = group(&db);
+        assert_eq!(db.group_adder(g, &[1; 32]).unwrap(), None);
+        db.set_group_adder(g, &[1; 32], &[2; 32]).unwrap();
+        db.set_group_adder(g, &[1; 32], &[3; 32]).unwrap();
+        assert_eq!(db.group_adder(g, &[1; 32]).unwrap(), Some([3; 32]), "added again");
+    }
+
+    /// Nobody passes on a message for a contact we blocked.
+    #[test]
+    fn dropped_forwards_count_as_failed() {
+        let s = Store::open_in_memory(&[7; 32]).unwrap();
+        let db = s.db();
+        let g = group(&db);
+        let (hop, member) = (contact(&db, 1), contact(&db, 2));
+        db.insert_message(&msg(5, None, Some(g), true)).unwrap();
+        db.init_group_status(&[5; 16], &[hop, member]).unwrap();
+        db.push_forward(hop, member, g, Some(&[5; 16]), b"for member", 10).unwrap();
+        let own = db.push_outbox_to(hop, Some(g), Some(&[5; 16]), b"for hop", 10).unwrap();
+        db.outbox_drop_forwards(hop, None).unwrap();
+        assert!(db.outbox_entry(own).unwrap().is_some(), "what is for them stays");
+        let status = db.group_status(&[5; 16]).unwrap();
+        assert!(status.contains(&(member, DeliveryStatus::Failed)) && status.contains(&(hop, DeliveryStatus::Queued)));
     }
 
     fn msg(id: u8, contact: Option<ContactId>, group: Option<GroupRef>, outgoing: bool) -> MessageRow {

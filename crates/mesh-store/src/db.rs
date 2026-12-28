@@ -110,6 +110,9 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
         held: r.get(8)?,
         group: r.get(9)?,
         outdated: r.get(10)?,
+        member: r.get(11)?,
+        passed_from: r.get(12)?,
+        copy_of: r.get(13)?,
     })
 }
 
@@ -140,7 +143,8 @@ fn finish_media((mut m, d, u): (MediaRow, i64, i64)) -> Result<MediaRow> {
 }
 
 const OUTBOX_COLS: &str =
-    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held, group_ref, card = 2";
+    "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held, group_ref, card = 2, \
+     member, passed_from, copy_of";
 
 impl<'c> Db<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
@@ -331,7 +335,8 @@ impl<'c> Db<'c> {
         groups.retain(|g| !gone.contains(g));
         let needed: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE contact_id = ?1 AND group_ref IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM outbox WHERE contact_id = ?1 AND group_ref IS NOT NULL)",
+                 OR EXISTS(SELECT 1 FROM outbox WHERE contact_id = ?1 AND group_ref IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM outbox WHERE ?1 IN (member, passed_from))",
             [id],
             |r| r.get(0),
         )?;
@@ -813,13 +818,129 @@ impl<'c> Db<'c> {
         Ok(seq)
     }
 
-    /// The oldest entry of every contact's queue, plus held entries (§7.6.6).
-    /// Only heads are ever sent, so envelopes leave in ratchet order; a held
-    /// entry already left once, so it no longer blocks the ones behind it.
+    /// Queue an envelope of our own for `to`, which passes it on to `member`
+    /// of `group` (§5.5.7): `envelope` is the one for `to`.
+    pub fn push_forward(
+        &self,
+        to: ContactId,
+        member: ContactId,
+        group: GroupRef,
+        message_id: Option<&MessageId>,
+        envelope: &[u8],
+        now_ms: u64,
+    ) -> Result<i64> {
+        let seq = self.push_outbox_to(to, Some(group), message_id, envelope, now_ms)?;
+        self.conn.execute("UPDATE outbox SET member = ?2 WHERE seq = ?1", params![seq, member])?;
+        Ok(seq)
+    }
+
+    /// [`Db::push_forward`] with a copy of `original`, whose member we can't
+    /// get through to. That one is still tried directly, but it no longer
+    /// holds up others, and it goes once `to` has the copy.
+    pub fn push_copy(&self, to: ContactId, original: &OutboxRow, group: GroupRef, envelope: &[u8], now_ms: u64) -> Result<i64> {
+        let seq = self.push_forward(to, original.contact_id, group, original.message_id.as_ref(), envelope, now_ms)?;
+        self.conn.execute("UPDATE outbox SET copy_of = ?2 WHERE seq = ?1", params![seq, original.seq])?;
+        self.conn.execute("UPDATE outbox SET held = 2 WHERE seq = ?1", [original.seq])?;
+        Ok(seq)
+    }
+
+    /// Queue an envelope that `from` asked us to pass on in `group`: to
+    /// `member` themselves, or with `via` to somebody who takes it further.
+    pub fn push_passed_on(
+        &self,
+        from: ContactId,
+        member: ContactId,
+        via: Option<ContactId>,
+        group: GroupRef,
+        envelope: &[u8],
+        now_ms: u64,
+    ) -> Result<i64> {
+        let seq = match via {
+            Some(via) => self.push_forward(via, member, group, None, envelope, now_ms)?,
+            None => self.push_outbox_to(member, Some(group), None, envelope, now_ms)?,
+        };
+        self.conn.execute("UPDATE outbox SET passed_from = ?2 WHERE seq = ?1", params![seq, from])?;
+        Ok(seq)
+    }
+
+    /// The bytes waiting here to be passed on: for `from`, and for everyone.
+    /// Each entry counts a little more than its envelope.
+    pub fn passed_on_bytes(&self, from: ContactId) -> Result<(u64, u64)> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(sum((length(envelope) + 512) * (passed_from = ?1)), 0),
+                    coalesce(sum(length(envelope) + 512), 0)
+             FROM outbox WHERE passed_from IS NOT NULL",
+            [from],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// The group entries for a member that wait for a first delivery, oldest
+    /// first: ours, and meant for them alone.
+    pub fn outbox_group_waiting(&self, contact: ContactId) -> Result<Vec<OutboxRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox WHERE contact_id = ?1 AND held = 0 AND group_ref IS NOT NULL
+               AND member IS NULL AND passed_from IS NULL ORDER BY seq"
+        ))?;
+        let rows = stmt.query_map([contact], outbox_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The copy of `original` ([`Db::push_copy`]) didn't make it: it waits in
+    /// line again, for the next one. Returns `false` if it is gone too.
+    pub fn outbox_copy_lost(&self, original: i64) -> Result<bool> {
+        self.conn.execute("UPDATE outbox SET held = 0 WHERE seq = ?1 AND held = 2", [original])?;
+        Ok(self.outbox_entry(original)?.is_some())
+    }
+
+    /// `contact` won't pass anything on for us any more, in `group` or (with
+    /// `None`) in any: drop what waits for them. Those of our messages count as
+    /// failed for the member they were for, except the copies: their originals
+    /// wait in line again. Returns the messages whose status changed.
+    pub fn outbox_drop_forwards(
+        &self,
+        contact: ContactId,
+        group: Option<GroupRef>,
+    ) -> Result<Vec<(MessageId, DeliveryStatus)>> {
+        let rows: Vec<OutboxRow> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {OUTBOX_COLS} FROM outbox
+                 WHERE contact_id = ?1 AND member IS NOT NULL AND (?2 IS NULL OR group_ref = ?2) ORDER BY seq"
+            ))?;
+            let rows = stmt.query_map(params![contact, group], outbox_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut changed = Vec::new();
+        for row in rows {
+            self.outbox_remove(row.seq)?;
+            if let Some(original) = row.copy_of
+                && self.outbox_copy_lost(original)?
+            {
+                continue;
+            }
+            if let Some(id) = row.message_id
+                && let Some(s) = self.advance_status(&id, row.recipient(), DeliveryStatus::Failed)?
+            {
+                changed.push((id, s));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The oldest entry of every contact's queue, plus entries that a mailbox
+    /// holds (§7.6.6). Only heads are ever sent, so envelopes leave in ratchet
+    /// order; one that is held already left once, so it no longer blocks the
+    /// ones behind it.
+    ///
+    /// Queues of their own have the entries that another member has a copy of,
+    /// and those we pass on, one for each contact they came from: they are not
+    /// on our ratchet, and mustn't hold up what is.
     pub fn outbox_heads(&self) -> Result<Vec<OutboxRow>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {OUTBOX_COLS} FROM outbox
-             WHERE held = 1 OR seq IN (SELECT MIN(seq) FROM outbox WHERE held = 0 GROUP BY contact_id)
+             WHERE held = 1 OR seq IN (
+                 SELECT MIN(seq) FROM outbox WHERE held != 1
+                 GROUP BY contact_id, held, CASE WHEN member IS NULL THEN passed_from END)
              ORDER BY next_attempt_ms, seq"
         ))?;
         let rows = stmt.query_map([], outbox_row)?;
@@ -842,11 +963,13 @@ impl<'c> Db<'c> {
         Ok(self.conn.execute("DELETE FROM outbox WHERE seq = ?1", [seq])? == 1)
     }
 
-    /// Remove the entries carrying `message_id`, e.g. once a receipt proves it arrived.
+    /// Remove the entries that carry `message_id` to `contact`, also through
+    /// another member, e.g. once a receipt proves it arrived.
     pub fn outbox_remove_message(&self, contact: ContactId, message_id: &MessageId) -> Result<usize> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM outbox WHERE contact_id = ?1 AND message_id = ?2", params![contact, message_id])?)
+        Ok(self.conn.execute(
+            "DELETE FROM outbox WHERE coalesce(member, contact_id) = ?1 AND message_id = ?2",
+            params![contact, message_id],
+        )?)
     }
 
     pub fn outbox_clear_contact(&self, contact: ContactId) -> Result<usize> {
@@ -1943,6 +2066,67 @@ mod tests {
         assert_eq!(db.outbox_clear_contact(b).unwrap(), 1);
         assert_eq!(db.outbox_len().unwrap(), 0);
         assert!(db.outbox_entry(b1).unwrap().is_none());
+    }
+
+    /// §5.5.7: what we pass on doesn't wait behind what is ours, nor the other
+    /// way round, and the entry somebody has a copy of waits apart.
+    #[test]
+    fn entries_for_other_members_queue_apart() {
+        let s = store();
+        let db = s.db();
+        let g = db
+            .insert_group(&NewGroup {
+                group_id: [1; 16],
+                name: "g".into(),
+                epoch: 0,
+                state_hash: [0; 32],
+                state: GroupState::Joined,
+                invited_by: None,
+                created_at: 1,
+            })
+            .unwrap();
+        let (a, b, c) = (contact(&db, 1), contact(&db, 2), contact(&db, 3));
+        let heads = || db.outbox_heads().unwrap().into_iter().map(|r| r.seq).collect::<Vec<_>>();
+
+        // Ours for b; two that a gave us for b, one of c's.
+        let own = db.push_outbox_to(b, Some(g), Some(&[1; 16]), b"own", 10).unwrap();
+        let first = db.push_passed_on(a, b, None, g, b"a1", 10).unwrap();
+        let second = db.push_passed_on(a, b, None, g, b"a2", 10).unwrap();
+        let other = db.push_passed_on(c, b, None, g, b"c1", 10).unwrap();
+        assert_eq!(heads(), [own, first, other]);
+        assert_eq!(db.passed_on_bytes(a).unwrap(), (2 * 514, 3 * 514));
+        assert!(db.outbox_remove(first).unwrap());
+        assert_eq!(heads(), [own, second, other]);
+        // One we take further ourselves is on our own ratchet with c.
+        let ours = db.push_outbox(c, None, b"card", 10).unwrap();
+        let further = db.push_passed_on(a, b, Some(c), g, b"wrapped", 10).unwrap();
+        assert!(!heads().contains(&further));
+        assert!(db.outbox_remove(ours).unwrap());
+        assert!(heads().contains(&further));
+
+        // c gets a copy of ours for b, which then holds up nothing.
+        let row = db.outbox_entry(own).unwrap().unwrap();
+        assert_eq!(db.outbox_group_waiting(b).unwrap(), [row.clone()], "not what is a's or c's");
+        let copy = db.push_copy(c, &row, g, b"copy", 20).unwrap();
+        let next = db.push_outbox_to(b, Some(g), Some(&[2; 16]), b"next", 20).unwrap();
+        assert!(db.outbox_entry(own).unwrap().unwrap().held);
+        assert!([own, next].iter().all(|seq| heads().contains(seq)));
+        let entry = db.outbox_entry(copy).unwrap().unwrap();
+        assert_eq!((entry.contact_id, entry.recipient(), entry.copy_of), (c, b, Some(own)));
+        assert_eq!(db.outbox_group_waiting(b).unwrap().len(), 1, "only the one without a copy");
+
+        // c is no help any more: ours is first in line again.
+        assert!(db.outbox_drop_forwards(c, Some(g)).unwrap().is_empty());
+        assert!(db.outbox_entry(copy).unwrap().is_none() && db.outbox_entry(further).unwrap().is_none());
+        assert!(!db.outbox_entry(own).unwrap().unwrap().held);
+        assert!(!heads().contains(&next));
+
+        // b's receipt ends every way to them.
+        db.push_copy(c, &row, g, b"copy", 30).unwrap();
+        assert_eq!(db.outbox_remove_message(b, &[1; 16]).unwrap(), 2);
+        // Removing b from the group leaves what others gave us for them.
+        db.outbox_clear_group_member(g, b).unwrap();
+        assert_eq!(db.outbox_len().unwrap(), 2);
     }
 
     #[test]

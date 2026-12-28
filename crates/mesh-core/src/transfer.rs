@@ -3,7 +3,8 @@
 //! - **Download** (incoming, once requested): fetch missing chunks from the
 //!   sender's device over `/mesh/chunk`, then from the mailbox chunk stores
 //!   named in the manifest's `sources`: our own inboxes with our mailbox key,
-//!   a group sender's inboxes with a read token (§5.5.8). Afterwards the
+//!   a group sender's inboxes with a read token (§5.5.8), and at last from the
+//!   members in between, if the sender isn't our contact. Afterwards the
 //!   copies in our own mailboxes are deleted.
 //! - **Upload** (outgoing, when the manifest went through a mailbox or a
 //!   relay): `PutChunk` every chunk into the recipient's mailbox, authorised
@@ -34,6 +35,7 @@ use crate::agent::Shared;
 use crate::core::now_ms;
 use crate::media::Job;
 use crate::outbox::backoff;
+use crate::transport::Route;
 use crate::wire::{ONION_REQUEST, Path, dial_order, request_timeout};
 
 /// Chunk requests in flight per transfer (§8.3).
@@ -255,6 +257,33 @@ where
     last_error
 }
 
+/// Fetch `missing` chunks from a phone, if we can connect to it. Returns the
+/// last error seen, if any.
+async fn fetch_from_phone(
+    s: &Shared,
+    job: &Job,
+    progress: &mut Progress<'_>,
+    missing: Vec<(u32, [u8; 32])>,
+    route: &Route,
+) -> Option<String> {
+    let Some((peer, path)) = s.transport.connect(route).await else { return Some("sender unreachable".into()) };
+    let (at_once, patience) = if path == Path::Tor { (IN_FLIGHT_TOR, ONION_REQUEST) } else { (IN_FLIGHT, REQUEST) };
+    let net = s.net.clone();
+    let fetch = move |cid: [u8; 32]| {
+        let net = net.clone();
+        async move {
+            let req = ChunkRequest { chunk_id: cid.to_vec() };
+            match timeout(patience, net.fetch_chunk(peer, Vec::new(), req)).await {
+                Ok(Ok(r)) if r.found => Got::Data(r.data),
+                Ok(Ok(_)) => Got::Missing,
+                Ok(Err(e)) => Got::Error(format!("direct: {e}")),
+                Err(_) => Got::Error("direct: timeout".into()),
+            }
+        }
+    };
+    fetch_from(s, job, progress, missing, at_once, fetch).await
+}
+
 async fn download(s: &Shared, job: &Job) -> Outcome {
     let id = job.row.message_id;
     let m = &job.manifest;
@@ -280,32 +309,12 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
     if !missing.is_empty() {
         // A group peer has no locator secret: that takes an open connection,
         // or being on the same network (D10).
-        let peer = match job.row.contact_id.map(|c| s.core.contact_route(c)) {
-            Some(Ok(route)) => s.transport.connect(&route).await,
-            _ => None,
-        };
-        if let Some((peer, path)) = peer {
-            let (at_once, patience) =
-                if path == Path::Tor { (IN_FLIGHT_TOR, ONION_REQUEST) } else { (IN_FLIGHT, REQUEST) };
-            let net = s.net.clone();
-            let fetch = move |cid: [u8; 32]| {
-                let net = net.clone();
-                async move {
-                    let req = ChunkRequest { chunk_id: cid.to_vec() };
-                    match timeout(patience, net.fetch_chunk(peer, Vec::new(), req)).await {
-                        Ok(Ok(r)) if r.found => Got::Data(r.data),
-                        Ok(Ok(_)) => Got::Missing,
-                        Ok(Err(e)) => Got::Error(format!("direct: {e}")),
-                        Err(_) => Got::Error("direct: timeout".into()),
-                    }
-                }
-            };
-            if let Some(e) = fetch_from(s, job, &mut progress, missing, at_once, fetch).await {
-                errors.push(e);
+        match job.row.contact_id.map(|c| s.core.contact_route(c)) {
+            Some(Ok(route)) => {
+                errors.extend(fetch_from_phone(s, job, &mut progress, missing, &route).await);
+                missing = s.core.missing_chunks(&id).unwrap_or_default();
             }
-            missing = s.core.missing_chunks(&id).unwrap_or_default();
-        } else {
-            errors.push("sender unreachable".into());
+            _ => errors.push("sender unreachable".into()),
         }
     }
 
@@ -371,6 +380,18 @@ async fn download(s: &Shared, job: &Job) -> Outcome {
             None => {
                 answered.insert(i);
             }
+        }
+    }
+
+    // 3. In a group: whoever passes messages on from the sender to us. They
+    // have what they loaded themselves (§5.5.8).
+    if !missing.is_empty() {
+        for route in s.core.chunk_helpers(&id).unwrap_or_default() {
+            if missing.is_empty() {
+                break;
+            }
+            errors.extend(fetch_from_phone(s, job, &mut progress, missing, &route).await);
+            missing = s.core.missing_chunks(&id).unwrap_or_default();
         }
     }
 

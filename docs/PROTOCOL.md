@@ -186,7 +186,7 @@ message Payload {
 }
 ```
 
-**Padding:** the serialized Payload is padded to the next bucket of 256 B, 1 KiB, 4 KiB, or 16 KiB, so ciphertext length doesn't reveal message length. The maximum Payload is 64 KiB. Anything bigger goes in a media manifest.
+**Padding:** the serialized Payload is padded to the next bucket of 256 B, 1 KiB, 4 KiB, or 16 KiB, so ciphertext length doesn't reveal message length. The maximum Payload is 64 KiB. Anything bigger goes in a media manifest. Only a `GroupForward` (§5.5.7) may be larger, as it holds a whole envelope: it is padded to 128 KiB when it doesn't fit in 64.
 
 **Ordering and deduplication:** receivers deduplicate by `message_id`. Conversations are displayed in `(sent_at_ms, message_id)` order, with a "sent earlier" marker when a message arrives more than 5 minutes out of order.
 
@@ -234,13 +234,13 @@ The result is that a mailbox or relay sees only *an inbox ID, a size bucket, and
 
 - A group is a random 16-byte **`group_id`** chosen by its creator.
 - Its **state** is: `group_id`, `epoch` (u64, starts at 0), `name` (≤ 64 bytes), an optional avatar (a `MediaManifest`), the members, and `parent_hash`. Each member is `{identity_key, role, card, joined_epoch}`. Roles are **admin** and **member**; the creator starts as the only admin.
-- Every member is reached through a **group card**: a normal `ContactCard` with an **empty `locator_secret`** and **one fresh inbox ID per group** on each of the member's mailboxes, signed for that group. It never carries `device_addrs` (§6.6), and receivers refuse one that does:
+- Every member is reached through a **group card**: a normal `ContactCard` with an **empty `locator_secret`** and **one fresh inbox ID per group** on each of the member's mailboxes, signed for that group. It never carries `device_addrs` (§6.6), and receivers refuse one that does. A member who uses no mailbox has a card without any; other members then write to them through somebody in between (§5.5.7):
   `SignedGroupCard.signature = Ed25519(IK, "mesh/gcard/v1" || group_id || card)`.
   Binding the card to `group_id` stops an admin from replaying a member's card into another group. One inbox per group (not per member) keeps a group card the same for everyone, and leaving the group simply deletes that inbox (§7.2).
 - **State hash.** `state_hash = BLAKE3("mesh/gstate/v1" || group_id || u64_be(epoch) || lp(name) || lp(avatar) || u32_be(n) || for each member in IK order: IK || u8(role) || BLAKE3(card) || u64_be(joined_epoch) || parent_hash)`, with `lp` as in §7.6.9. It's defined on these fields, not on protobuf bytes, so every client computes the same value.
 - **Members who aren't contacts.** Two members may never have scanned each other's QR codes. Each holds the other only as a **group peer**: a contacts row with a new state 3 that the Contacts screen doesn't list and the P8 allowlist doesn't include. They get an Olm session from the group card (fallback key, or a one-time key claimed with the group inbox ID, §7.4), so the whole 1:1 pipeline is reused. An incoming pre-key message from an IK that is in one of our rosters is accepted as that group peer without a contact request. A group peer who later swaps QR codes in person becomes a normal contact (state 1) in place.
-- **Without a locator secret**, non-contacts can't find each other's IP (D10). Traffic between them goes through mailboxes, or directly only over a connection that already exists (§6.4 step 1, e.g. on the same LAN through mDNS). Contacts use the full §6.4 path as now.
-- Members' group cards say whether they support groups: `ContactCard.features` (new field 11), bit 0 = groups. The app only offers contacts with that bit in the member picker.
+- **Without a locator secret**, non-contacts can't find each other's IP (D10). Traffic between them goes through mailboxes, through a member in between (§5.5.7), or directly only over a connection that already exists (§6.4 step 1, e.g. on the same LAN through mDNS). Contacts use the full §6.4 path as now.
+- Members' group cards say whether they support groups: `ContactCard.features` (new field 11), bit 0 = groups. The app only offers contacts with that bit in the member picker. **Bit 2** says that the app passes envelopes on (§5.5.7) and takes a group card without a mailbox. Apps from before refuse such a card, and with it every later commit. So nobody makes a commit or an invite, or accepts one, that would put such a card and an app without bit 2 in the same group.
 
 #### 5.5.3 Membership changes (commits)
 
@@ -266,8 +266,8 @@ Changes: `add` (a member with its signed group card), `remove`, `set_role`, `nam
 
 #### 5.5.4 Create, invite, join, leave, remove
 
-1. **Create.** The creator makes epoch 0 holding only itself as admin, and a group inbox on each of its mailboxes.
-2. **Invite** (admins only, D11). The admin sends each invitee, over their pairwise Olm session, a `GroupInvite` holding a `GroupSnapshot` (the full current state). An admin can only invite its own contacts, because it needs an Olm session with them. The invitee checks the snapshot's `state_hash` and every card signature.
+1. **Create.** The creator makes epoch 0 holding only itself as admin, and a group inbox on each of its mailboxes, if it has any. Without one it needs an onion address (§6.6), or nobody could reach it.
+2. **Invite** (admins only, D11). The admin sends each invitee, over their pairwise Olm session, a `GroupInvite` holding a `GroupSnapshot` (the full current state) and who added each member (§5.5.7). An admin can only invite its own contacts, because it needs an Olm session with them. The invitee checks the snapshot's `state_hash` and every card signature.
 3. The invitee's app shows the invite like a contact request (§4.2): group name, who invited them, and **every member's name**, since joining shows its IK, name and mailboxes to all of them. Nothing is created until the user accepts. Joining never happens automatically.
 4. **Accept.** The invitee makes its group inboxes and group card and returns a `GroupJoin { accept, card }` to the inviting admin. Declining sends `accept = false` with no card.
 5. **Add.** The admin commits `add`. Every member that applies it starts an Olm session with the new member if it has none, and sends it the **current** key of its outbound Megolm session (§5.5.5). The new member can therefore read from that point on, not earlier (D12).
@@ -293,7 +293,7 @@ A group message is a normal `Payload` (§5.3) with `group` set, padded to the sa
 | 0, 1 | Olm, as now |
 | **2** | a serialized `GroupCiphertext { group_id, session_id, ciphertext /* vodozemac MegolmMessage */ }` |
 
-Old clients reject type 2, and they can't be in groups anyway (they have no `features` bit). Control traffic stays pairwise Olm: `GroupInvite`, `GroupJoin`, `GroupCommit`, `GroupKey`, `GroupKeyRequest`, `GroupSync`, and receipts.
+Old clients reject type 2, and they can't be in groups anyway (they have no `features` bit). Control traffic stays pairwise Olm: `GroupInvite`, `GroupJoin`, `GroupCommit`, `GroupKey`, `GroupKeyRequest`, `GroupSync`, `GroupForward`, and receipts.
 
 Additions to `mesh.proto` (fields only added, §12):
 
@@ -365,6 +365,19 @@ message GroupSnapshot {
 
 message GroupInvite {
   GroupSnapshot state = 1;
+  repeated GroupAdder adders = 2;    // of the members in `state` (§5.5.7)
+}
+
+message GroupAdder {
+  bytes identity_key = 1;
+  bytes added_by = 2;
+}
+
+message GroupForward {               // Payload.group_forward = 29
+  bytes  group_id = 1;
+  bytes  to = 2;                     // the member's IK
+  bytes  envelope = 3;               // serialized Envelope, sealed for them
+  uint32 hops = 4;                   // how many more members may take it on
 }
 
 message GroupJoin {
@@ -419,6 +432,7 @@ message GroupSync {
   uint64 have_epoch = 2;
   repeated GroupCommit commits = 3;
   GroupSnapshot snapshot = 4;
+  repeated GroupAdder adders = 5;    // with a snapshot
 }
 ```
 
@@ -427,7 +441,12 @@ message GroupSync {
 #### 5.5.7 Delivery, status and receipts
 
 - **Fan-out.** Sending to a group of N writes N−1 outbox rows, one per other member, with the same `message_id`. Each goes through §6.4 and the P8 rules (§7.6.9) unchanged, except that the deposit goes to that member's **group inbox** for this group, picked from their group card (a new `outbox.group_id` column says which). Pairwise group control traffic goes the same way.
-- **Status.** An outgoing group message shows the lowest status across members ("sent" once every member's copy has an ACK or a deposit), and its info sheet lists each member's status.
+- **Without a node (P13-e).** A phone lets in only its owner's contacts (§6.6), and not every member is one. What is for a member we have no way to, neither as a contact nor through a mailbox, goes to a **member in between**: the envelope, already sealed for the member it is for, travels inside a pairwise `GroupForward`. That covers everything in a group: messages, keys, commits and receipts.
+  - **Who is in between.** An admin can only add their own contacts, so whoever added a member can reach them. Every phone notes the author of each `add` commit, and learns the earlier ones from `GroupInvite` and `GroupSync`. We ask, in this order: who added the member, who added that one, and so on; who added us; any admin. It has to be somebody in the roster whose app has bit 2, and whom we reach ourselves. A wrong `GroupAdder` only makes us ask somebody else.
+  - **What they do.** They pass the envelope on as it is to a contact, or wrap it again for the next one, at most 3 times and never back. Both the sender and the receiver must be in the group, or in one of its last 16 states, so that a removed member still hears of it. They keep at most 16 MiB for each member and 64 MiB in all, and drop the rest. What they pass on waits in queues of its own, so it never holds up their own messages.
+  - **When a contact can't be reached.** They may be offline, or have deleted us. After two failed tries in a row, a member in between gets a copy, and the original is tried directly less often. Whichever arrives second is dropped as a duplicate (§5.4).
+  - **When nobody is in between,** messages wait. Group info shows it, and that adding each other as contacts helps.
+- **Status.** A copy that a member in between has counts as deposited, not as sent. An outgoing group message shows the lowest status across members ("sent" once every member's copy has an ACK or a deposit), and its info sheet lists each member's status.
 - **Receipts** go **only to the author**, pairwise over Olm, as a `Receipt` with `group_id` set, not to the whole group. That's N−1 receipts per message instead of (N−1)². Read receipts are sent in groups too (D14), unless the user turned them off; that switch covers 1:1 chats as well, and `DELIVERED` receipts are always sent. While it is off, the user isn't shown others' either: a `READ` that arrives counts as `DELIVERED`.
 - **Typing** isn't sent in groups in P9. In a 1:1 chat it goes only over a connection that is already open, only when nothing else is queued for that contact, and is never queued, deposited or stored. The user can turn it off, which also hides what others send. A receiver forgets it after a few seconds or when a message arrives.
 - **Blocking** a group peer drops their group messages and stops our fan-out to them, but doesn't remove them from the roster; only an admin can do that.
@@ -441,6 +460,7 @@ The manifest (§8.2) goes inside the Megolm payload, so the chunks are encrypted
 2. **Via mailbox (D13).** Uploading every chunk to every member's mailbox would cost N−1 times the file. Instead the sender uploads **once, to its own mailbox**, under its own group inbox (`PutChunk` already accepts the sender's own inbox ID). Members then read with a new **token read**: `MbxGetChunk` gains `inbox_id = 2` and `token = 3`, where `token = HMAC-SHA256(inbox_id, "mesh/chunk-read" || chunk_id)`. The node serves a chunk without a MOK signature only if the chunk was put under that inbox and the token checks. The manifest's `sources` list the sender's mailboxes and its group inbox. Chunks expire with the normal 7-day chunk TTL; the sender can't know when everyone has fetched them.
 3. **Older nodes** don't know the token read. A node that supports it says so in `MailboxResponse.features` (new field 7, bit 0) on Register. If none of the sender's mailboxes does, the sender falls back to uploading to each member's group inbox, and only for files up to 5 MB; larger files go direct only.
 4. The mailbox video cap (25 MB, §8.1) applies to groups too.
+5. **Without a node,** a member who isn't the sender's contact asks up to 3 members in between (§5.5.7) who are its own contacts, over `/mesh/chunk`. They have the chunks once they loaded the photo themselves.
 
 #### 5.5.9 Storage (migration v6)
 
@@ -459,6 +479,8 @@ v6 comes after P8's v5, so P9 starts only once P8 is committed.
 | `group_pending (hash PK, group_id, sender_ik, session_id, inner, received_ms)` | Messages waiting for their key |
 | `group_receipts (message_id, member_ik, kind, at_ms)` | Per-member status of our group messages |
 | `contacts.state` value 3 = group peer | Members we reach only through a group |
+| `group_adders (group_ref, identity_key, added_by)`, v12 | Who added whom (§5.5.7) |
+| `outbox.member`, `outbox.passed_from`, `outbox.copy_of` (nullable), v12 | Whom an envelope is for in the end, who gave it to us to pass on, and the entry it is a copy of |
 | `messages.group_id`, `messages.sender_ik`, `outbox.group_id` (nullable) | Group conversations; for an outgoing group message `contact_id` is the first other member at send time and `sender_ik` is NULL |
 
 Keeping `messages.contact_id` NOT NULL avoids rebuilding the `messages` table, which SQLite can't change in place without switching foreign keys off (and `chunks`/`media` cascade from it).
@@ -492,7 +514,7 @@ New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, rol
 - **Chats:** groups sit in the same list as 1:1 chats, with a group avatar and the last sender's name.
 - **New group:** pick contacts with the groups bit, then a name; the chat opens at once and shows "waiting for Bob and Carol to join".
 - **Group conversation:** `Conversation.kt` in group mode: sender names on incoming bubbles, system lines for commits, a per-message info sheet with each member's status.
-- **Group info:** members with roles and "not a contact" markers, add, remove, make admin, rename, mute, leave.
+- **Group info:** members with roles and "not a contact" markers, who passes our messages on to them or that nobody can, add, remove, make admin, rename, mute, leave.
 - **Group invite:** like the contact request screen, listing every member before the user joins.
 
 #### 5.5.12 Limits we accept
@@ -501,6 +523,9 @@ New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, rol
 - Members learn of a removal at different times. Until a member applies the commit, it keeps sending to the removed member with its old session.
 - A removed member still knows the other members' group inbox IDs and can deposit junk there. Receivers drop it unread (the sender isn't in the roster). A member who is bothered can rotate its group inbox with an `update_card` commit.
 - Concurrent commits fork briefly. The losing change is redone automatically, but users may see a change appear, vanish and reappear.
+- A member in between learns who in the group writes to whom, when, and the size bucket. They can't read it, but they can drop it; the sender then sees no "delivered".
+- Without a node, a message waits until the sender's phone, one in between and the receiver's have been online in turn. If the only member in between leaves, the others have to add each other.
+- An envelope that its receiver can't open, for example after a restore, isn't reported back through a member in between. The receiver asks for the key or the missing commits instead.
 - Mailbox operators who host several members of one group see deposits land in their inboxes within seconds of each other and can guess that those inboxes belong to one group.
 
 ### 5.6 After a message was sent
@@ -618,7 +643,7 @@ In builds with the `tor` feature, and while **Use Tor when needed** is on, the p
 - **Blocking or removing** a contact replaces the address together with LS (§6.3). Networking restarts, which also cuts their open connection, and the remaining contacts get the new card.
 - **A rotated DK.** The one who changed it is refused until the contact has their new card. So the contact's dial accepts whichever PeerId answers at the onion address, which is as trustworthy as the signed card it came from. Envelopes are sealed to the contact's IK either way.
 - **Coming online.** Nothing in between keeps mail, so a message waits on the sender's phone. When a phone comes online or changes network, it connects to the 8 contacts it wrote with last, unless its own cards name an always-on mailbox. A contact who sees the connection sends at once what waits. The background check every 15 minutes does the same.
-- **Limits.** Both phones have to be online at the same time. Groups still need a mailbox. Two phones that both get a new address while the other is offline lose each other until they scan again. Android stops the service with the app's networking, so without **Always connected** a phone is reachable only while Mesh is open or checking.
+- **Limits.** Both phones have to be online at the same time. In a group, members who aren't contacts write to each other through a member in between (§5.5.7). Two phones that both get a new address while the other is offline lose each other until they scan again. Android stops the service with the app's networking, so without **Always connected** a phone is reachable only while Mesh is open or checking.
 
 ---
 

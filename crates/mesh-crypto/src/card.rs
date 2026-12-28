@@ -33,10 +33,15 @@ fn check_len(bytes: &[u8], what: &'static str) -> Result<()> {
 /// Structural checks that apply to every card, signed or not.
 fn validate(card: &ContactCard) -> Result<()> {
     validate_fields(card)?;
+    if card.mailboxes.is_empty() && card.device_addrs.is_empty() {
+        return Err(CryptoError::Malformed("neither a mailbox nor a device address"));
+    }
     check_len(&card.locator_secret, "locator_secret")
 }
 
-/// A group card (§5.5.2): a contact card with no locator secret.
+/// A group card (§5.5.2): a contact card with no locator secret. It may name
+/// no mailbox: then the member's contacts reach their phone, and they pass
+/// on what the others write (§5.5.7).
 pub(crate) fn validate_group_card(card: &ContactCard) -> Result<()> {
     validate_fields(card)?;
     if !card.locator_secret.is_empty() {
@@ -70,9 +75,6 @@ fn validate_fields(card: &ContactCard) -> Result<()> {
         || card.device_addrs.iter().any(|a| !a.starts_with("/onion3/") || a.len() > MAX_DEVICE_ADDR_LEN)
     {
         return Err(CryptoError::Malformed("device_addrs"));
-    }
-    if card.mailboxes.is_empty() && card.device_addrs.is_empty() {
-        return Err(CryptoError::Malformed("neither a mailbox nor a device address"));
     }
     for mbx in &card.mailboxes {
         check_len(&mbx.inbox_id, "inbox_id")?;
@@ -331,6 +333,11 @@ mod tests {
 
         card.locator_secret.clear();
         assert!(validate_group_card(&card).is_err(), "never in a group");
+        // There it is left out, and the card is good without a mailbox.
+        card.device_addrs.clear();
+        assert!(validate_group_card(&card).is_ok());
+        card.locator_secret = vec![6; 32];
+        assert!(sign_card(&ik, &card).is_err(), "a contact needs one of the two");
     }
 
     #[test]

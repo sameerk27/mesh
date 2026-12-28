@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 use crate::changes;
 use crate::event::{Event, MessageView};
 use crate::groups::{Cx, GroupMemory};
+use crate::pass_on;
 use crate::transport::{BoxFuture, Route, Transport};
 use crate::{CoreError, Result};
 
@@ -89,7 +90,7 @@ pub enum Inbound {
 }
 
 /// What this app understands, for the `features` of our cards.
-pub(crate) const FEATURES: u32 = card_features::GROUPS | card_features::CHANGES;
+pub(crate) const FEATURES: u32 = card_features::GROUPS | card_features::CHANGES | card_features::PASS_ON;
 /// Settings key: the `features` in the cards that people have from us.
 pub(crate) const FEATURES_SENT: &str = "features_sent";
 
@@ -268,10 +269,10 @@ impl Me {
             let availability = if node.always_on() { availability::ALWAYS_ON } else { availability::INTERMITTENT };
             mailboxes.push(MailboxRef { node_addrs: node.addrs(), inbox_id: inbox_id.to_vec(), availability });
         }
-        // Our phone's own address is for contacts, and it lets nobody else in.
-        // Not every member is one, so without a mailbox some couldn't write
-        // to us.
-        if mailboxes.is_empty() {
+        // Our phone's own address is for contacts, and it lets nobody else in,
+        // so it isn't in this card. Without a mailbox either, they pass on what
+        // the other members write (§5.5.7). They need that address for it.
+        if mailboxes.is_empty() && device_addrs(db)?.is_empty() {
             return Err(CoreError::NoMailboxNode);
         }
         self.group_card_with(group_id, mailboxes, now)
@@ -534,7 +535,7 @@ fn locator_secret_of(card: &ContactCard) -> Result<Option<[u8; 32]>> {
     Ok(Some(card.locator_secret.as_slice().try_into().map_err(|_| CoreError::Rejected("card locator_secret"))?))
 }
 
-fn route_of(c: &ContactRow) -> Result<Route> {
+pub(crate) fn route_of(c: &ContactRow) -> Result<Route> {
     let card = card_of(c)?;
     Ok(Route {
         identity_key: c.identity_key,
@@ -550,7 +551,8 @@ fn route_of(c: &ContactRow) -> Result<Route> {
 /// their group card, so deposits land in their inbox for that group. An
 /// accepted contact keeps their locator secret and their phone's own address,
 /// so the full §6.4 path still works; a group peer is reached through
-/// mailboxes or an existing connection.
+/// mailboxes or an existing connection, or else through another member
+/// ([`crate::pass_on`]).
 fn group_route(c: &ContactRow, signed_group_card: &[u8]) -> Result<Route> {
     let signed = SignedGroupCard::decode(signed_group_card)?;
     let card = ContactCard::decode(signed.card.as_slice())?;
@@ -1010,6 +1012,14 @@ fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>
     Ok(fresh)
 }
 
+/// We don't write to this contact any more, so nor do they pass anything on
+/// for us in our groups (§5.5.7). What waited for that shows as failed.
+fn no_more_forwards(db: &Db<'_>, id: ContactId, events: &mut Vec<Event>) -> Result<()> {
+    let failed = db.outbox_drop_forwards(id, None)?;
+    events.extend(failed.into_iter().map(|(id, status)| Event::Status { id, contact: 0, status }));
+    Ok(())
+}
+
 /// Whether we tell people that we read their messages (D14).
 pub(crate) fn sends_read_receipts(db: &Db<'_>) -> Result<bool> {
     Ok(db.setting(READ_RECEIPTS_OFF)?.is_none())
@@ -1044,8 +1054,8 @@ pub(crate) fn enqueue(db: &Db<'_>, me: &mut Me, c: &ContactRow, p: Payload, mess
     enqueue_via(db, me, c, None, p, message_id)
 }
 
-/// [`enqueue`], marking the entry as traffic of `group` so it is deposited
-/// in the member's inbox for that group (§5.5.7).
+/// [`enqueue`], marking the entry as traffic of `group`: it is deposited in
+/// the member's inbox for that group, or passed on by another member (§5.5.7).
 pub(crate) fn enqueue_via(
     db: &Db<'_>,
     me: &mut Me,
@@ -1055,13 +1065,18 @@ pub(crate) fn enqueue_via(
     message_id: Option<&MessageId>,
 ) -> Result<()> {
     let (env, _) = seal_next(db, me, c, group, p)?;
-    db.push_outbox_to(c.id, group, message_id, &env, now_ms())?;
-    Ok(())
+    match group {
+        Some(g) => pass_on::queue(db, me, g, c, message_id, env),
+        None => {
+            db.push_outbox(c.id, message_id, &env, now_ms())?;
+            Ok(())
+        }
+    }
 }
 
 /// Encrypt `p` for contact `c` on the session we write on, or on a new one.
 /// Returns the envelope and the session's ID.
-fn seal_next(db: &Db<'_>, me: &mut Me, c: &ContactRow, group: Option<GroupRef>, p: Payload) -> Result<(Vec<u8>, String)> {
+pub(crate) fn seal_next(db: &Db<'_>, me: &mut Me, c: &ContactRow, group: Option<GroupRef>, p: Payload) -> Result<(Vec<u8>, String)> {
     let card = card_of(c)?;
     let mut session = match db.sending_session(c.id)? {
         Some(s) => OlmSession::from_pickle(&s.pickle, &me.pickle_key)?,
@@ -1115,9 +1130,11 @@ fn open_outbound(
         match group {
             // Leaving the group drops it, and with it the note that a newer
             // card has to follow.
-            Some(_) => db.push_outbox_to(c.id, group, None, &env, now_ms())?,
-            None => db.push_card(c.id, &env, now_ms())?,
-        };
+            Some(g) => pass_on::queue(db, me, g, c, None, env)?,
+            None => {
+                db.push_card(c.id, &env, now_ms())?;
+            }
+        }
     } else if removed_sessions(db, &c.identity_key)?.is_some() {
         // Their app may send its cards on this one too. That is no request:
         // we opened it, for a group.
@@ -1623,7 +1640,12 @@ impl MeshCore {
     /// Forget a node, its mailbox account and the inboxes on it. Contacts
     /// get our card again without it, so they stop depositing there (P12-d).
     pub fn remove_node(&self, id: i64) -> Result<()> {
-        self.change_nodes(|db| Ok(db.remove_node(id)?))
+        self.change_nodes(|db| Ok(db.remove_node(id)?))?;
+        // Our groups would go on leaving messages there (§5.5.2).
+        match self.group_tx(|cx| cx.refresh_own_group_cards()) {
+            Err(CoreError::NoIdentity) => Ok(()), // a dedicated node phone
+            done => done,
+        }
     }
 
     /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.
@@ -1773,6 +1795,7 @@ impl MeshCore {
                 // Before the new cards go out, so that they don't name them.
                 let left_node = leave_nodes_of(db, id)?;
                 db.set_contact_state(id, ContactState::Blocked)?;
+                no_more_forwards(db, id, &mut events)?;
                 db.outbox_clear_contact(id)?;
                 changes::share_photo_again(db, id)?;
                 // Their deposits are refused once the node deletes the inbox (§7.2).
@@ -1830,6 +1853,7 @@ impl MeshCore {
                 crate::groups::withdraw_invites(db, &c)?;
                 let sessions = db.sessions(id)?.into_iter().map(|s| s.session_id).collect();
                 note_removed_sessions(db, &c.identity_key, sessions)?;
+                no_more_forwards(db, id, &mut events)?;
                 db.remove_contact(id)?;
                 if let Some(me) = me_ref {
                     if c.state == ContactState::Accepted {
@@ -2660,7 +2684,8 @@ fn handle_payload(
             | Body::GroupCommit(_)
             | Body::GroupKey(_)
             | Body::GroupKeyRequest(_)
-            | Body::GroupSync(_)),
+            | Body::GroupSync(_)
+            | Body::GroupForward(_)),
         ) => {
             // Group control (§5.5.6). A bad commit or key is ignored; the
             // Olm session still moves on.
