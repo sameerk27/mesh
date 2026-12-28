@@ -3,6 +3,7 @@ package org.mesh.android.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.FlashlightOff
 import androidx.compose.material.icons.outlined.FlashlightOn
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -64,6 +66,7 @@ import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.contactCodeInPicture
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
@@ -91,8 +94,16 @@ internal fun holdOfferText(name: String): String =
         "but it may see your internet address. You can stop this on their contact info."
 
 private sealed interface ScanResult {
-    /** [offers]: addresses of nodes their card offers that we don't use yet (P12-c). */
-    data class Added(val contact: ContactItem, val offers: List<String> = emptyList(), val offerNote: String? = null) : ScanResult
+    /**
+     * [offers]: addresses of nodes their card offers that we don't use yet (P12-c).
+     * [fromPicture]: read from a saved picture, so it can't have been in person.
+     */
+    data class Added(
+        val contact: ContactItem,
+        val offers: List<String> = emptyList(),
+        val offerNote: String? = null,
+        val fromPicture: Boolean = false,
+    ) : ScanResult
     data class Verified(val contact: ContactItem) : ScanResult
     data class NodeAdded(val count: Int) : ScanResult
     data object NodePaired : ScanResult
@@ -115,28 +126,25 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
 
     DarkSystemBars()
 
-    // Every frame with a code lands here; while a result is showing (even a
-    // failure) wait for the user. "Scan again" clears it and the next frame
-    // reads the same code afresh.
-    fun handle(code: String) {
-        if (busy || result != null) return
-        val isPairing = code.startsWith("MESHNODE2:")
-        val isNode = code.startsWith("MESHNODE1:") || code.startsWith("/ip")
-        val isContact = code.startsWith("MESH1:")
-        if (!isNode && !isPairing && !isContact) return // someone else's QR code: keep looking
+    fun isPairing(code: String) = code.startsWith("MESHNODE2:")
+    fun isNode(code: String) = code.startsWith("MESHNODE1:") || code.startsWith("/ip")
+    fun isContact(code: String) = code.startsWith("MESH1:")
+
+    fun use(fromPicture: Boolean, read: suspend () -> String) {
         busy = true
         scope.launch {
             // Only act on the kind of code this scan is for: a node code read
             // while adding a contact must not add or pair a node unasked.
             result = runCatching {
+                val code = read()
                 when (mode) {
                     ScanMode.NODE -> when {
-                        isPairing -> repo.io { pairNode(code) }.let { ScanResult.NodePaired }
-                        isNode -> ScanResult.NodeAdded(repo.io { addNode(code) }.size)
+                        isPairing(code) -> repo.io { pairNode(code) }.let { ScanResult.NodePaired }
+                        isNode(code) -> ScanResult.NodeAdded(repo.io { addNode(code) }.size)
                         else -> ScanResult.Failed("That is a contact's code. To add them, scan it from Add contact.")
                     }
                     ScanMode.VERIFY -> when {
-                        !isContact -> ScanResult.Failed("That is a node code, not a contact's code.")
+                        !isContact(code) -> ScanResult.Failed("That is a node code, not a contact's code.")
                         // Compared first: a different person's code is never added.
                         repo.io { verifyContactCode(contactId, code) } -> ScanResult.Verified(repo.io { contact(contactId) })
                         else -> ScanResult.Failed("That code belongs to someone else, not this contact. Nothing was changed.")
@@ -144,14 +152,32 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                     ScanMode.CONTACT -> when {
                         // Added unverified: a QR code can be photographed and sent on, so
                         // the sheet asks whether this was in person (A6, D15).
-                        isContact -> repo.io { addContact(code, false) }.let { c ->
-                            ScanResult.Added(c, repo.io { offeredNodes(c.id) }.filter { it.nodeId == null }.map { it.addr })
+                        isContact(code) -> repo.io { addContact(code, false) }.let { c ->
+                            val offers = repo.io { offeredNodes(c.id) }.filter { it.nodeId == null }.map { it.addr }
+                            ScanResult.Added(c, offers, fromPicture = fromPicture)
                         }
                         else -> ScanResult.Failed("That is a node code. To add a node, scan it from Network.")
                     }
                 }
             }.getOrElse { ScanResult.Failed(it.userMessage()) }
             repo.refresh()
+            busy = false
+        }
+    }
+
+    // Every frame with a code lands here; while a result is showing (even a
+    // failure) wait for the user. "Scan again" clears it and the next frame
+    // reads the same code afresh.
+    fun handle(code: String) {
+        if (busy || result != null) return
+        if (!isNode(code) && !isPairing(code) && !isContact(code)) return // someone else's QR code: keep looking
+        use(fromPicture = false) { code }
+    }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            use(fromPicture = true) { contactCodeInPicture(context, uri) }
+        } else {
             busy = false
         }
     }
@@ -168,6 +194,16 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                     },
                     color = Color.White, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f),
                 )
+                // Only for adding: verifying has to happen in person, from their screen.
+                if (mode == ScanMode.CONTACT) {
+                    IconButton(enabled = !busy && result == null, onClick = {
+                        busy = true // the camera may keep running behind the picker
+                        repo.lock.leavingOnPurpose()
+                        pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }) {
+                        Icon(Icons.Outlined.PhotoLibrary, contentDescription = "Scan a saved picture", tint = Color.White)
+                    }
+                }
                 IconButton(onClick = { torch = !torch }) {
                     Icon(
                         if (torch) Icons.Outlined.FlashlightOff else Icons.Outlined.FlashlightOn,
@@ -239,6 +275,7 @@ private fun ResultSheet(
         when (r) {
             is ScanResult.Added, is ScanResult.Verified -> {
                 val c = if (r is ScanResult.Added) r.contact else (r as ScanResult.Verified).contact
+                val inPicture = r is ScanResult.Added && r.fromPicture
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Avatar(c.id, c.displayName)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -254,6 +291,8 @@ private fun ResultSheet(
                     when {
                         r is ScanResult.Verified -> "Codes match. ${c.displayName} is now marked as verified."
                         c.verified -> "${c.displayName} is marked as verified. Show them your code next so they can add you too."
+                        inPicture -> "${c.displayName} is added, but not verified: a picture doesn't prove who made the code. " +
+                            "When you meet, open Safety number in their contact info and scan the code on their phone."
                         else -> "Did you scan this from ${c.displayName}'s phone, in person? A code someone sent you as a photo " +
                             "or screenshot doesn't prove who made it."
                     },
@@ -267,7 +306,7 @@ private fun ResultSheet(
                     SecondaryButton("Let ${c.displayName} hold messages", { onUseOffer(r) })
                 }
                 (r as? ScanResult.Added)?.offerNote?.let { Text(it, fontSize = 13.sp, lineHeight = 19.sp, color = Mesh.TealDark) }
-                if (r is ScanResult.Added && !c.verified) {
+                if (r is ScanResult.Added && !c.verified && !inPicture) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         SecondaryButton("Yes, in person", { onInPerson(c) }, Modifier.weight(1f))
                         SecondaryButton("No, leave unverified", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
