@@ -58,6 +58,7 @@ import androidx.navigation.NavHostController
 import org.mesh.android.MeshApp
 import org.mesh.android.core.Appearance
 import org.mesh.android.core.BatteryExemption
+import org.mesh.android.core.DATA_COST
 import org.mesh.android.core.MediaPrep
 import org.mesh.android.core.ThemeChoice
 import org.mesh.android.core.canSendPush
@@ -190,7 +191,8 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             Toggle(
                 "Always connected",
                 "Keeps a connection open all the time, so messages arrive instantly. " +
-                    "Uses more battery and shows a permanent notification. Without it, Mesh disconnects a minute after you leave it.",
+                    "Uses more battery and data ($DATA_COST), and shows a permanent notification. " +
+                    "Without it, Mesh disconnects a minute after you leave it.",
                 alwaysOn,
             ) { app.alwaysOnChanged(it) }
             if (alwaysOn && !exempt) {

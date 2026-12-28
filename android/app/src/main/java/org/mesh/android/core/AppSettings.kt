@@ -84,7 +84,7 @@ class AppSettings(context: Context) {
         _torDialing.value = on
     }
 
-    /** Helper mode was suggested once after onboarding (decision D5). */
+    /** Helper mode was suggested once (decision D5, [Suggestion.HOLD_MESSAGES]). */
     var helperOffered: Boolean
         get() = prefs.getBoolean(HELPER_OFFERED, false)
         set(v) = prefs.edit().putBoolean(HELPER_OFFERED, v).apply()
@@ -127,12 +127,37 @@ class AppSettings(context: Context) {
     }
 
     private val _backupPutOff = MutableStateFlow(prefs.getLong(BACKUP_PUT_OFF, 0L))
-    /** When the user said "Not now" to the backup reminder ([remindBackup]); 0 if never. */
+    /** When the user said "Not now" to the backup reminder; 0 if never. */
     val backupPutOff: StateFlow<Long> = _backupPutOff.asStateFlow()
 
-    fun putOffBackup(ms: Long = System.currentTimeMillis()) {
-        prefs.edit().putLong(BACKUP_PUT_OFF, ms).apply()
-        _backupPutOff.value = ms
+    private val _backgroundPutOff = MutableStateFlow(prefs.getLong(BACKGROUND_PUT_OFF, 0L))
+    /** When the user last answered [Suggestion.BACKGROUND], whatever they said; 0 if never. */
+    val backgroundPutOff: StateFlow<Long> = _backgroundPutOff.asStateFlow()
+
+    private val _suggestionAnswered = MutableStateFlow(prefs.getLong(SUGGESTION_ANSWERED, 0L))
+    /** When the user last answered any suggestion in Chats; 0 if never. */
+    val suggestionAnswered: StateFlow<Long> = _suggestionAnswered.asStateFlow()
+
+    /** [s] was answered: it rests, and so do the others for a while ([nextSuggestion]). */
+    internal fun answered(s: Suggestion, ms: Long = System.currentTimeMillis()) {
+        when (s) {
+            Suggestion.BACKGROUND -> {
+                prefs.edit().putLong(BACKGROUND_PUT_OFF, ms).apply()
+                _backgroundPutOff.value = ms
+            }
+            Suggestion.BACKUP -> {
+                prefs.edit().putLong(BACKUP_PUT_OFF, ms).apply()
+                _backupPutOff.value = ms
+            }
+            Suggestion.HOLD_MESSAGES -> helperOffered = true
+        }
+        restSuggestions(ms)
+    }
+
+    /** Nothing more is suggested for a day. Alone, for a backup they went to make: without one, the reminder comes back. */
+    fun restSuggestions(ms: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(SUGGESTION_ANSWERED, ms).apply()
+        _suggestionAnswered.value = ms
     }
 
     /** Whether we already asked for the notification permission (API 33+). */
@@ -154,6 +179,8 @@ class AppSettings(context: Context) {
         const val ASKED_NOTIFICATIONS = "asked_notifications"
         const val LAST_BACKUP = "last_backup"
         const val BACKUP_PUT_OFF = "backup_put_off"
+        const val BACKGROUND_PUT_OFF = "background_put_off"
+        const val SUGGESTION_ANSWERED = "suggestion_answered"
         const val NODE_ROLE = "node_role"
         const val DEDICATED_STORAGE = "dedicated_storage_mib"
         const val HELPER_OFFERED = "helper_offered"

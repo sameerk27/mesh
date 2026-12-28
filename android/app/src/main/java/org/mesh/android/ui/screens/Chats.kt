@@ -1,6 +1,10 @@
 package org.mesh.android.ui.screens
 
+import android.Manifest
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -59,16 +63,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import org.mesh.android.core.BatteryExemption
+import org.mesh.android.core.DATA_COST
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.NodeRole
+import org.mesh.android.core.Suggestion
+import org.mesh.android.core.canAskNotifications
 import org.mesh.android.core.Unsent
 import org.mesh.android.core.groupKey
 import org.mesh.android.core.inOrder
 import org.mesh.android.core.messagePreview
-import org.mesh.android.core.remindBackup
+import org.mesh.android.core.nextSuggestion
 import org.mesh.android.core.stripLine
 import org.mesh.android.core.unsent
 import org.mesh.android.core.userMessage
@@ -92,9 +102,6 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     val chats = rememberChats(repo)
     val archived by repo.archived.collectAsState()
     val contacts by rememberLoad(repo) { contacts() }
-    val lastBackup by repo.settings.lastBackup.collectAsState()
-    val backupPutOff by repo.settings.backupPutOff.collectAsState()
-    val autoBackup by repo.autoBackup.state.collectAsState()
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
 
@@ -130,11 +137,7 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
                     )
                 }
             }
-            val hasContacts = people.any { it.status == ContactStatus.ACCEPTED }
-            // Automatic backups that fail say so themselves.
-            if (remindBackup(hasContacts, lastBackup > 0 || autoBackup != null, backupPutOff, System.currentTimeMillis())) {
-                BackupCard(onOpen = { nav.navigate(Routes.BACKUP) }, onLater = { repo.settings.putOffBackup() })
-            }
+            Suggestions(repo, nav, hasContacts = people.any { it.status == ContactStatus.ACCEPTED })
             val (away, list) = chats.orEmpty().partition { it.chat in archived }
             when {
                 // An empty list would forget how far it was scrolled.
@@ -156,21 +159,107 @@ fun ChatsScreen(repo: MeshRepository, nav: NavHostController) {
     }
 }
 
-/** There is somebody to lose now, and no backup that we know of ([remindBackup]): older versions kept no record. */
+/**
+ * What Mesh asks for after the first contact, one at a time ([nextSuggestion]).
+ * Always in the composition: the answers from the system come back here once
+ * the card is gone.
+ */
 @Composable
-private fun BackupCard(onOpen: () -> Unit, onLater: () -> Unit) {
+private fun Suggestions(repo: MeshRepository, nav: NavHostController, hasContacts: Boolean) {
+    val context = LocalContext.current
+    val alwaysOn by repo.settings.alwaysOn.collectAsState()
+    val role by repo.settings.nodeRole.collectAsState()
+    val backgroundPutOff by repo.settings.backgroundPutOff.collectAsState()
+    val lastBackup by repo.settings.lastBackup.collectAsState()
+    val autoBackup by repo.autoBackup.state.collectAsState()
+    val backupPutOff by repo.settings.backupPutOff.collectAsState()
+    val answered by repo.settings.suggestionAnswered.collectAsState()
+
+    // Both can change in the system's settings while we're away.
+    var exempt by remember { mutableStateOf(BatteryExemption.granted(context)) }
+    var silent by remember { mutableStateOf(repo.canAskNotifications()) }
+    LifecycleResumeEffect(Unit) {
+        exempt = BatteryExemption.granted(context)
+        silent = repo.canAskNotifications()
+        onPauseOrDispose { }
+    }
+    val stoppable = alwaysOn && !exempt
+    fun keepRunning() {
+        if (!stoppable) return
+        repo.lock.leavingOnPurpose()
+        BatteryExemption.request(context)
+    }
+    // Two system questions at once would bury one: the second follows the answer to the first.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { keepRunning() }
+    val (holdMessages, networkDialog) = rememberHelperStarter(repo)
+    networkDialog()
+
+    val next = nextSuggestion(
+        hasContacts,
+        needsPermission = stoppable || silent,
+        backgroundPutOffMs = backgroundPutOff,
+        backedUp = lastBackup > 0 || autoBackup != null, // automatic ones that fail say so themselves
+        backupPutOffMs = backupPutOff,
+        canHold = role == NodeRole.OFF && !repo.settings.helperOffered,
+        answeredMs = answered,
+        nowMs = System.currentTimeMillis(),
+    ) ?: return
+    val later = { repo.settings.answered(next) }
+    when (next) {
+        Suggestion.BACKGROUND -> SuggestionCard(
+            if (stoppable) "Get messages while Mesh is closed" else "Turn on notifications",
+            if (stoppable) {
+                "Android may stop Mesh to save battery. Allow it to run in the background" +
+                    (if (silent) " and to notify you" else "") + ", so messages reach you. " +
+                    "Staying connected takes battery and data, also mobile data: $DATA_COST."
+            } else "Then you know when a message arrives.",
+            "Allow",
+            onAccept = {
+                later()
+                if (silent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    repo.settings.askedNotifications = true
+                    ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else keepRunning()
+            },
+            onLater = later,
+        )
+        // There may be one that an older version made: those kept no record.
+        Suggestion.BACKUP -> SuggestionCard(
+            "Make a backup",
+            "If you lose this phone, nobody can restore your identity and contacts without one.",
+            "Back up",
+            onAccept = {
+                repo.settings.restSuggestions()
+                nav.navigate(Routes.BACKUP)
+            },
+            onLater = later,
+        )
+        Suggestion.HOLD_MESSAGES -> SuggestionCard(
+            "Hold messages for friends?",
+            "While it charges on Wi-Fi, this phone can keep encrypted messages for friends whose phones are off, up to 512 MB. " +
+                "Your friends, people who write to them and anyone with your code can see your home internet address, and when this runs. " +
+                "You can turn it off in Settings.",
+            "Turn on",
+            onAccept = {
+                later()
+                holdMessages()
+            },
+            onLater = later,
+        )
+    }
+}
+
+@Composable
+private fun SuggestionCard(title: String, text: String, accept: String, onAccept: () -> Unit, onLater: () -> Unit) {
     Column(
         Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
             .background(Mesh.TealTint).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text("Make a backup", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-        Text(
-            "If you lose this phone, nobody can restore your identity and contacts without one.",
-            color = Mesh.TealDark, fontSize = 13.sp, lineHeight = 18.sp,
-        )
+        Text(title, color = Mesh.TealDark, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Text(text, color = Mesh.TealDark, fontSize = 13.sp, lineHeight = 18.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onOpen) { Text("Back up", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+            TextButton(onClick = onAccept) { Text(accept, color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
             TextButton(onClick = onLater) { Text("Not now", color = Mesh.TealDark) }
         }
     }
