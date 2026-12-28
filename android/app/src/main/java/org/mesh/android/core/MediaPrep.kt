@@ -125,7 +125,7 @@ object MediaPrep {
     }
 
     /** Decode with EXIF orientation applied, longest side ≤ [maxSide]. */
-    private fun decodeImage(context: Context, uri: Uri, maxSide: Int): Bitmap {
+    internal fun decodeImage(context: Context, uri: Uri, maxSide: Int): Bitmap {
         if (Build.VERSION.SDK_INT >= 28) {
             // ImageDecoder applies EXIF orientation itself.
             val src = ImageDecoder.createSource(context.contentResolver, uri)

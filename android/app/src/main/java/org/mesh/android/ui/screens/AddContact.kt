@@ -1,6 +1,9 @@
 package org.mesh.android.ui.screens
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -50,8 +53,10 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.contactCodeInPicture
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
+import org.mesh.android.ui.attempt
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
@@ -68,6 +73,20 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
     val scope = rememberCoroutineScope()
     val me by repo.me.collectAsState()
     var paste by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf(false) }
+    var pictureError by remember { mutableStateOf<String?>(null) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            reading = true
+            scope.launch {
+                // Unverified, like a pasted code: a picture can come from anyone.
+                attempt { contactCodeInPicture(context, uri).let { code -> repo.io { addContact(code, false) } } }
+                    .onSuccess { repo.refresh(); nav.navigate(Routes.chat(it.id)) { popUpTo(Routes.CHATS) } }
+                    .onFailure { pictureError = it.userMessage() }
+                reading = false
+            }
+        }
+    }
     val torDialing by repo.settings.torDialing.collectAsState()
     val hasTor = remember { torSupported() }
     val hosting = hasTor && torDialing
@@ -129,6 +148,12 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                 Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
                 Text("  Scan their code", style = MaterialTheme.typography.labelLarge)
             }
+            SecondaryButton(if (reading) "Reading the picture…" else "Scan a saved picture", enabled = !reading, onClick = {
+                pictureError = null
+                repo.lock.leavingOnPurpose()
+                pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            })
+            pictureError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center) }
             // Without a card (no address yet, or still loading) there is nothing to share.
             SecondaryButton("Share as text instead", enabled = card?.isSuccess == true, onClick = {
                 card?.getOrNull()?.let {
@@ -141,7 +166,7 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
             TextButton(onClick = { paste = true }) { Text("Paste a code I was sent", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
             Notice(Mesh.AmberBg, Mesh.AmberInk) {
                 Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text("Anyone with your code can message you, and you can block them later. Codes shared as text aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
+                Text("Anyone with your code can message you, and you can block them later. Codes from text or a picture aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
             }
         }
     }
