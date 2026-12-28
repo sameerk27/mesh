@@ -40,7 +40,7 @@ To watch it happen: `adb logcat -s MeshWake MeshPush WM-WorkerWrapper`.
 
 **Hidden previews.** Turn on **Hide message previews**, swipe Mesh away and send again. The notification reads "1 new message", with no name or text. With previews on, the lock screen still shows only "New message" until the phone is unlocked.
 
-**Always connected.** Turn on **Always connected**. The notification changes to "Always connected" and stays after you swipe Mesh away. Messages arrive at once, including from a node without `--push`. Restart the phone: the service comes back by itself.
+**Always connected.** Turn on **Always connected**. The notification stays after you swipe Mesh away. It says what the connection is: "Connecting to Tor…", "Connected", "No internet connection". Messages arrive at once, including from a node without `--push`. Restart the phone: the service comes back by itself.
 
 **15-minute fallback.** Turn push off, swipe Mesh away and send a message. It shows up at the next periodic check, at most about 15 minutes later on an active phone. The settings screen shows the time of the last check. To force idle and test under Doze:
 

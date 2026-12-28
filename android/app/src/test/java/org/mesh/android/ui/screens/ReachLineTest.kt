@@ -6,6 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mesh.android.core.NetKind
 import org.mesh.android.core.NodeRole
+import org.mesh.android.core.connected
+import org.mesh.android.core.stateLine
+import org.mesh.android.core.stripLine
 import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.HelperState
 import org.mesh.ffi.Reachability
@@ -56,6 +59,20 @@ class ReachLineTest {
         assertEquals("Connected \u00b7 through Tor" to true, stripLine(c, NetKind.WIFI))
         assertEquals(line(c.copy(tor = TorState.REACHABLE)), line(c))
         assertEquals("No internet connection" to false, stripLine(c, NetKind.NONE))
+    }
+
+    /** The service's notification: the same state as the strip, without how, and never "connected" when it isn't. */
+    @Test
+    fun theNotificationSaysWhatTheConnectionIs() {
+        val tor = conn(nodes = 0u, connected = 0u, tor = TorState.REACHABLE)
+        assertEquals("Starting…", stateLine(null, NetKind.WIFI))
+        assertEquals("Connected", stateLine(tor, NetKind.WIFI))
+        assertEquals("Connected", stateLine(tor.copy(tor = TorState.RENEWING, relays = 2u), NetKind.MOBILE))
+        assertEquals("Connecting to Tor…", stateLine(tor.copy(tor = TorState.STARTING), NetKind.WIFI))
+        assertEquals("No internet connection", stateLine(tor, NetKind.NONE))
+        assertEquals("Offline", stateLine(tor.copy(online = false), NetKind.WIFI))
+        assertEquals("Same Wi-Fi only", stateLine(tor.copy(tor = TorState.UNAVAILABLE), NetKind.WIFI))
+        assertEquals("Not connected", stateLine(tor.copy(tor = TorState.FAILED), NetKind.MOBILE))
     }
 
     /** Nodes that are away don't hide that contacts get in through Tor. */

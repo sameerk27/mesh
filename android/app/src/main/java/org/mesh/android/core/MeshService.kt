@@ -1,11 +1,13 @@
 package org.mesh.android.core
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -13,9 +15,15 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import org.mesh.android.MainActivity
 import org.mesh.android.MeshApp
 import org.mesh.android.R
@@ -83,6 +91,37 @@ class MeshService : Service() {
     /** Read before the repository opens, to pick the service type at once. */
     private val settings by lazy { AppSettings(this) }
     private var destroyed = false
+    private val scope = MainScope()
+
+    /** What the notification says. */
+    private var state = stateLine(null, NetKind.NONE)
+    private var screenOn = false
+
+    /** Android 14+ lets people swipe the notification away. Then it stays away until Mesh is opened. */
+    private var dismissed = false
+
+    private val watcher = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> screenOn = true
+                Intent.ACTION_SCREEN_OFF -> screenOn = false
+                DISMISSED -> dismissed = true
+            }
+            noticeChanged()
+        }
+    }
+
+    /** With the screen off nobody sees the notification, so nobody has to keep it up to date. */
+    private fun noticeChanged() {
+        opened?.noticeVisible = screenOn && !dismissed
+    }
+
+    private fun show(line: String) {
+        state = line
+        if (running && !dismissed) {
+            runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification()) }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -102,12 +141,30 @@ class MeshService : Service() {
                     r.hold(HOLD)
                     r.notifier.connectionBack()
                     cm.registerDefaultNetworkCallback(callback)
+                    watch(r)
                 }
             }
         }
     }
 
+    /** Keep the notification saying what the connection really is. */
+    private fun watch(r: MeshRepository) {
+        val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(DISMISSED)
+        }
+        ContextCompat.registerReceiver(this, watcher, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        screenOn = getSystemService(PowerManager::class.java).isInteractive
+        noticeChanged()
+        scope.launch {
+            combine(r.connection, r.net) { c, net -> stateLine(c, net) }.distinctUntilChanged().collect { show(it) }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // This shows the notification again, swiped away or not.
+        dismissed = false
+        noticeChanged()
         // Called again when always-on is switched: update type and notification.
         if (!promote()) {
             stopSelf()
@@ -119,8 +176,11 @@ class MeshService : Service() {
     override fun onDestroy() {
         destroyed = true
         running = false
+        scope.cancel()
         if (opened != null) {
             runCatching { cm.unregisterNetworkCallback(callback) }
+            runCatching { unregisterReceiver(watcher) }
+            repo.noticeVisible = false
             repo.release(HOLD)
         }
         super.onDestroy()
@@ -148,7 +208,7 @@ class MeshService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             else -> dataSyncType()
         }
-        return runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(always), type) }
+        return runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), type) }
             .onFailure { android.util.Log.w("MeshService", "could not start in the foreground", it) }
             .isSuccess
             .also { running = it }
@@ -157,15 +217,19 @@ class MeshService : Service() {
     private fun dataSyncType() =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
 
-    private fun notification(always: Boolean): Notification {
+    private fun notification(): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val swiped = PendingIntent.getBroadcast(
+            this, 0, Intent(DISMISSED).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, Notifier.CONNECTION)
             .setSmallIcon(R.drawable.ic_stat_mesh)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(if (always) R.string.service_text_always else R.string.service_text))
+            .setContentText(state)
             .setContentIntent(open)
+            .setDeleteIntent(swiped)
             .setOngoing(true)
             .setSilent(true)
             .build()
@@ -174,6 +238,7 @@ class MeshService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 1
         private const val HOLD = "service"
+        private const val DISMISSED = "org.mesh.android.CONNECTION_NOTICE_DISMISSED"
 
         /** Whether the service is there. A new process starts without one. */
         @Volatile var running = false
