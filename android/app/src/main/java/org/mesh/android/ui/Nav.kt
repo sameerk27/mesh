@@ -404,8 +404,9 @@ private fun NavGraphBuilder.screen(
 
 /**
  * Ask once for notifications (API 33+), in the first chat somebody opens:
- * without them the answer to what they write there would come silently. Chats
- * asks too, for who never got here, and screen 14 offers it again.
+ * without them the answer to what they write there would come silently. The
+ * card in Chats asks too, for who comes there first: after an answer to that,
+ * "Not now" included, it isn't asked here. Screen 14 offers it again.
  */
 @Composable
 private fun AskNotificationsOnce(repo: MeshRepository) {
@@ -413,6 +414,7 @@ private fun AskNotificationsOnce(repo: MeshRepository) {
     val canSee = rememberUserCanSee(repo)
     LaunchedEffect(canSee) {
         if (!canSee || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !repo.canAskNotifications()) return@LaunchedEffect
+        if (repo.settings.backgroundPutOff.value != 0L) return@LaunchedEffect
         // The chat opens together with the share sheet for our code: stay out of its way until it is gone.
         delay(1_000)
         repo.settings.askedNotifications = true

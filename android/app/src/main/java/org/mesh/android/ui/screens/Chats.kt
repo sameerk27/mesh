@@ -198,8 +198,7 @@ private fun Suggestions(repo: MeshRepository, nav: NavHostController, hasContact
         hasContacts,
         needsPermission = stoppable || silent,
         backgroundPutOffMs = backgroundPutOff,
-        lastBackupMs = lastBackup,
-        autoBackup = autoBackup != null,
+        backedUp = lastBackup > 0 || autoBackup != null, // automatic ones that fail say so themselves
         backupPutOffMs = backupPutOff,
         canHold = role == NodeRole.OFF && !repo.settings.helperOffered,
         answeredMs = answered,
@@ -228,12 +227,18 @@ private fun Suggestions(repo: MeshRepository, nav: NavHostController, hasContact
         Suggestion.BACKUP -> SuggestionCard(
             "Make a backup",
             "If you lose this phone, nobody can restore your identity and contacts without one.",
-            "Back up", onAccept = { nav.navigate(Routes.BACKUP) }, onLater = later,
+            "Back up",
+            onAccept = {
+                repo.settings.restSuggestions()
+                nav.navigate(Routes.BACKUP)
+            },
+            onLater = later,
         )
         Suggestion.HOLD_MESSAGES -> SuggestionCard(
             "Hold messages for friends?",
             "While it charges on Wi-Fi, this phone can keep encrypted messages for friends whose phones are off, up to 512 MB. " +
-                "They see your home internet address, and anyone with your code can tell when it runs. You can turn it off in Settings.",
+                "Your friends, people who write to them and anyone with your code can see your home internet address, and when this runs. " +
+                "You can turn it off in Settings.",
             "Turn on",
             onAccept = {
                 later()

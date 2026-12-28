@@ -151,6 +151,11 @@ class AppSettings(context: Context) {
             }
             Suggestion.HOLD_MESSAGES -> helperOffered = true
         }
+        restSuggestions(ms)
+    }
+
+    /** Nothing more is suggested for a day. Alone, for a backup they went to make: without one, the reminder comes back. */
+    fun restSuggestions(ms: Long = System.currentTimeMillis()) {
         prefs.edit().putLong(SUGGESTION_ANSWERED, ms).apply()
         _suggestionAnswered.value = ms
     }

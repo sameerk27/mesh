@@ -17,14 +17,11 @@ class SuggestionsTest {
         hasContacts: Boolean = true,
         needsPermission: Boolean = true,
         backgroundPutOff: Long = 0L,
-        lastBackup: Long = 0L,
-        autoBackup: Boolean = false,
+        backedUp: Boolean = false,
         backupPutOff: Long = 0L,
         canHold: Boolean = true,
         answered: Long = 0L,
-    ) = nextSuggestion(
-        hasContacts, needsPermission, backgroundPutOff, lastBackup, autoBackup, backupPutOff, canHold, answered, now,
-    )
+    ) = nextSuggestion(hasContacts, needsPermission, backgroundPutOff, backedUp, backupPutOff, canHold, answered, now)
 
     @Test
     fun nothingIsAskedBeforeTheFirstContact() {
@@ -35,8 +32,8 @@ class SuggestionsTest {
     fun theMostImportantComesFirst() {
         assertEquals(BACKGROUND, next())
         assertEquals(BACKUP, next(needsPermission = false))
-        assertEquals(HOLD_MESSAGES, next(needsPermission = false, lastBackup = now - 2 * day))
-        assertNull(next(needsPermission = false, lastBackup = now - 2 * day, canHold = false))
+        assertEquals(HOLD_MESSAGES, next(needsPermission = false, backedUp = true))
+        assertNull(next(needsPermission = false, backedUp = true, canHold = false))
     }
 
     @Test
@@ -44,13 +41,19 @@ class SuggestionsTest {
         assertNull(next(backgroundPutOff = now, answered = now))
         assertNull(next(backgroundPutOff = now - day + 1, answered = now - day + 1))
         assertEquals(BACKUP, next(backgroundPutOff = now - day, answered = now - day))
-        assertNull("they just made the backup", next(needsPermission = false, lastBackup = now))
+    }
+
+    @Test
+    fun goingToMakeABackupRestsTheOthersToo() {
+        assertNull(next(needsPermission = false, backedUp = true, answered = now))
+        assertEquals(HOLD_MESSAGES, next(needsPermission = false, backedUp = true, answered = now - day))
+        assertEquals("they made none after all", BACKUP, next(needsPermission = false, answered = now - day))
     }
 
     /** Restoring counts as a backup, but this phone still has to be allowed to stay connected. */
     @Test
     fun aRestoredPhoneIsAskedAtOnce() {
-        assertEquals(BACKGROUND, next(lastBackup = now))
+        assertEquals(BACKGROUND, next(backedUp = true))
     }
 
     @Test
@@ -61,10 +64,5 @@ class SuggestionsTest {
         assertNull(backup(now - 29 * day))
         assertEquals(BACKUP, backup(now - 30 * day))
         assertEquals("the clock was set back", BACKUP, backup(now + day))
-    }
-
-    @Test
-    fun automaticBackupsNeedNoReminder() {
-        assertEquals(HOLD_MESSAGES, next(needsPermission = false, autoBackup = true))
     }
 }

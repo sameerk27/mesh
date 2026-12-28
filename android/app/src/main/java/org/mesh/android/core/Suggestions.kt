@@ -19,14 +19,14 @@ internal const val DATA_COST = "about 200 MB a day in an early test"
  * The one thing to suggest now, if any. Nothing before the first contact:
  * until then there are no messages to miss and nobody to lose. One thing at a
  * time: after an answer ([answeredMs]) the next waits a day. "Not now" holds a
- * month ([backgroundPutOffMs], [backupPutOffMs]). Times are 0 for never.
+ * month ([backgroundPutOffMs], [backupPutOffMs]). [backedUp]: there is a
+ * backup, or they are automatic. Times are 0 for never.
  */
 internal fun nextSuggestion(
     hasContacts: Boolean,
     needsPermission: Boolean,
     backgroundPutOffMs: Long,
-    lastBackupMs: Long,
-    autoBackup: Boolean,
+    backedUp: Boolean,
     backupPutOffMs: Long,
     canHold: Boolean,
     answeredMs: Long,
@@ -34,10 +34,8 @@ internal fun nextSuggestion(
 ): Suggestion? = when {
     !hasContacts || recent(answeredMs, DAY_MS, nowMs) -> null
     needsPermission && !recent(backgroundPutOffMs, MONTH_MS, nowMs) -> Suggestion.BACKGROUND
-    // Automatic backups that fail say so themselves.
-    lastBackupMs == 0L && !autoBackup && !recent(backupPutOffMs, MONTH_MS, nowMs) -> Suggestion.BACKUP
-    // Making the backup was an answer, too.
-    canHold && !recent(lastBackupMs, DAY_MS, nowMs) -> Suggestion.HOLD_MESSAGES
+    !backedUp && !recent(backupPutOffMs, MONTH_MS, nowMs) -> Suggestion.BACKUP
+    canHold -> Suggestion.HOLD_MESSAGES
     else -> null
 }
 
