@@ -1,6 +1,6 @@
 # P8 demo: phone nodes
 
-The goal from BUILD_PLAN.md P8: the network keeps working when nobody runs a server. Decisions D5–D7 use their defaults: helper mode is suggested once after onboarding and stays off until accepted, helper phones only relay while reachable and in `friends` scope, and a dedicated node starts in `friends` scope.
+The goal from BUILD_PLAN.md P8: the network keeps working when nobody runs a server. Decisions D5–D7 use their defaults: helper mode is suggested once after the first contact and stays off until accepted, helper phones only relay while reachable and in `friends` scope, and a dedicated node starts in `friends` scope.
 
 | Task | Where | Checked by |
 |---|---|---|
@@ -42,7 +42,7 @@ Build and install as in docs/P4_DEMO.md. You need three phones: Alice, Bob and a
 6. Restart the spare phone: the node starts again by itself after boot.
 
 **Helper mode (done-criterion 2).**
-1. Bob: Settings → **Help the network** on (or accept the suggestion after onboarding). Plug Bob's phone in on Wi-Fi: the setting shows "Running …" within a minute and a "Helping the network while charging" notification appears. Bob's Network screen lists "this phone's helper", and his code now includes it.
+1. Bob: Settings → **Help the network** on (or accept the suggestion in Chats, once it comes up after the first contact). Plug Bob's phone in on Wi-Fi: the setting shows "Running …" within a minute and a "Helping the network while charging" notification appears. Bob's Network screen lists "this phone's helper", and his code now includes it.
 2. Alice (with no other node) scans Bob's new code. Having no node, she takes Bob's helper as a mailbox ("a contact's phone" on her Network screen; with a node of her own she'd tap Use on Bob's contact info, P12-c). Then she shows her code to Carol.
 3. Alice goes offline. Carol messages Alice: it shows "In Alice's mailbox". Alice comes back and gets it from Bob's phone.
 4. Unplug Bob first, then repeat step 3: Carol's message waits as "In Alice's mailbox" but stays in Carol's outbox. It arrives once Bob plugs in again, or as soon as Carol's direct retry reaches Alice.
