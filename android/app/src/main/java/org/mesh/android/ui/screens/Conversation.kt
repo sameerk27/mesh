@@ -85,9 +85,12 @@ import org.mesh.android.core.connected
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.ownReaction
+import org.mesh.android.core.sendCodeBack
+import org.mesh.android.core.showTheyAddedUs
 import org.mesh.android.core.userMessage
 import org.mesh.android.core.words
 import org.mesh.android.ui.Routes
+import org.mesh.android.ui.attempt
 import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.StatusIcon
@@ -125,6 +128,7 @@ internal const val TOO_FAR_BACK = "That message is further back than Mesh can sh
 /** Screens 3 and 11: a conversation, with the offline/queued banner; [at] is a message to show first. */
 @Composable
 fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: Long, at: String? = null) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val contact by rememberLoad(repo, contactId) { contact(contactId) }
     // Paged (P11-a): the newest messages, and older ones as the user scrolls up.
@@ -138,6 +142,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     val offered by rememberLoad(repo, contactId) { offeredNodes(contactId) }
     var offerAnswered by remember(contactId) { mutableStateOf(repo.settings.holdOfferAnswered(contactId)) }
     var takingOffer by remember { mutableStateOf(false) }
+    var sendingCode by remember { mutableStateOf(false) }
     val connection by repo.connection.collectAsState()
     val net by repo.net.collectAsState()
     var draft by remember(contactId) { mutableStateOf(repo.drafts.value[contactId].orEmpty()) }
@@ -342,11 +347,23 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         ) {
             if (queued > 0) {
                 item(key = "queued-note") {
-                    Text(
-                        "Queued messages send by themselves once you and ${c?.displayName ?: "your contact"} have added each other and are both online, or sooner if they use a node.",
-                        fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 18.sp,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 8.dp),
-                    )
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            "Queued messages send by themselves once you and ${c?.displayName ?: "your contact"} have added each other and are both online, or sooner if they use a node.",
+                            fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 18.sp,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 8.dp),
+                        )
+                        // Nothing says yet that they added us: they may not have our code.
+                        if (c?.status == ContactStatus.ACCEPTED && !window.hasOlder && !list.showTheyAddedUs()) {
+                            TextButton(enabled = !sendingCode, onClick = {
+                                sendingCode = true
+                                scope.launch {
+                                    attempt { repo.sendCodeBack(context) }.onFailure { error = it.userMessage() }
+                                    sendingCode = false
+                                }
+                            }) { Text("Send ${c.displayName} my code", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+                        }
+                    }
                 }
             }
             items(reversed.size, key = { reversed[it].id }) { i ->

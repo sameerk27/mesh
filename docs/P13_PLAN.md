@@ -129,6 +129,8 @@ Write the design into PROTOCOL §5.5 first and review it; then build. Media betw
 
 ### P13-f · Adding someone in one step (J6, J7) · M
 
+**Status (2026-12-29):** nothing in the table is started. Until then both still add each other, but from afar it is easier: a code goes out in a message that says what to do, in letters and digits only (PROTOCOL §4.2), Mesh finds it in the pasted message, and then offers to send ours back.
+
 | Task | Area | Size |
 |---|---|---|
 | **Invite pass:** a one-time secret in the code. It lets one stranger through the Tor door to deliver a contact request and nothing else. It ends on first use, or after 7 days. | mesh-crypto, mesh-net, mesh-core | M |

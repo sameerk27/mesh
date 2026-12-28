@@ -151,12 +151,14 @@ pub fn payload_unpad(data: &[u8]) {
     }
 }
 
-/// A scanned QR code or pasted link (§4.2).
+/// A scanned QR code or a pasted message with a code in it (§4.2).
 pub fn contact_card_qr(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else { return };
     let _ = mesh_crypto::decode_qr(s);
     // Also without the prefix check getting in the way.
     let _ = mesh_crypto::decode_qr(&format!("{}{s}", mesh_crypto::QR_PREFIX));
+    let _ = mesh_crypto::decode_text(s);
+    let _ = mesh_crypto::decode_text(&format!("{}{s}", mesh_crypto::TEXT_PREFIX));
     // Node pairing codes (§7.6.5) are scanned the same way.
     let _ = mesh_crypto::decode_node_pairing(s);
     let _ = mesh_crypto::decode_node_pairing(&format!("{}{s}", mesh_crypto::NODE_PAIRING_PREFIX));

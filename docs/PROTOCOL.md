@@ -124,9 +124,11 @@ message SignedContactCard {
 
 **QR encoding:** `MESH1:` followed by Base45 of `SignedContactCard`, in QR alphanumeric mode. Expected size is about 400–600 bytes, which fits a version 15–20 QR at error-correction level M.
 
+**In a message:** `MESH1-` followed by Base32 (RFC 4648, no padding) of the same `SignedContactCard`. Base45 has spaces, `*` and `.` in it, which other apps change: they join double spaces, take `**` for bold or make a link. Letters and digits arrive as they were sent, and the code is only about 7% longer. Whoever adds a contact may paste the whole message: the app takes the first `MESH1-` code in it, or else the first `MESH1:` one.
+
 **Two ways to add a contact:**
 - **In person (recommended):** each person scans the other's QR. Both sides then hold full cards and can message straight away.
-- **One-way or remote:** Alice sends her card as a `mesh:` link over another channel. Bob adds it, and his first message carries his own card (§5.3). Alice sees a "new contact request" and must accept it before anything is shown. Through Tor alone (§6.6) that first message can't reach her until she has added Bob too. The card is a capability: anyone holding it can message Alice's mailbox inbox, so the app warns before a card is shared remotely.
+- **One-way or remote:** Alice sends her card as a `MESH1-` code in a message over another channel. Bob adds it, and his first message carries his own card (§5.3). Alice sees a "new contact request" and must accept it before anything is shown. Through Tor alone (§6.6) that first message can't reach her until she has added Bob too. The card is a capability: anyone holding it can message Alice's mailbox inbox, so the app warns before a card is shared remotely.
 
 ### 4.3 Verification
 

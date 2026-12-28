@@ -124,6 +124,7 @@ pub fn for_target(name: &str) -> Vec<Vec<u8>> {
         "payload_unpad" => vec![mesh_crypto::pad_payload(payload()).expect("pad"), payload().encode_to_vec()],
         "contact_card_qr" => vec![
             mesh_crypto::encode_qr(&card()).into_bytes(),
+            format!("Add me: {}", mesh_crypto::encode_text(&card())).into_bytes(),
             mesh_crypto::encode_node_pairing(&NodePairing {
                 addrs: vec!["/ip4/1.2.3.4/udp/4001/quic-v1".into()],
                 node_peer_id: vec![1; 38],

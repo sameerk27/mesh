@@ -485,7 +485,7 @@ private fun Empty(modifier: Modifier, onAdd: () -> Unit) {
     ) {
         Text("No chats yet", style = MaterialTheme.typography.titleLarge)
         Text(
-            "Meet a friend and scan each other's QR code to start chatting.",
+            "Scan a friend's QR code, or swap codes in a message, to start chatting.",
             textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
         )
         Text(

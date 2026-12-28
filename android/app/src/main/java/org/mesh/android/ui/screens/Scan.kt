@@ -67,8 +67,10 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.contactCodeInPicture
+import org.mesh.android.core.sendCodeBack
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
+import org.mesh.android.ui.attempt
 import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.DarkSystemBars
 import org.mesh.android.ui.components.PrimaryButton
@@ -96,13 +98,13 @@ internal fun holdOfferText(name: String): String =
 private sealed interface ScanResult {
     /**
      * [offers]: addresses of nodes their card offers that we don't use yet (P12-c).
-     * [fromPicture]: read from a saved picture, so it can't have been in person.
+     * [fromAfar]: from a saved picture, or the user said that it wasn't in person.
      */
     data class Added(
         val contact: ContactItem,
         val offers: List<String> = emptyList(),
         val offerNote: String? = null,
-        val fromPicture: Boolean = false,
+        val fromAfar: Boolean = false,
     ) : ScanResult
     data class Verified(val contact: ContactItem) : ScanResult
     data class NodeAdded(val count: Int) : ScanResult
@@ -154,7 +156,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                         // the sheet asks whether this was in person (A6, D15).
                         isContact(code) -> repo.io { addContact(code, false) }.let { c ->
                             val offers = repo.io { offeredNodes(c.id) }.filter { it.nodeId == null }.map { it.addr }
-                            ScanResult.Added(c, offers, fromPicture = fromPicture)
+                            ScanResult.Added(c, offers, fromAfar = fromPicture)
                         }
                         else -> ScanResult.Failed("That is a node code. To add a node, scan it from Network.")
                     }
@@ -236,6 +238,18 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                             repo.refresh()
                         }
                     },
+                    onFromAfar = { (result as? ScanResult.Added)?.let { result = it.copy(fromAfar = true) } },
+                    onSendCode = { c ->
+                        if (!busy) {
+                            busy = true
+                            scope.launch {
+                                attempt { repo.sendCodeBack(context) }
+                                    .onSuccess { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }
+                                    .onFailure { e -> (result as? ScanResult.Added)?.let { result = it.copy(offerNote = e.userMessage()) } }
+                                busy = false
+                            }
+                        }
+                    },
                     onUseOffer = { added ->
                         if (!busy) {
                             busy = true
@@ -265,6 +279,8 @@ private fun ResultSheet(
     nav: NavHostController,
     onRetry: () -> Unit,
     onInPerson: (ContactItem) -> Unit,
+    onFromAfar: () -> Unit,
+    onSendCode: (ContactItem) -> Unit,
     onUseOffer: (ScanResult.Added) -> Unit,
 ) {
     Column(
@@ -275,7 +291,7 @@ private fun ResultSheet(
         when (r) {
             is ScanResult.Added, is ScanResult.Verified -> {
                 val c = if (r is ScanResult.Added) r.contact else (r as ScanResult.Verified).contact
-                val inPicture = r is ScanResult.Added && r.fromPicture
+                val fromAfar = r is ScanResult.Added && r.fromAfar
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Avatar(c.id, c.displayName)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -291,7 +307,8 @@ private fun ResultSheet(
                     when {
                         r is ScanResult.Verified -> "Codes match. ${c.displayName} is now marked as verified."
                         c.verified -> "${c.displayName} is marked as verified. Show them your code next so they can add you too."
-                        inPicture -> "${c.displayName} is added, but not verified: a picture doesn't prove who made the code. " +
+                        fromAfar -> "You can chat once ${c.displayName} has added you too. If they don't have your code yet, send it now.\n\n" +
+                            "They aren't verified: a code that was sent on doesn't prove who made it. " +
                             "When you meet, open Safety number in their contact info and scan the code on their phone."
                         else -> "Did you scan this from ${c.displayName}'s phone, in person? A code someone sent you as a photo " +
                             "or screenshot doesn't prove who made it."
@@ -306,17 +323,19 @@ private fun ResultSheet(
                     SecondaryButton("Let ${c.displayName} hold messages", { onUseOffer(r) })
                 }
                 (r as? ScanResult.Added)?.offerNote?.let { Text(it, fontSize = 13.sp, lineHeight = 19.sp, color = Mesh.TealDark) }
-                if (r is ScanResult.Added && !c.verified && !inPicture) {
+                if (r is ScanResult.Added && !c.verified && !fromAfar) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         SecondaryButton("Yes, in person", { onInPerson(c) }, Modifier.weight(1f))
-                        SecondaryButton("No, leave unverified", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
+                        SecondaryButton("No, leave unverified", onFromAfar, Modifier.weight(1f))
                     }
                 } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (mode == ScanMode.VERIFY) {
                         PrimaryButton("Done", { nav.popBackStack() }, Modifier.weight(1f), height = 52.dp)
                     } else {
-                        SecondaryButton("Show my code", { nav.navigate(Routes.ADD) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
-                        PrimaryButton("Start chatting", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f), height = 52.dp)
+                        // They need our code as well, so that comes first.
+                        SecondaryButton("Start chatting", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
+                        if (fromAfar) PrimaryButton("Send my code", { onSendCode(c) }, Modifier.weight(1f), height = 52.dp)
+                        else PrimaryButton("Show my code", { nav.navigate(Routes.ADD) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f), height = 52.dp)
                     }
                 }
             }

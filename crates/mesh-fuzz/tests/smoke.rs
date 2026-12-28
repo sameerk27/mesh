@@ -88,8 +88,9 @@ fn seeds_reach_the_deep_paths() {
         let env = mesh_proto::Envelope::decode(s.as_slice()).unwrap();
         mesh_crypto::open_envelope(&account, &env).expect("seed envelope opens");
     }
-    let qr = String::from_utf8(seeds::for_target("contact_card_qr").remove(0)).unwrap();
-    mesh_crypto::decode_qr(&qr).expect("seed card verifies");
+    let mut codes = seeds::for_target("contact_card_qr").into_iter().map(|s| String::from_utf8(s).unwrap());
+    mesh_crypto::decode_qr(&codes.next().unwrap()).expect("seed card verifies");
+    mesh_crypto::decode_text(&codes.next().unwrap()).expect("seed message has a card");
 }
 
 use mesh_proto::Message as _;

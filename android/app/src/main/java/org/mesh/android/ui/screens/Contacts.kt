@@ -112,7 +112,7 @@ fun ContactsScreen(repo: MeshRepository, nav: NavHostController) {
                 ) {
                     Text("No contacts yet", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "Meet a friend and scan each other's QR code. They'll show up here.",
+                        "Scan a friend's QR code, or swap codes in a message. They'll show up here.",
                         textAlign = TextAlign.Center, color = Mesh.Muted, style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(

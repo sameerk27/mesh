@@ -107,7 +107,7 @@ fun OnboardingScreen(repo: MeshRepository, onDone: () -> Unit, onUseAsNode: () -
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             listOf(
                 "Messages are end-to-end encrypted, even while they wait for an offline phone.",
-                "Add people by scanning their QR code in person.",
+                "Add people by scanning their QR code, or by swapping codes in a message.",
                 "Your phones talk to each other directly or through Tor, with no Mesh server in between.",
             ).forEach { Point(it) }
         }

@@ -1,6 +1,5 @@
 package org.mesh.android.ui.screens
 
-import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,7 +53,9 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.PASTE_CODE
 import org.mesh.android.core.contactCodeInPicture
+import org.mesh.android.core.sendCode
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.attempt
@@ -75,13 +77,15 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
     var paste by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf(false) }
     var pictureError by remember { mutableStateOf<String?>(null) }
+    // Just added from a code that was sent to us: their number and name.
+    var added by rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             reading = true
             scope.launch {
                 // Unverified, like a pasted code: a picture can come from anyone.
                 attempt { contactCodeInPicture(context, uri).let { code -> repo.io { addContact(code, false) } } }
-                    .onSuccess { repo.refresh(); nav.navigate(Routes.chat(it.id)) { popUpTo(Routes.CHATS) } }
+                    .onSuccess { repo.refresh(); added = it.id to it.displayName }
                     .onFailure { pictureError = it.userMessage() }
                 reading = false
             }
@@ -136,7 +140,8 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                 }
             }
             Text(
-                "Ask your friend to scan this in person. Then scan theirs: once you have added each other, you can chat.",
+                "Together? Let your friend scan this, then scan theirs. Far apart? Send your code in a message and paste theirs. " +
+                    "You can chat once you have added each other.",
                 textAlign = TextAlign.Center, color = Mesh.Muted, fontSize = 14.sp, lineHeight = 21.sp,
             )
             Button(
@@ -155,15 +160,10 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
             })
             pictureError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center) }
             // Without a card (no address yet, or still loading) there is nothing to share.
-            SecondaryButton("Share as text instead", enabled = card?.isSuccess == true, onClick = {
-                card?.getOrNull()?.let {
-                    repo.lock.leavingOnPurpose()
-                    context.startActivity(
-                        Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it), null),
-                    )
-                }
+            SecondaryButton("Send my code in a message", enabled = card?.isSuccess == true, onClick = {
+                card?.getOrNull()?.let { repo.sendCode(context, it, back = false) }
             })
-            TextButton(onClick = { paste = true }) { Text("Paste a code I was sent", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
+            TextButton(onClick = { paste = true }) { Text(PASTE_CODE, color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
             Notice(Mesh.AmberBg, Mesh.AmberInk) {
                 Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
                 Text("Anyone with your code can message you, and you can block them later. Codes from text or a picture aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
@@ -175,11 +175,46 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
         PasteDialog(onDismiss = { paste = false }) { code, setError ->
             scope.launch {
                 runCatching { repo.io { addContact(code, false) } }
-                    .onSuccess { paste = false; repo.refresh(); nav.navigate(Routes.chat(it.id)) { popUpTo(Routes.CHATS) } }
+                    .onSuccess { paste = false; repo.refresh(); added = it.id to it.displayName }
                     .onFailure { setError(it.userMessage()) }
             }
         }
     }
+
+    added?.let { (id, name) ->
+        val mine = card?.getOrNull()
+        fun openChat() {
+            added = null
+            nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) }
+        }
+        SendBackDialog(
+            name, ready = mine != null,
+            onSend = {
+                mine?.let { repo.sendCode(context, it, back = true) }
+                openChat()
+            },
+            onSkip = ::openChat,
+        )
+    }
+}
+
+/** Adding someone from afar is half of it: without our code they can't be reached, and nothing would say so. */
+@Composable
+private fun SendBackDialog(name: String, ready: Boolean, onSend: () -> Unit, onSkip: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onSkip,
+        title = { Text("$name is added") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("You can chat once $name has added you too. If they don't have your code yet, send it now.")
+                if (!ready) {
+                    Text("Your code isn't ready yet. Wait a moment, or send it later with + on the Chats screen.", color = Mesh.Muted, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onSend, enabled = ready) { Text("Send my code") } },
+        dismissButton = { TextButton(onClick = onSkip) { Text("They have it") } },
+    )
 }
 
 /** How often to ask for a code before saying that there is none yet; it is still asked for after that. */
@@ -213,10 +248,10 @@ private fun PasteDialog(onDismiss: () -> Unit, onAdd: (String, (String) -> Unit)
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Paste a contact code") },
+        title = { Text("Paste their code") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(text, { text = it; error = null }, placeholder = { Text("MESH1:…") }, maxLines = 4)
+                OutlinedTextField(text, { text = it; error = null }, placeholder = { Text("Paste the whole message") }, maxLines = 4)
                 error?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
             }
         },
