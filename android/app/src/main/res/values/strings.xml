@@ -2,8 +2,6 @@
 <resources>
     <string name="app_name">Mesh</string>
     <string name="service_channel">Connection</string>
-    <string name="service_text">Connected while Mesh is open</string>
-    <string name="service_text_always">Always connected</string>
     <string name="wake_text">Checking for new messages</string>
     <string name="node_text_dedicated">Running as a node for your contacts</string>
     <string name="node_text_helper">Helping the network while plugged in</string>

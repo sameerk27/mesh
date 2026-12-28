@@ -15,13 +15,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -88,6 +89,12 @@ class MeshRepository(context: Context) : EventListener {
     var uiVisible: Boolean
         get() = _uiVisible.value
         set(v) { _uiVisible.value = v }
+
+    private val _noticeVisible = MutableStateFlow(false)
+    /** The notification about the connection can be seen (set by [MeshService]). */
+    var noticeVisible: Boolean
+        get() = _noticeVisible.value
+        set(v) { _noticeVisible.value = v }
 
     // Also before `client`: callbacks use them, and if one of these threw
     // after the core opened, nothing would close it before a start-up retry
@@ -741,13 +748,12 @@ class MeshRepository(context: Context) : EventListener {
     private fun wentOnline() {
         runCatching { multicast?.acquire() }
         if (poller?.isActive != true) {
-            // Only while a screen shows it (A8): always-connected mode
-            // otherwise asked the core every 4 s with nobody looking.
             poller = scope.launch {
-                while (isActive) {
-                    _uiVisible.first { it }
-                    _connection.value = runCatching { client.connection() }.getOrNull()
-                    delay(4_000)
+                poll(combine(_uiVisible, _noticeVisible) { ui, notice -> pollEvery(ui, notice) }) {
+                    val now = runCatching { client.connection() }.getOrNull()
+                    // Cut short, for the next one to ask: that says nothing about the connection.
+                    currentCoroutineContext().ensureActive()
+                    _connection.value = now
                 }
             }
         }
@@ -1035,6 +1041,17 @@ fun messagePreview(m: MessageItem): String {
         else -> m.media?.fileName ?: "File"
     }
     return m.media?.caption?.let { "$kind: $it" } ?: kind
+}
+
+/** Our last message in a chat hasn't left this phone, so the chats list must not show it as sent. */
+internal enum class Unsent { WAITING, FAILED }
+
+/** A group message counts as sent once it reached any member. */
+internal fun MessageItem.unsent(): Unsent? = when {
+    !outgoing || isDeleted || isSystem -> null
+    status == MessageStatus.QUEUED -> Unsent.WAITING
+    status == MessageStatus.FAILED -> Unsent.FAILED
+    else -> null
 }
 
 /** The input after [failed] couldn't be sent: keep what was [typed] meanwhile, too. */

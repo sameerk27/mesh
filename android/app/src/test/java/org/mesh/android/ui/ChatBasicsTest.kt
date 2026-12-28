@@ -5,9 +5,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mesh.android.core.Unsent
 import org.mesh.android.core.VOICE_MIME
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.restoredDraft
+import org.mesh.android.core.unsent
 import org.mesh.android.ui.screens.MISSING_QUOTE
 import org.mesh.android.ui.screens.Quote
 import org.mesh.android.ui.screens.findLinks
@@ -94,6 +96,20 @@ class ChatBasicsTest {
     fun textThatCouldNotBeSentComesBack() {
         assertEquals("hello", restoredDraft("hello", ""))
         assertEquals("hello\nnext", restoredDraft("hello", "next"))
+    }
+
+    /** The chats list must not show a message as sent while it is still on this phone. */
+    @Test
+    fun theChatsListKnowsWhatWasNotSent() {
+        fun ours(status: MessageStatus) = message("a", contact = 1, outgoing = true).copy(status = status)
+        assertEquals(Unsent.WAITING, ours(MessageStatus.QUEUED).unsent())
+        assertEquals(Unsent.FAILED, ours(MessageStatus.FAILED).unsent())
+        for (s in listOf(MessageStatus.MAILBOX, MessageStatus.SENT, MessageStatus.DELIVERED, MessageStatus.READ)) {
+            assertNull("$s left this phone", ours(s).unsent())
+        }
+        assertNull("theirs", message("a", contact = 1).copy(status = MessageStatus.QUEUED).unsent())
+        assertNull("nothing left to send", ours(MessageStatus.FAILED).copy(isDeleted = true).unsent())
+        assertNull("not a message", ours(MessageStatus.QUEUED).copy(isSystem = true).unsent())
     }
 
     private fun message(id: String, contact: Long, outgoing: Boolean = false, group: Long? = null, sender: String? = null) = MessageItem(

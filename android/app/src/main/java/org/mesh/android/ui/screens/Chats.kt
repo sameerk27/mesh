@@ -25,11 +25,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.QrCode2
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -62,10 +64,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
+import org.mesh.android.core.Unsent
 import org.mesh.android.core.groupKey
 import org.mesh.android.core.inOrder
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.remindBackup
+import org.mesh.android.core.stripLine
+import org.mesh.android.core.unsent
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.go
@@ -80,8 +85,6 @@ import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.GroupItem
 import org.mesh.ffi.GroupStatus
-import org.mesh.ffi.HelperState
-import org.mesh.ffi.TorState
 
 /** Screen 2: chats list with the connection strip. */
 @Composable
@@ -322,44 +325,6 @@ private fun ArchivedRow(chats: List<ChatEntry>, onClick: () -> Unit) {
     }
 }
 
-/**
- * Whether this phone is connected to anything beyond its own Wi-Fi: a node
- * elsewhere, a relay, or contacts themselves. Our own helper runs on this very
- * phone, so it counts only if contacts can get to it from other networks, and
- * not while Tor still starts: what we send waits for that.
- */
-internal val ConnectionInfo.connected: Boolean
-    get() = online && (
-        nodesConnected > 0u || relays > 0u || direct || tor.letsIn ||
-            (helper == HelperState.REACHABLE && tor != TorState.STARTING)
-        )
-
-/** Contacts get in through Tor; also while it publishes our address anew, as it does every hour or two. */
-internal val TorState?.letsIn: Boolean get() = this == TorState.REACHABLE || this == TorState.RENEWING
-
-/** The connection strip's text, and whether it is good news. */
-internal fun stripLine(c: ConnectionInfo?, net: NetKind): Pair<String, Boolean> =
-    when {
-        c == null -> "Starting…" to false
-        net == NetKind.NONE -> "No internet connection" to false
-        !c.online -> "Offline" to false
-        c.connected -> {
-            val parts = buildList {
-                if (c.direct) add("direct")
-                if (c.relays > 0u) add("${c.relays} relay${if (c.relays == 1u) "" else "s"}")
-                if (c.tor.letsIn) add("through Tor")
-                if (isEmpty()) add(if (c.nodesConnected > 0u) "via mailbox" else "through this phone's helper")
-            }
-            "Connected · ${parts.joinToString(" + ")}" to true
-        }
-        c.nodes > 0u -> "Connecting to ${if (c.nodes == 1u) "your node" else "${c.nodes} nodes"}…" to false
-        c.tor == TorState.STARTING -> "Connecting to Tor…" to false
-        c.tor == null && c.helper == HelperState.OFF -> "This phone's helper is off · tap for details" to false
-        c.tor != null || c.helper != null ->
-            (if (net == NetKind.WIFI) "Same Wi-Fi only · tap for details" else "Not connected · tap for details") to false
-        else -> "Contacts can't reach you yet · tap for details" to false
-    }
-
 @Composable
 fun ConnectionStrip(c: ConnectionInfo?, net: NetKind, onClick: () -> Unit) {
     val (text, good) = stripLine(c, net)
@@ -401,25 +366,37 @@ private fun ChatRow(modifier: Modifier, s: ChatSummary, draft: String?, muted: B
                     val body = messagePreview(m)
                     when {
                         !m.outgoing || m.isDeleted || m.isSystem -> body
+                        m.unsent() == Unsent.FAILED -> "Not sent · $body"
                         m.status == org.mesh.ffi.MessageStatus.MAILBOX -> "You: waiting in their mailbox"
                         else -> "You: $body"
                     }
                 } ?: if (s.contact.verified) "Verified · say hello" else "Say hello"
                 if (typing) Text("typing…", fontSize = 14.sp, color = Mesh.TealDark, modifier = Modifier.weight(1f))
-                else ChatPreview(draft, preview, Modifier.weight(1f))
+                else ChatPreview(draft, preview, s.last?.unsent(), Modifier.weight(1f))
                 ChatBadges(s.unread, muted, pinned)
             }
         }
     }
 }
 
-/** Under a chat's name: the unsent draft, or else the last message. */
+/** Under a chat's name: the unsent draft, or else the last message, marked while it is still on this phone. */
 @Composable
-private fun ChatPreview(draft: String?, last: String, modifier: Modifier) {
-    Text(
-        if (draft != null) "Draft: $draft" else last, fontSize = 14.sp, color = if (draft != null) Mesh.TealDark else Mesh.Muted,
-        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = modifier,
-    )
+private fun ChatPreview(draft: String?, last: String, unsent: Unsent?, modifier: Modifier) {
+    val mark = unsent.takeIf { draft == null }
+    val color = when {
+        draft != null -> Mesh.TealDark
+        mark == Unsent.FAILED -> Mesh.Red
+        else -> Mesh.Muted
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        when (mark) {
+            Unsent.WAITING -> Icon(Icons.Outlined.Schedule, contentDescription = "Waiting to send", tint = color, modifier = Modifier.size(14.dp))
+            // The text says it.
+            Unsent.FAILED -> Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = color, modifier = Modifier.size(14.dp))
+            null -> {}
+        }
+        Text(if (draft != null) "Draft: $draft" else last, fontSize = 14.sp, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 /** A muted chat still counts its unread messages, but quietly. */
@@ -482,12 +459,14 @@ private fun GroupChatRow(modifier: Modifier, g: GroupItem, draft: String?, pinne
                         val body = messagePreview(m)
                         when {
                             m.isSystem || (m.isDeleted && m.outgoing) -> body
+                            m.unsent() == Unsent.FAILED -> "Not sent · $body"
                             m.outgoing -> "You: $body"
                             else -> "${m.senderName ?: "Someone"}: $body"
                         }
                     } ?: "${g.memberCount} members · say hello"
                 }
-                ChatPreview(draft, preview, Modifier.weight(1f))
+                // Out of the group, or not in it yet, the line isn't about a message.
+                ChatPreview(draft, preview, g.last?.unsent().takeIf { g.status == GroupStatus.JOINED }, Modifier.weight(1f))
                 ChatBadges(g.unread, g.muted, pinned)
             }
         }

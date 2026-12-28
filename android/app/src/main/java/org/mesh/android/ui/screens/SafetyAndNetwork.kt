@@ -65,6 +65,8 @@ import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NodeRole
 import org.mesh.android.core.NetKind
 import org.mesh.android.core.canHoldMail
+import org.mesh.android.core.connected
+import org.mesh.android.core.letsIn
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.BackButton

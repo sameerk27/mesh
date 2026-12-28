@@ -81,6 +81,7 @@ import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.canChange
 import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
+import org.mesh.android.core.connected
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.ownReaction
