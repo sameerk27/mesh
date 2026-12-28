@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{
-    DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_qr,
+    DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_text,
     encode_qr, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, sign_group_card,
     sign_key_update, sign_admin_request, sign_friend_proof, sign_locator, sign_one_time_key, unpad_payload,
     verify_card,
@@ -1637,15 +1637,16 @@ impl MeshCore {
 
     // ───────────── contacts ─────────────
 
-    /// Add (or refresh) a contact from a scanned `MESH1:` QR or link.
-    pub fn add_contact(&self, qr: &str) -> Result<ContactId> {
-        let id = self.add_contact_inner(qr)?;
+    /// Add (or refresh) a contact from a scanned `MESH1:` QR, or from a
+    /// message that holds their code (`decode_text`).
+    pub fn add_contact(&self, code: &str) -> Result<ContactId> {
+        let id = self.add_contact_inner(code)?;
         self.wake();
         Ok(id)
     }
 
-    fn add_contact_inner(&self, qr: &str) -> Result<ContactId> {
-        let (signed, card) = decode_qr(qr)?;
+    fn add_contact_inner(&self, code: &str) -> Result<ContactId> {
+        let (signed, card) = decode_text(code)?;
         let ik: [u8; 32] = card.identity_key.as_slice().try_into().map_err(|_| CoreError::Rejected("identity_key"))?;
         let mut st = self.inner.lock();
         let State { store, me, .. } = &mut *st;
@@ -2734,6 +2735,8 @@ fn announce_incoming(db: &Db<'_>, c: &ContactRow, id: &MessageId, events: &mut V
 
 #[cfg(test)]
 mod tests {
+    use mesh_crypto::decode_qr;
+
     use super::*;
 
     fn offline_core(dir: &std::path::Path, name: &str, key: u8) -> MeshCore {

@@ -25,8 +25,8 @@ pub use backup::{
     open_backup_header, seal_backup_header,
 };
 pub use card::{
-    CARD_CONTEXT, MAX_DISPLAY_NAME, MAX_QR_LEN, QR_PREFIX, decode_qr, encode_qr, sign_card,
-    verify_card,
+    CARD_CONTEXT, MAX_DISPLAY_NAME, MAX_QR_LEN, QR_PREFIX, TEXT_PREFIX, decode_qr, decode_text, encode_qr,
+    encode_text, sign_card, verify_card,
 };
 pub use error::{CryptoError, Result};
 pub use group::{

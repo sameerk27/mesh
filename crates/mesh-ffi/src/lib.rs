@@ -502,6 +502,15 @@ pub fn tor_supported() -> bool {
     mesh_net::TOR_SUPPORTED
 }
 
+/// The code of [`MeshClient::my_card`] in the form for a message (§4.2):
+/// letters and digits only, which no other app changes on the way.
+/// [`MeshClient::add_contact`] finds it among the words around it.
+#[uniffi::export]
+pub fn contact_code_text(code: String) -> Result<String> {
+    let (signed, _) = mesh_crypto::decode_qr(&code).map_err(|e| bad_contact_code(e.into()))?;
+    Ok(mesh_crypto::encode_text(&signed))
+}
+
 /// A Mesh client for one data directory.
 #[derive(uniffi::Object)]
 pub struct MeshClient {
@@ -1138,8 +1147,9 @@ impl MeshClient {
 
     // ───────────── contacts ─────────────
 
-    /// Add a contact from a scanned or pasted `MESH1:` code (screen 7). Scanning in
-    /// person marks them verified (§4.3). Opens the session right away.
+    /// Add a contact from a scanned code, or a pasted message with their code
+    /// in it (screen 7). Scanning in person marks them verified (§4.3). Opens
+    /// the session right away.
     pub async fn add_contact(&self, code: String, scanned_in_person: bool) -> Result<ContactItem> {
         let code = code.trim().to_owned();
         if code.starts_with("MESHNODE1:") {
@@ -1898,6 +1908,10 @@ mod tests {
             Err(MeshError::InvalidInput { msg }) => assert!(msg.contains("valid Mesh contact code"), "{msg}"),
             other => panic!("expected InvalidInput, got {other:?}"),
         }
+        // The same person again, now from an invite they sent.
+        let invite = format!("Add me on Mesh.\n\n{}\n", contact_code_text(block(b.my_card()).unwrap()).unwrap());
+        assert_eq!(block(a.add_contact(invite, false)).unwrap().id, bob.id);
+        assert!(contact_code_text("hello".into()).is_err());
 
         let sent = a.send_text(bob.id, "hello".into(), None).unwrap();
         assert_eq!(sent.reply_to, None);

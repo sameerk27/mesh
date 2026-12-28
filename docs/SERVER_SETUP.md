@@ -211,7 +211,7 @@ Expected: `TCP 4001 open`. This checks TCP only; UDP is checked by the phones in
 
 On each phone: Network → paste the `MESHNODE1:` code → **Add node**. Then:
 1. The node shows "Connected", and the Network screen headline says reachable.
-2. Swap contact codes (scan in person, or share as text).
+2. Swap contact codes (scan in person, or send them in a message).
 3. Send a message with both phones on mobile data.
 
 ## 17. Back up the node key

@@ -1,4 +1,5 @@
-//! Contact cards and their `MESH1:` QR encoding, PROTOCOL.md §4.2.
+//! Contact cards, and their codes for a QR (`MESH1:`) and for a message
+//! (`MESH1-`), PROTOCOL.md §4.2.
 
 use mesh_proto::{ContactCard, Message, PROTOCOL_VERSION, SignedContactCard};
 
@@ -7,12 +8,16 @@ use crate::{CryptoError, Result};
 
 /// Signature context: `Ed25519(IK, "mesh/card/v1" || card)`.
 pub const CARD_CONTEXT: &[u8] = b"mesh/card/v1";
-/// Prefix of a QR / link payload.
+/// Prefix of a QR payload.
 pub const QR_PREFIX: &str = "MESH1:";
+/// Prefix of a code written in a message ([`encode_text`]).
+pub const TEXT_PREFIX: &str = "MESH1-";
 /// Display names are at most 64 bytes of UTF-8.
 pub const MAX_DISPLAY_NAME: usize = 64;
 /// Longest QR string we will try to parse (a v40 QR holds 4,296 alphanumerics).
 pub const MAX_QR_LEN: usize = 4296;
+/// The same card in Base32: three QR characters hold two bytes, eight of these hold five.
+const MAX_TEXT_LEN: usize = (MAX_QR_LEN / 3 * 2 * 8).div_ceil(5);
 
 const KEY_LEN: usize = 32;
 const MAX_MAILBOXES: usize = 3;
@@ -111,9 +116,86 @@ pub fn decode_qr(qr: &str) -> Result<(SignedContactCard, ContactCard)> {
     }
     let body = qr.strip_prefix(QR_PREFIX).ok_or(CryptoError::Malformed("missing MESH1: prefix"))?;
     let bytes = base45::decode(body).map_err(|_| CryptoError::Malformed("base45"))?;
-    let signed = SignedContactCard::decode(bytes.as_slice())?;
+    open_card(&bytes)
+}
+
+fn open_card(bytes: &[u8]) -> Result<(SignedContactCard, ContactCard)> {
+    let signed = SignedContactCard::decode(bytes)?;
     let card = verify_card(&signed)?;
     Ok((signed, card))
+}
+
+/// `MESH1-` + Base32(SignedContactCard), for a code sent in a message. Base45
+/// has spaces, `*` and `.` in it: apps join double spaces, take `**` for bold
+/// or make a link of it, and the code is broken. Nothing touches letters and
+/// digits, and the code is hardly longer.
+pub fn encode_text(signed: &SignedContactCard) -> String {
+    format!("{TEXT_PREFIX}{}", base32_encode(&signed.encode_to_vec()))
+}
+
+/// Parse and verify the first code in `text`, which may be a whole message
+/// with words around it. Takes both kinds: `MESH1-`, or else `MESH1:`.
+pub fn decode_text(text: &str) -> Result<(SignedContactCard, ContactCard)> {
+    if let Some((_, rest)) = text.split_once(TEXT_PREFIX) {
+        let code = leading(rest, |c| c.is_ascii_alphanumeric());
+        if code.len() > MAX_TEXT_LEN {
+            return Err(CryptoError::TooLarge);
+        }
+        return open_card(&base32_decode(code)?);
+    }
+    let at = text.find(QR_PREFIX).ok_or(CryptoError::Malformed("no contact code"))?;
+    // Spaces belong to this one, so it goes on to the end of its line.
+    decode_qr(leading(&text[at..], |c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit() || " $%*+-./:".contains(c)
+    }))
+}
+
+/// The start of `text` whose characters all pass `belongs`.
+fn leading(text: &str, belongs: impl Fn(char) -> bool) -> &str {
+    &text[..text.find(|c: char| !belongs(c)).unwrap_or(text.len())]
+}
+
+/// RFC 4648 Base32 without padding.
+const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn base32_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in bytes {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(BASE32[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(BASE32[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn base32_decode(text: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 5 / 8);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => return Err(CryptoError::Malformed("base32")),
+        };
+        acc = (acc << 5) | u32::from(value);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    // Left over from the last byte: less than a character, and all zero.
+    if bits >= 5 || acc & ((1 << bits) - 1) != 0 {
+        return Err(CryptoError::Malformed("base32"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -259,5 +341,69 @@ mod tests {
         // Valid base45, not a protobuf card.
         let junk = format!("MESH1:{}", base45::encode([0xffu8; 10]));
         assert!(decode_qr(&junk).is_err());
+    }
+
+    #[test]
+    fn text_round_trip_is_letters_and_digits() {
+        let ik = IdentityKey::generate();
+        let card = card_for(&ik);
+        let signed = sign_card(&ik, &card).unwrap();
+        let code = encode_text(&signed);
+        let body = code.strip_prefix("MESH1-").unwrap();
+        assert!(body.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)));
+        assert!(code.len() < 850, "code too long: {}", code.len());
+        assert_eq!(decode_text(&code).unwrap(), (signed, card));
+    }
+
+    #[test]
+    fn a_code_is_found_in_a_message() {
+        let ik = IdentityKey::generate();
+        let card = card_for(&ik);
+        let signed = sign_card(&ik, &card).unwrap();
+        let (text, qr) = (encode_text(&signed), encode_qr(&signed));
+        for message in [
+            format!("Add me on Mesh.\n\n1. Paste this whole message.\n\n{text}"),
+            format!("  {text}\r\n\r\nSent from my phone"),
+            format!("[29/12, 10:04] Alice: {text} see you!"),
+            format!("\u{201c}{text}\u{201d}."),
+            // The longer kind, as older versions share it.
+            qr.clone(),
+            format!("My code:\n{qr}\nSee you"),
+            format!("here you go: {qr}\u{a0}"),
+        ] {
+            assert_eq!(decode_text(&message).unwrap().1, card, "{message}");
+        }
+    }
+
+    #[test]
+    fn text_parse_errors() {
+        let ik = IdentityKey::generate();
+        let code = encode_text(&sign_card(&ik, &card_for(&ik)).unwrap());
+        for bad in ["", "hello", "MESH1", "MESH1-", "MESH1:", "MESHNODE1:/ip4/1.2.3.4", "MESH1-ABC189", "MESH1-\u{e9}"] {
+            assert!(decode_text(bad).is_err(), "{bad} accepted");
+        }
+        // Copied only in part, or cut in two.
+        for n in 1..code.len() {
+            assert!(decode_text(&code[..n]).is_err(), "first {n} characters accepted");
+        }
+        let (a, b) = code.split_at(200);
+        assert!(decode_text(&format!("{a}\n{b}")).is_err());
+        let long = format!("MESH1-{}", "A".repeat(MAX_TEXT_LEN + 1));
+        assert!(matches!(decode_text(&long), Err(CryptoError::TooLarge)));
+    }
+
+    /// RFC 4648 §10, without the padding.
+    #[test]
+    fn base32_vectors() {
+        for (plain, coded) in [
+            ("", ""), ("f", "MY"), ("fo", "MZXQ"), ("foo", "MZXW6"), ("foob", "MZXW6YQ"), ("fooba", "MZXW6YTB"),
+            ("foobar", "MZXW6YTBOI"),
+        ] {
+            assert_eq!(base32_encode(plain.as_bytes()), coded);
+            assert_eq!(base32_decode(coded).unwrap(), plain.as_bytes());
+        }
+        for bad in ["A", "MZ", "MZXW6Y", "my", "M1"] {
+            assert!(base32_decode(bad).is_err(), "{bad} accepted");
+        }
     }
 }
