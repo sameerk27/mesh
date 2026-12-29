@@ -37,6 +37,9 @@ pub mod card_features {
     /// The app understands what comes after a message (§5.6): reactions,
     /// edits, deleting for everyone, timers; and captions and photos.
     pub const CHANGES: u32 = 2;
+    /// The app knows groups without a node (§5.5.7): it takes a group card
+    /// that names no mailbox, and passes envelopes on for other members.
+    pub const PASS_ON: u32 = 4;
 }
 
 /// `MailboxResponse.features` bits a node announces on Register.

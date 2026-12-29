@@ -17,6 +17,7 @@ pub mod fake;
 mod groups;
 mod media;
 mod outbox;
+mod pass_on;
 mod transfer;
 mod transport;
 mod wire;
@@ -27,7 +28,7 @@ pub use crate::changes::{CHANGE_WINDOW_MS, MAX_PHOTO, MAX_TIMER_S};
 pub use crate::core::{AllowEntry, Config, Inbound, MailboxAccount, MeshCore, OfferedNode};
 pub use error::{CoreError, Result};
 pub use event::{Event, MediaStatus, MessageBody, MessageView, ReactionView};
-pub use groups::{GroupMemberView, GroupView};
+pub use groups::{GroupMemberView, GroupView, Reach};
 pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta, clean_file_name};
 pub use mesh_proto::GroupRole;
 pub use mesh_store::{

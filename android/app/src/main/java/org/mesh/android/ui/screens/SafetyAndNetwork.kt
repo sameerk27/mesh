@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -64,7 +63,6 @@ import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NodeRole
 import org.mesh.android.core.NetKind
-import org.mesh.android.core.canHoldMail
 import org.mesh.android.core.connected
 import org.mesh.android.core.letsIn
 import org.mesh.android.core.userMessage
@@ -75,7 +73,6 @@ import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.SecondaryButton
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
-import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.HelperState
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.NodeKind
@@ -295,60 +292,11 @@ fun NetworkScreen(repo: MeshRepository, nav: NavHostController) {
             Text(if (advanced) "Hide advanced" else "Advanced: use a node", color = Mesh.TealDark)
         }
         if (advanced) {
-            NodeIntro("A node is optional. It holds your messages while your phone is off, and groups need one. It only ever sees scrambled data.")
+            NodeIntro("A node is optional. It holds your messages while your phone is off. It only ever sees scrambled data.")
             AddNode(repo, nav)
         }
         AutoDownloadRules(repo)
     }
-}
-
-/**
- * Where a group that needs a node leads: contacts who offer theirs, which
- * takes no setting up, then the ways the Network screen has under Advanced.
- */
-@Composable
-fun UseNodeScreen(repo: MeshRepository, nav: NavHostController) {
-    val ready by rememberLoad(repo) { nodes().canHoldMail() }
-    val offering by rememberLoad(repo) {
-        contacts().filter { c -> c.status == ContactStatus.ACCEPTED && offeredNodes(c.id).isNotEmpty() }
-    }
-    Column(
-        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()
-            .verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-    ) {
-        Row(Modifier.padding(start = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            BackButton("Back") { nav.popBackStack() }
-            Text("Find a node", style = MaterialTheme.typography.headlineSmall)
-        }
-        if (ready?.getOrNull() == true) {
-            Notice(Mesh.TealTint, Mesh.TealDark, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text("This phone uses a node now, so you can start and join groups.", fontSize = 14.sp, lineHeight = 20.sp)
-            }
-        }
-        NodeIntro("A node holds your messages until your phone fetches them. It only ever sees scrambled data.")
-        val friends = offering?.getOrNull()
-        SectionLabel("FROM A CONTACT")
-        if (friends != null && friends.isEmpty()) {
-            NodeIntro("The easiest way is a friend's node. None of your contacts offers one yet; when one does, they appear here.")
-        } else if (friends != null) {
-            Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Mesh.Surface).border(1.dp, Mesh.Line, RoundedCornerShape(16.dp))) {
-                friends.forEachIndexed { i, c ->
-                    if (i > 0) HorizontalDivider(color = Mesh.LineSoft)
-                    NodeOption(c.displayName, "Can hold messages for you.", action = "Open" to { nav.navigate(Routes.contact(c.id)) })
-                }
-            }
-        }
-        SectionLabel("BY ITS CODE")
-        AddNode(repo, nav)
-    }
-}
-
-@Composable
-private fun SectionLabel(text: String) {
-    Text(
-        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Mesh.Muted, letterSpacing = 0.6.sp,
-        modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 8.dp),
-    )
 }
 
 @Composable

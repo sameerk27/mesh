@@ -14,7 +14,7 @@ pub enum CoreError {
     ContactBlocked,
     #[error("that is your own card")]
     OwnCard,
-    #[error("add a community node first; contacts have no way to reach this phone yet")]
+    #[error("this phone has no address yet; contacts have no way to reach it")]
     NoMailboxNode,
     #[error("display name is longer than 64 bytes")]
     NameTooLong,
@@ -34,6 +34,8 @@ pub enum CoreError {
     NotGroupAdmin,
     #[error("this contact's app does not support groups")]
     NoGroupSupport,
+    #[error("someone in this group has to update Mesh first; their version needs everyone to use a node")]
+    GroupNeedsUpdate,
     #[error("a group has at most {} members", mesh_proto::MAX_GROUP_MEMBERS)]
     GroupFull,
     #[error("group name is longer than 64 bytes")]

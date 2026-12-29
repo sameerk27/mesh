@@ -69,6 +69,7 @@ message Payload {
     Edit            edit = 26;
     Delete          delete = 27;
     ChatTimer       timer = 28;
+    GroupForward    group_forward = 29;  // §5.5.7, pairwise Olm
   }
   bytes padding = 99;                 // fills to a size bucket
 }
@@ -467,6 +468,23 @@ message GroupSnapshot {
 
 message GroupInvite {
   GroupSnapshot state = 1;
+  repeated GroupAdder adders = 2;     // of the members in `state` (§5.5.7)
+}
+
+// Who added a member. Those two are contacts, so whoever can't reach the
+// member can ask the other one to pass messages on.
+message GroupAdder {
+  bytes identity_key = 1;
+  bytes added_by = 2;
+}
+
+// An envelope for a member whom the sender can't reach (§5.5.7). The
+// recipient passes it on; only the member can open it.
+message GroupForward {
+  bytes  group_id = 1;
+  bytes  to = 2;                      // the member's IK
+  bytes  envelope = 3;                // serialized Envelope, sealed for them
+  uint32 hops = 4;                    // how many more members may take it on
 }
 
 message GroupJoin {
@@ -522,4 +540,5 @@ message GroupSync {
   uint64 have_epoch = 2;
   repeated GroupCommit commits = 3;
   GroupSnapshot snapshot = 4;
+  repeated GroupAdder adders = 5;     // of the members in `snapshot`
 }

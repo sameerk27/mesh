@@ -2,7 +2,7 @@
 
 use mesh_core::{
     ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaMeta, MediaStatus,
-    MessageBody, MessageId, MessageView, Path, TransferState,
+    MessageBody, MessageId, MessageView, Path, Reach, TransferState,
 };
 use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
 
@@ -11,7 +11,8 @@ use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
 pub enum MeshError {
     #[error("{msg}")]
     NoIdentity { msg: String },
-    /// A contact card needs at least one community node (mailbox).
+    /// Nobody could reach this phone yet: it has neither a node nor an onion
+    /// address of its own, which it gets the first time it goes online.
     #[error("{msg}")]
     NoNode { msg: String },
     #[error("{msg}")]
@@ -60,6 +61,7 @@ impl From<CoreError> for MeshError {
             | CoreError::NotInGroup
             | CoreError::NotGroupAdmin
             | CoreError::NoGroupSupport
+            | CoreError::GroupNeedsUpdate
             | CoreError::GroupFull
             | CoreError::GroupNameTooLong
             | CoreError::GroupEmpty
@@ -465,6 +467,14 @@ pub struct GroupMemberItem {
     /// An accepted contact; otherwise show "not a contact" (unless `is_me`).
     pub is_contact: bool,
     pub is_me: bool,
+    /// Who passes our messages on to them, as our phones can't reach each
+    /// other (§5.5.7).
+    #[uniffi(default = None)]
+    pub through: Option<String>,
+    /// They don't get our messages: nobody in the group can pass them on.
+    /// That ends once one of us has the other as a contact.
+    #[uniffi(default = false)]
+    pub cut_off: bool,
 }
 
 impl From<&GroupMemberView> for GroupMemberItem {
@@ -477,6 +487,11 @@ impl From<&GroupMemberView> for GroupMemberItem {
             role: m.role.into(),
             is_contact: m.is_contact,
             is_me: m.is_me,
+            through: match &m.reach {
+                Reach::Through(name) => Some(name.clone()),
+                Reach::Direct | Reach::Nobody => None,
+            },
+            cut_off: m.reach == Reach::Nobody,
         }
     }
 }

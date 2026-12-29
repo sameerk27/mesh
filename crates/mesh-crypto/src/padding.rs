@@ -1,14 +1,15 @@
 //! Payload padding buckets, PROTOCOL.md §5.3.
 //!
 //! The serialized `Payload` is padded (via its `padding` field) to exactly
-//! 256 B, 1 KiB, 4 KiB or 16 KiB, and above that to 64 KiB, the maximum.
-
+//! 256 B, 1 KiB, 4 KiB or 16 KiB, and above that to 64 KiB, the maximum. Only
+//! an envelope to pass on in a group (§5.5.7) may take 128 KiB, as the one
+//! inside may be a full 64 KiB already.
 //!
 //! The padding field is appended by hand with its length as a fixed 3-byte
 //! (overlong) varint, which protobuf decoders accept. With a minimal varint
 //! some sizes have no exact fit (the prefix grows from 1→2 or 2→3 bytes).
 
-use mesh_proto::{Message, Payload};
+use mesh_proto::{Message, Payload, payload::Body};
 
 use crate::{CryptoError, Result};
 
@@ -16,11 +17,17 @@ use crate::{CryptoError, Result};
 pub const BUCKETS: [usize; 5] = [256, 1024, 4096, 16 * 1024, 64 * 1024];
 /// Largest serialized `Payload`; bigger content goes in a media manifest.
 pub const MAX_PAYLOAD: usize = 64 * 1024;
+/// The same for a `GroupForward`.
+const MAX_FORWARD: usize = 128 * 1024;
 
 /// Field 99, wire type 2: varint(99 << 3 | 2) = varint(794).
 const PADDING_TAG: [u8; 2] = [0x9A, 0x06];
 /// Tag (2) + fixed 3-byte length varint.
 const PADDING_OVERHEAD: usize = 5;
+
+fn is_forward(p: &Payload) -> bool {
+    matches!(p.body, Some(Body::GroupForward(_)))
+}
 
 /// Serialize `payload` padded to the smallest bucket that fits.
 pub fn pad_payload(mut payload: Payload) -> Result<Vec<u8>> {
@@ -28,6 +35,7 @@ pub fn pad_payload(mut payload: Payload) -> Result<Vec<u8>> {
     let base = payload.encoded_len();
     let bucket = BUCKETS
         .into_iter()
+        .chain(is_forward(&payload).then_some(MAX_FORWARD))
         .find(|&b| base + PADDING_OVERHEAD <= b)
         .ok_or(CryptoError::TooLarge)?;
     let n = bucket - base - PADDING_OVERHEAD; // < 2^21, fits 3 varint bytes
@@ -41,10 +49,14 @@ pub fn pad_payload(mut payload: Payload) -> Result<Vec<u8>> {
 
 /// Decode a padded payload. Enforces the size limit; padding is stripped.
 pub fn unpad_payload(bytes: &[u8]) -> Result<Payload> {
-    if bytes.len() > MAX_PAYLOAD {
+    if bytes.len() > MAX_FORWARD {
         return Err(CryptoError::TooLarge);
     }
-    let mut payload = Payload::decode(bytes)?;
+    let decoded = Payload::decode(bytes);
+    if bytes.len() > MAX_PAYLOAD && !decoded.as_ref().is_ok_and(is_forward) {
+        return Err(CryptoError::TooLarge);
+    }
+    let mut payload = decoded?;
     payload.padding = Vec::new();
     Ok(payload)
 }
@@ -52,7 +64,7 @@ pub fn unpad_payload(bytes: &[u8]) -> Result<Payload> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_proto::{Text, payload::Body};
+    use mesh_proto::{GroupForward, Text};
 
     fn text(len: usize) -> Payload {
         Payload {
@@ -102,5 +114,28 @@ mod tests {
         assert!(matches!(pad_payload(text(MAX_PAYLOAD)), Err(CryptoError::TooLarge)));
         assert!(matches!(unpad_payload(&vec![0; MAX_PAYLOAD + 1]), Err(CryptoError::TooLarge)));
         assert!(unpad_payload(&[0xff; 8]).is_err());
+    }
+
+    /// §5.5.7: the largest envelope anyone makes still fits when a member
+    /// passes it on, and nothing else gets that much room.
+    #[test]
+    fn an_envelope_to_pass_on_may_be_larger() {
+        let forward = |len: usize| Payload {
+            body: Some(Body::GroupForward(GroupForward {
+                group_id: vec![1; 16],
+                to: vec![2; 32],
+                envelope: vec![3; len],
+                hops: 3,
+            })),
+            ..text(0)
+        };
+        let small = pad_payload(forward(600)).unwrap();
+        assert_eq!(small.len(), 1024);
+        let large = pad_payload(forward(MAX_PAYLOAD + 1000)).unwrap();
+        assert_eq!(large.len(), MAX_FORWARD);
+        assert_eq!(unpad_payload(&large).unwrap(), forward(MAX_PAYLOAD + 1000));
+        assert!(matches!(pad_payload(forward(MAX_FORWARD)), Err(CryptoError::TooLarge)));
+        assert!(matches!(unpad_payload(&vec![0; MAX_FORWARD + 1]), Err(CryptoError::TooLarge)));
+        assert!(matches!(unpad_payload(&text(MAX_PAYLOAD + 1).encode_to_vec()), Err(CryptoError::TooLarge)));
     }
 }

@@ -245,13 +245,41 @@ pub struct OutboxRow {
     pub next_attempt_ms: u64,
     pub created_ms: u64,
     pub last_error: Option<String>,
-    /// Deposited at an intermittent mailbox only; retried directly (§7.6.6).
+    /// It also waits at an intermittent mailbox (§7.6.6), so we only try them
+    /// directly. It holds up nothing behind it.
     pub held: bool,
+    /// A member who passes it on has a copy, or is about to get one
+    /// ([`crate::Db::push_copy`]). It holds up nothing behind it either.
+    pub copied: bool,
     /// Group traffic: deposit in the member's inbox for this group (§5.5.7).
     pub group: Option<GroupRef>,
     /// Our card, which has changed since: the new one goes out once this one
     /// has left ([`crate::Db::card_changed`]).
     pub outdated: bool,
+    /// A copy that `contact_id` passes on; it is for this member (§5.5.7).
+    pub member: Option<ContactId>,
+    /// We pass this on; this contact gave it to us.
+    pub passed_from: Option<ContactId>,
+    /// The entry this is a copy of ([`crate::Db::push_copy`]).
+    pub copy_of: Option<i64>,
+    /// When we pass this on: how many others may still do so after us.
+    pub hops: u32,
+}
+
+impl OutboxRow {
+    /// Whom it is for in the end: not always who gets it next.
+    pub fn recipient(&self) -> ContactId {
+        self.member.unwrap_or(self.contact_id)
+    }
+}
+
+/// What waits for one member of a group, from us or from one contact who
+/// asked us to pass it on (§5.5.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupLine {
+    pub member: ContactId,
+    pub group: GroupRef,
+    pub passed_from: Option<ContactId>,
 }
 
 /// Our account on one mailbox node (§7.3).

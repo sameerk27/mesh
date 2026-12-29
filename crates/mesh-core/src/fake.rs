@@ -45,6 +45,8 @@ struct Peer {
     /// Asked before a send counts as delivered, instead of using `inbox`.
     device: Option<Device>,
     online: bool,
+    /// Its onion address: without that in the route, no send gets through.
+    address: Option<String>,
     has_mailbox: bool,
     /// The mailbox is a helper phone (§7.6.6).
     intermittent: bool,
@@ -112,6 +114,7 @@ impl FakeNet {
             inbox: tx,
             device: None,
             online: true,
+            address: None,
             has_mailbox,
             intermittent: false,
             mailbox: Vec::new(),
@@ -137,6 +140,22 @@ impl FakeNet {
     pub fn set_device(&self, identity_key: &[u8; 32], device: impl Fn(&[u8]) -> MsgAck + Send + Sync + 'static) {
         if let Some(peer) = self.lock().peers.get_mut(identity_key) {
             peer.device = Some(Arc::new(device));
+        }
+    }
+
+    /// Make a peer a phone without a node: only who knows its onion address
+    /// reaches it. Contacts do, from its card.
+    pub fn set_address(&self, identity_key: &[u8; 32], address: &str) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.address = Some(address.to_owned());
+        }
+    }
+
+    /// Give a peer a mailbox, or take it away. With [`Self::set_address`], it
+    /// also takes what comes from those who don't know the address.
+    pub fn set_mailbox(&self, identity_key: &[u8; 32], has_mailbox: bool) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.has_mailbox = has_mailbox;
         }
     }
 
@@ -231,6 +250,16 @@ impl Transport for FakeTransport {
             let Some(peer) = n.peers.get_mut(&route.identity_key) else {
                 return Err(TransportError::Unreachable("unknown peer".into()));
             };
+            if peer.address.as_ref().is_some_and(|a| !route.device_addrs.contains(a)) {
+                if peer.has_mailbox && !route.direct_only && !route.mailboxes.is_empty() {
+                    n.stats.mailbox += 1;
+                    if !peer.online || peer.inbox.send(envelope.clone()).is_err() {
+                        peer.mailbox.push(envelope);
+                    }
+                    return Ok(Delivery::Mailbox);
+                }
+                return Err(TransportError::Unreachable("no way to this peer".into()));
+            }
             if peer.capture {
                 peer.captured.push(envelope.clone());
             }
