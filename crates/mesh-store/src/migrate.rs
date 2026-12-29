@@ -378,12 +378,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "#,
     // v12: group members pass envelopes on for each other (§5.5.7).
     r#"
-    -- Set when contact_id passes this on: the member it is for.
+    -- Set on a copy that contact_id passes on: the member it is for.
     ALTER TABLE outbox ADD COLUMN member INTEGER REFERENCES contacts(id) ON DELETE CASCADE;
     -- Set when we pass this on: who gave it to us.
     ALTER TABLE outbox ADD COLUMN passed_from INTEGER REFERENCES contacts(id) ON DELETE CASCADE;
-    -- The seq of the entry this is a copy of; that one has held = 2.
+    -- Set on a copy: the seq of its original, the entry for the member. That
+    -- one has held = 2 while the copy waits, 3 once somebody has taken it.
     ALTER TABLE outbox ADD COLUMN copy_of INTEGER;
+    -- When we pass this on: how many others may still do so after us.
+    ALTER TABLE outbox ADD COLUMN hops INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX outbox_lines ON outbox(contact_id, held, member, passed_from, group_ref);
+    CREATE INDEX outbox_copies ON outbox(copy_of) WHERE copy_of IS NOT NULL;
+    -- 1 when their phone couldn't be reached the last few times.
+    ALTER TABLE contacts ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
 
     -- Who added each member. Stays when they leave: whoever they were added
     -- by still reaches them with the news.

@@ -5,14 +5,17 @@
 //! the outbox row commit together. Each contact's queue is FIFO and only its
 //! head is in flight, which keeps envelopes in ratchet order (vodozemac only
 //! keeps 40 skipped message keys). Contacts are served in parallel. What we
-//! pass on for a group's members (§5.5.7) queues apart from what is our own.
+//! pass on for a group's members (§5.5.7) queues apart from what is our own,
+//! and before each round, members we don't get through to get their share of
+//! copies with somebody in between ([`pass_on::hand_out`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mesh_store::{ContactId, ContactState, DeliveryStatus, OutboxRow, TransferState};
+use mesh_proto::{MediaManifest, Message};
+use mesh_store::{ContactId, ContactState, Db, DeliveryStatus, MessageId, OutboxRow, TransferState};
 use tokio::task::JoinSet;
 
 use crate::core::{Inner, State, now_ms, send_new_card};
@@ -41,6 +44,7 @@ pub(crate) async fn run(inner: Arc<Inner>) {
         inner.housekeeping();
         let now = now_ms();
         let mut next_due = inner.expire();
+        inner.hand_out(&in_flight, now);
         for mut head in inner.outbox_heads() {
             if in_flight.contains(&head.contact_id) {
                 continue;
@@ -107,11 +111,21 @@ pub(crate) async fn run(inner: Arc<Inner>) {
 }
 
 impl Inner {
+    /// [`pass_on::hand_out`], in a transaction of its own.
+    pub(crate) fn hand_out(&self, busy: &HashSet<ContactId>, now: u64) {
+        let mut st = self.lock();
+        let State { store, me, .. } = &mut *st;
+        let Some(me) = me.as_mut() else { return };
+        if let Err(e) = store.write(|db| pass_on::hand_out(db, me, busy, now)) {
+            tracing::warn!(error = %e, "could not hand out copies for group members");
+        }
+    }
+
     /// Apply a transport result to the outbox and the message status. `cap`
     /// is the longest to wait before the next try, `sealed_on` the session
     /// that [`Self::seal_again`] used, if it was needed. With `no_mailbox` only
     /// their phone could have taken it.
-    fn on_send_result(
+    pub(crate) fn on_send_result(
         &self,
         row: &OutboxRow,
         sealed_on: Option<&str>,
@@ -122,12 +136,17 @@ impl Inner {
         let now = now_ms();
         let too_old = Duration::from_millis(now.saturating_sub(row.created_ms)) >= self.config.max_age;
         // A media manifest that didn't go over a direct connection: the
-        // recipient may not reach us for the chunks, so copy them to their
-        // mailbox chunk store too (§8.3 step 2). Not for a mailbox of whoever
-        // passes it on.
+        // recipient may not reach us for the chunks, so copy them to the
+        // mailboxes it names too (§8.3 step 2). Nor does a member get them
+        // from us whom somebody else passes it on to.
         let needs_upload = !row.held
-            && row.member.is_none()
-            && matches!(result, Ok(Delivery::Mailbox | Delivery::IntermittentMailbox | Delivery::Relayed));
+            && match result {
+                Ok(Delivery::Mailbox | Delivery::IntermittentMailbox | Delivery::Relayed) => true,
+                Ok(Delivery::Direct) => row.member.is_some(),
+                _ => false,
+            };
+        let got_through = matches!(result, Ok(d) if d != Delivery::Unreadable);
+        let unreachable = matches!(result, Err(TransportError::Unreachable(_)));
         // Hold the lock until the status event is out, so it is ordered
         // with every other change (a receipt's `Delivered` can't overtake
         // our `Sent`).
@@ -167,31 +186,20 @@ impl Inner {
                 }
             }
         };
-        let State { store, me, groups } = &mut *st;
-        // Our own group traffic, straight to the member it is for.
-        let to_member = row.group.is_some() && row.member.is_none() && row.passed_from.is_none();
-        if to_member && matches!(outcome, Outcome::Done(DeliveryStatus::Sent)) {
-            groups.missed.remove(&row.contact_id);
-        }
-        // Not at once: a phone often is back after one try.
-        let try_others = to_member
-            && !row.held
-            && no_mailbox
-            && matches!(outcome, Outcome::Retry(..))
-            && (row.attempts > 0 || groups.missed.contains(&row.contact_id));
-        let mut copied = false;
+        let State { store, me, .. } = &mut *st;
         let changed = store.write(|db| {
+            // Whether others have to pass on what is for them (§5.5.7). Not
+            // after one failure: a phone often is back by the next try.
+            if got_through {
+                db.set_missed(row.contact_id, false)?;
+            } else if unreachable && no_mailbox && row.attempts > 0 {
+                db.set_missed(row.contact_id, true)?;
+            }
             // Not from `row`: it may have changed while this was on its way.
             let new_card = db.outbox_entry(row.seq)?.is_some_and(|e| e.outdated);
             match &outcome {
                 Outcome::Retry(at, e) => {
                     db.outbox_retry_later(row.seq, *at, e)?;
-                    if try_others && let Some(me) = me.as_mut() {
-                        match db.savepoint(|db| pass_on::try_others(db, me, row)) {
-                            Ok(done) => copied = done,
-                            Err(e) => tracing::info!(error = %e, "could not give a copy to another member"),
-                        }
-                    }
                     return Ok(None);
                 }
                 Outcome::Held(at) => db.outbox_hold(row.seq, *at)?,
@@ -209,12 +217,41 @@ impl Inner {
             {
                 tracing::info!(error = %e, contact = c.id, "could not queue our new card");
             }
-            if let Some(original) = row.copy_of {
+            if let Some(original) = row.copy_of
+                && let Some(entry) = db.outbox_entry(original)?
+            {
                 match &outcome {
-                    Outcome::Fail(_) if db.outbox_copy_lost(original)? => return Ok(None), // still being tried
+                    // A contact may be back before the message gets to them
+                    // this way, or never get it this way: whoever has it may
+                    // drop it. So we keep trying until their receipt comes.
+                    // Keys, commits and receipts we don't: what is lost of
+                    // those they ask for again.
+                    Outcome::Done(_) if entry.passed_from.is_none() && entry.message_id.is_some() && is_contact(db, row)? => {
+                        db.outbox_copy_taken(original)?;
+                    }
                     Outcome::Done(_) => {
                         db.outbox_remove(original)?;
                     }
+                    Outcome::Fail(_) if too_old => {
+                        db.outbox_remove(original)?;
+                    }
+                    Outcome::Fail(e) => {
+                        tracing::info!(error = %e, "a member in between didn't take a copy");
+                        // Somebody else first, the next time.
+                        db.set_missed(row.contact_id, true)?;
+                        let delay = backoff(entry.attempts + 1, self.config.retry_base, cap);
+                        db.outbox_copy_lost(original, now + delay.as_millis() as u64)?;
+                        return Ok(None);
+                    }
+                    Outcome::Held(_) | Outcome::Retry(..) => {}
+                }
+            } else if row.group.is_some() && row.member.is_none() {
+                match &outcome {
+                    Outcome::Done(_) => {
+                        db.outbox_drop_copies(row.seq)?;
+                    }
+                    // Somebody may still take the copy.
+                    Outcome::Fail(_) if db.outbox_has_copy(row.seq)? => return Ok(None),
                     _ => {}
                 }
             }
@@ -232,6 +269,7 @@ impl Inner {
                 && let Some(m) = db.media(id)?
                 && m.outgoing
                 && m.upload == TransferState::Idle
+                && names_mailboxes(db, id)?
             {
                 db.set_upload(id, TransferState::Pending)?;
             }
@@ -246,14 +284,23 @@ impl Inner {
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "outbox store operation failed"),
         }
-        if copied {
-            groups.missed.insert(row.contact_id);
-        }
         drop(st);
         if needs_upload {
             self.media_wake.notify_one();
         }
     }
+}
+
+/// Whether the member that `copy` is for is a contact of ours.
+fn is_contact(db: &Db<'_>, copy: &OutboxRow) -> crate::Result<bool> {
+    Ok(db.contact(copy.recipient())?.is_some_and(|c| c.state == ContactState::Accepted))
+}
+
+/// Whether the manifest in message `id` names a mailbox that can hold the
+/// chunks. Without a node there is none to copy them to.
+fn names_mailboxes(db: &Db<'_>, id: &MessageId) -> crate::Result<bool> {
+    let Some(m) = db.message(id)? else { return Ok(false) };
+    Ok(MediaManifest::decode(m.body.as_slice()).is_ok_and(|m| !m.sources.is_empty()))
 }
 
 enum Outcome {

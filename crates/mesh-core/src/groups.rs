@@ -18,7 +18,7 @@
 //! Everything here runs inside one store transaction under the core mutex
 //! (a [`Cx`]); nothing awaits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use mesh_crypto::{
     MAX_GROUP_NAME, MegolmInbound, MegolmOutbound, MessageType, commit_hash, group_id_of, new_group_id,
@@ -141,9 +141,6 @@ pub(crate) struct GroupMemory {
     reissue: Vec<(GroupRef, Vec<GroupChange>)>,
     /// A roster changed since the held items were last tried.
     pub(crate) roster_changed: bool,
-    /// Members whose phone we couldn't get through to lately, so that others
-    /// pass our messages on ([`pass_on::try_others`]).
-    pub(crate) missed: HashSet<ContactId>,
 }
 
 // ───────────── the rules (pure) ─────────────
@@ -372,6 +369,22 @@ fn check_versions(cards: impl IntoIterator<Item = ContactCard>) -> Result<()> {
         old |= !pass_on::knows_how(&card);
     }
     if without && old { Err(CoreError::GroupNeedsUpdate) } else { Ok(()) }
+}
+
+/// Whether they are in the group, or were in one of the states we keep: who
+/// was just removed is still to hear about it.
+pub(crate) fn was_member(db: &Db<'_>, g: &GroupRow, ik: &[u8; 32]) -> Result<bool> {
+    if db.group_member(g.id, ik)?.is_some() {
+        return Ok(true);
+    }
+    for epoch in (g.epoch.saturating_sub(KEEP_STATES)..=g.epoch).rev() {
+        if let Some((_, snap)) = db.group_state_at(g.id, epoch)?
+            && find(&GroupSnapshot::decode(snap.as_slice())?, ik).is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn member_cards(s: &GroupSnapshot) -> Result<Vec<ContactCard>> {
@@ -818,9 +831,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             let ik = key32(&m.identity_key, "identity_key")?;
             if let Some(gone) = self.db.contact_by_identity(&ik)? {
                 // Nor do they pass anything on in this group.
-                for (id, status) in self.db.outbox_drop_forwards(gone.id, Some(g.id))? {
-                    self.events.push(Event::Status { id, contact: 0, status });
-                }
+                self.db.outbox_drop_forwards(gone.id, Some(g.id))?;
                 self.db.outbox_clear_group_member(g.id, gone.id)?;
             }
             self.db.delete_megolm_inbound_from(g.id, &ik)?;
@@ -886,28 +897,12 @@ impl<'a, 'c> Cx<'a, 'c> {
         if to == c.identity_key || to == self.my_ik() {
             return bad("nobody to pass this on to");
         }
-        if !self.was_member(&g, &c.identity_key)? || !self.was_member(&g, &to)? {
+        if !was_member(self.db, &g, &c.identity_key)? || !was_member(self.db, &g, &to)? {
             // The commit that added them may still be on its way.
             return self.hold_payload(c.id, Body::GroupForward(f));
         }
         let Some(member) = self.db.contact_by_identity(&to)? else { return Ok(()) };
-        pass_on::pass_on(self.db, self.me, g.id, c, &member, f)
-    }
-
-    /// Whether they are in the group, or were in one of the states we keep:
-    /// who was just removed is still to hear about it.
-    fn was_member(&self, g: &GroupRow, ik: &[u8; 32]) -> Result<bool> {
-        if self.db.group_member(g.id, ik)?.is_some() {
-            return Ok(true);
-        }
-        for epoch in (g.epoch.saturating_sub(KEEP_STATES)..=g.epoch).rev() {
-            if let Some((_, snap)) = self.db.group_state_at(g.id, epoch)?
-                && find(&GroupSnapshot::decode(snap.as_slice())?, ik).is_some()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        pass_on::pass_on(self.db, &self.my_ik(), g.id, c, &member, f, self.now)
     }
 
     /// Who added the members in `s`, for somebody who didn't see it happen.
@@ -982,7 +977,8 @@ impl<'a, 'c> Cx<'a, 'c> {
                 invited_by: Some(c.id),
                 created_at: self.now / 1000,
             })?,
-            Some(g) if matches!(g.state, GroupState::Joined | GroupState::Joining) => return Ok(()),
+            Some(g) if g.state == GroupState::Joined => return Ok(()),
+            Some(g) if g.state == GroupState::Joining => return self.join_again(&g, c, &s, inv.adders),
             Some(g) => {
                 // Invited again after leaving or declining: history stays.
                 self.db.set_group_state(g.id, GroupState::Invited)?;
@@ -998,6 +994,33 @@ impl<'a, 'c> Cx<'a, 'c> {
         self.db.trim_group_states(g, s.epoch, s.epoch)?;
         self.events.push(Event::GroupInvite { group: g, name: s.name, invited_by: c.id });
         Ok(())
+    }
+
+    /// Invited once more, although the user has accepted: our answer never got
+    /// there, or whoever invited us couldn't add us then. So answer again.
+    fn join_again(&mut self, g: &GroupRow, c: &ContactRow, s: &GroupSnapshot, adders: Vec<GroupAdder>) -> Result<()> {
+        // The user said yes to these, not to somebody who claims to be one.
+        let (_, cur) = self.current(g.id)?;
+        if g.invited_by != Some(c.id) && !is_admin(&cur, &c.identity_key) {
+            return Ok(());
+        }
+        if s.epoch >= g.epoch {
+            self.install(g.id, s, false)?;
+            self.learn_adders(g.id, s, adders)?;
+            self.db.trim_group_states(g.id, s.epoch, s.epoch)?;
+        }
+        self.db.set_group_invited_by(g.id, c.id)?;
+        self.changed(g.id);
+        let card = self.me.current_group_card(self.db, g.id, &g.group_id)?;
+        self.accept(g.id, c, card)
+    }
+
+    /// Tell `c`, who invited us, that we join, with our card for the group.
+    fn accept(&mut self, g: GroupRef, c: &ContactRow, card: SignedGroupCard) -> Result<()> {
+        let (row, cur) = self.current(g)?;
+        check_versions(member_cards(&cur)?.into_iter().chain([ContactCard::decode(card.card.as_slice())?]))?;
+        let j = GroupJoin { group_id: row.group_id.to_vec(), accept: true, card: Some(card), invite_epoch: row.epoch };
+        self.send(c, Some(g), Body::GroupJoin(j))
     }
 
     /// §5.5.4 steps 4–5: an invitee answered us; add them if they accept.
@@ -1022,6 +1045,17 @@ impl<'a, 'c> Cx<'a, 'c> {
         let cc = verify_group_card(&card, &g.group_id)?;
         if cc.identity_key != c.identity_key {
             return bad("join card is someone else's");
+        }
+        // Somebody may have joined since we invited them.
+        if check_versions(member_cards(&cur)?.into_iter().chain([cc])).is_err() {
+            let text = format!(
+                "{} couldn't join: a group with people who use no node needs an up-to-date Mesh on every phone. \
+                 Once everyone has it, invite them again",
+                c.display_name
+            );
+            self.line(g.id, text)?;
+            self.changed(g.id);
+            return Ok(());
         }
         let add = GroupMember { identity_key: c.identity_key.to_vec(), role: MEMBER, card: Some(card), joined_epoch: 0 };
         self.commit(g.id, vec![change(Change::Add(add))])
@@ -1532,7 +1566,7 @@ impl<'a, 'c> Cx<'a, 'c> {
         let mut recipients = Vec::with_capacity(targets.len());
         for (c, card, _) in targets {
             let env = seal_envelope(&card.olm_curve25519, &me, MessageType::Group, gct)?.encode_to_vec();
-            pass_on::queue(self.db, self.me, g, c, id, env)?;
+            self.db.push_outbox_to(c.id, Some(g), id, &env, now_ms())?;
             recipients.push(c.id);
         }
         Ok(recipients)
@@ -1632,16 +1666,13 @@ impl<'a, 'c> Cx<'a, 'c> {
         }
         let inviter = inviter.ok_or(CoreError::NoSuchContact)?;
         check_direct(&inviter)?;
-        let card = if accept {
+        if accept {
             let card = self.me.make_group_card(self.db, g, &row.group_id)?;
-            let (_, cur) = self.current(g)?;
-            check_versions(member_cards(&cur)?.into_iter().chain([ContactCard::decode(card.card.as_slice())?]))?;
-            Some(card)
+            self.accept(g, &inviter, card)?;
         } else {
-            None
-        };
-        let j = GroupJoin { group_id: row.group_id.to_vec(), accept, card, invite_epoch: row.epoch };
-        self.send(&inviter, Some(g), Body::GroupJoin(j))?;
+            let j = GroupJoin { group_id: row.group_id.to_vec(), accept, card: None, invite_epoch: row.epoch };
+            self.send(&inviter, Some(g), Body::GroupJoin(j))?;
+        }
         self.db.set_group_state(g, if accept { GroupState::Joining } else { GroupState::Declined })?;
         self.changed(g);
         Ok(())

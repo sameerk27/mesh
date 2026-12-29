@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mesh_core::fake::{FakeNet, Faults};
 use mesh_core::*;
-use mesh_proto::Message;
+use mesh_proto::{Message, MsgAck};
 use tokio::task::JoinHandle;
 
 const NODE: &str = "/dns4/node.example/udp/4001/quic-v1/p2p/12D3KooWExample";
@@ -956,6 +957,163 @@ async fn another_member_helps_when_a_contact_is_out_of_reach() {
     texts.sort();
     assert_eq!(texts, ["before", "four", "one", "three", "two"], "each once");
     for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// Something private waits for Carol, who will never get it: she deleted Bob.
+/// It holds up nothing that Bob writes to their group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_message_that_waits_holds_up_no_group() {
+    let net = FakeNet::new(0xF12, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let (gid, refs) = form_group(&a, &[&b, &c], "Both ways").await;
+    let (carol_at_bob, bob_at_carol) = pair(&b, &c);
+    until("quiet", 30, || settled(&net, &[&a, &b, &c], &gid, 3)).await;
+    c.core.remove_contact(bob_at_carol).unwrap();
+    c.move_to(&net, 'd');
+    until("Alice knows where Carol is", 30, || c.core.outbox_len().unwrap() == 0).await;
+
+    let private = b.core.send_text(carol_at_bob, "just for you", None).unwrap();
+    b.core.send_group_text(refs[1], "for all", None).unwrap();
+    until("Carol has it", 30, || c.texts(refs[2]) == ["for all"]).await;
+    assert_eq!(b.core.message(&private).unwrap().unwrap().status, DeliveryStatus::Queued);
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// Alice took a message for Carol, who is offline, and then went offline
+/// herself. Bob has Carol as a contact, so she gets it when she is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contact_still_gets_it_directly_when_the_one_in_between_is_gone() {
+    let net = FakeNet::new(0xF13, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let (gid, refs) = form_group(&a, &[&b, &c], "Off and on").await;
+    pair(&b, &c);
+    until("quiet", 30, || settled(&net, &[&a, &b, &c], &gid, 3)).await;
+
+    net.set_online(&c.ik, false);
+    let id = b.core.send_group_text(refs[1], "see you there", None).unwrap();
+    let status = |of: &Peer| {
+        let all = b.core.message_receipts(&id).unwrap();
+        all.into_iter().find(|(c, _)| b.core.contact(*c).unwrap().identity_key == of.ik).unwrap().1
+    };
+    until("Alice has a copy for Carol", 30, || status(&c) == DeliveryStatus::Mailbox).await;
+    net.set_online(&a.ik, false);
+    a.stop().await;
+    net.set_online(&c.ik, true);
+    until("Carol has it from Bob", 30, || c.texts(refs[2]) == ["see you there"]).await;
+    until("Bob knows", 30, || status(&c) == DeliveryStatus::Delivered).await;
+    for p in [b, c] {
+        p.stop().await;
+    }
+}
+
+/// Alice added everybody, so she is asked first to pass messages on. She is
+/// gone, but Dave is an admin too, and knows both others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_admin_passes_on_when_the_first_is_gone() {
+    let net = FakeNet::new(0xF14, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let d = Peer::without_node(&net, "Dave", 'd');
+    let all = [&a, &b, &c, &d];
+    let (gid, refs) = form_group(&a, &[&b, &c, &d], "Two admins").await;
+    pair(&d, &b);
+    pair(&d, &c);
+    a.core.set_group_role(refs[0], &d.ik, GroupRole::Admin).unwrap();
+    until("quiet", 30, || settled(&net, &all, &gid, 4)).await;
+    assert_eq!(b.reach(refs[1], &c), Reach::Through("Alice".into()));
+
+    net.set_online(&a.ik, false);
+    let mut ids = Vec::new();
+    for k in 0..10 {
+        ids.push(b.core.send_group_text(refs[1], &format!("{k}"), None).unwrap());
+    }
+    until("Carol has them", 60, || c.texts(refs[2]).len() == 10).await;
+    assert_eq!(b.reach(refs[1], &c), Reach::Through("Dave".into()));
+    let carol = b.core.group_members(refs[1]).unwrap().into_iter().find(|m| m.identity_key == c.ik).unwrap();
+    until("Bob knows", 60, || {
+        ids.iter().all(|id| {
+            let all = b.core.message_receipts(id).unwrap();
+            all.iter().any(|(who, s)| Some(*who) == carol.contact && *s == DeliveryStatus::Delivered)
+        })
+    })
+    .await;
+
+    net.set_online(&a.ik, true);
+    until("Alice has them too", 60, || a.texts(refs[0]).len() == 10 && settled(&net, &all, &gid, 4)).await;
+    assert_eq!(c.texts(refs[2]).len(), 10, "each once");
+    for p in [a, b, c, d] {
+        p.stop().await;
+    }
+}
+
+/// Alice invited Carol and went offline. Dave, an admin too, could be reached,
+/// but he can do nothing with Carol's answer: it waits for Alice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_to_an_invite_waits_for_who_sent_it() {
+    let net = FakeNet::new(0xF15, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let d = Peer::without_node(&net, "Dave", 'd');
+    let (gid, refs) = form_group(&a, &[&d], "Come in").await;
+    a.core.set_group_role(refs[0], &d.ik, GroupRole::Admin).unwrap();
+    pair(&d, &c);
+    let (carol, _) = pair(&a, &c);
+    until("quiet", 30, || settled(&net, &[&a, &d], &gid, 2) && c.core.outbox_len().unwrap() == 0).await;
+    a.core.invite_to_group(refs[0], &[carol]).unwrap();
+    until("the invite arrives", 30, || c.group(&gid).is_some()).await;
+
+    net.set_online(&a.ik, false);
+    let gc = c.group(&gid).unwrap().id;
+    c.core.accept_group_invite(gc).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(c.group(&gid).unwrap().state, GroupState::Joining);
+    net.set_online(&a.ik, true);
+    until("Carol is in", 30, || converged(&[&a, &c, &d], &gid, 3)).await;
+    for p in [a, c, d] {
+        p.stop().await;
+    }
+}
+
+/// Bob accepted, but Alice's phone lost his answer. When she invites him
+/// again, his app answers by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invited_again_after_the_answer_got_lost() {
+    let net = FakeNet::new(0xF16, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let (bob, _) = pair(&a, &b);
+    let ga = a.core.create_group("Once more", &[bob]).unwrap();
+    let gid = a.core.group(ga).unwrap().group_id;
+    until("the invite arrives", 30, || b.group(&gid).is_some() && a.core.outbox_len().unwrap() == 0).await;
+    until("Bob's side is quiet", 30, || b.core.outbox_len().unwrap() == 0).await;
+
+    let lost = Arc::new(AtomicBool::new(true));
+    let (drop_it, alice) = (lost.clone(), a.core.clone());
+    net.set_device(&a.ik, move |env| {
+        if !drop_it.load(Ordering::SeqCst)
+            && let Err(e) = alice.receive(env)
+        {
+            eprintln!("receive failed: {e}");
+        }
+        MsgAck { ok: true, error: String::new() }
+    });
+    b.core.accept_group_invite(b.group(&gid).unwrap().id).unwrap();
+    until("the answer is gone", 30, || b.core.outbox_len().unwrap() == 0).await;
+    assert_eq!((b.group(&gid).unwrap().state, a.core.group(ga).unwrap().member_count), (GroupState::Joining, 1));
+
+    lost.store(false, Ordering::SeqCst);
+    a.core.invite_to_group(ga, &[bob]).unwrap();
+    until("Bob is in", 30, || converged(&[&a, &b], &gid, 2)).await;
+    for p in [a, b] {
         p.stop().await;
     }
 }

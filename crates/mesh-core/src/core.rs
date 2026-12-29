@@ -33,7 +33,6 @@ use zeroize::Zeroizing;
 use crate::changes;
 use crate::event::{Event, MessageView};
 use crate::groups::{Cx, GroupMemory};
-use crate::pass_on;
 use crate::transport::{BoxFuture, Route, Transport};
 use crate::{CoreError, Result};
 
@@ -623,11 +622,17 @@ impl Inner {
     /// How to send one outbox entry. Group traffic goes to the member's inbox
     /// for that group (§5.5.7); a group peer no longer in that group (just
     /// removed, so it still gets the commit) is reached through any group we
-    /// share, or the group card stored with them.
+    /// share, or the group card stored with them. For somebody we blocked,
+    /// there is only what others ask us to pass on, and that takes another way
+    /// ([`crate::pass_on`]).
     pub(crate) fn route(&self, head: &OutboxRow) -> Option<Route> {
         let st = self.lock();
         let db = st.store.db();
         let c = db.contact(head.contact_id).ok()??;
+        if c.state == ContactState::Blocked {
+            let route = route_of(&c).ok()?;
+            return Some(Route { locator_secret: None, mailboxes: Vec::new(), device_addrs: Vec::new(), ..route });
+        }
         if let Some(g) = head.group
             && let Ok(Some(m)) = db.group_member(g, &c.identity_key)
             && let Ok(r) = group_route(&c, &m.card)
@@ -1012,14 +1017,6 @@ fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>
     Ok(fresh)
 }
 
-/// We don't write to this contact any more, so nor do they pass anything on
-/// for us in our groups (§5.5.7). What waited for that shows as failed.
-fn no_more_forwards(db: &Db<'_>, id: ContactId, events: &mut Vec<Event>) -> Result<()> {
-    let failed = db.outbox_drop_forwards(id, None)?;
-    events.extend(failed.into_iter().map(|(id, status)| Event::Status { id, contact: 0, status }));
-    Ok(())
-}
-
 /// Whether we tell people that we read their messages (D14).
 pub(crate) fn sends_read_receipts(db: &Db<'_>) -> Result<bool> {
     Ok(db.setting(READ_RECEIPTS_OFF)?.is_none())
@@ -1065,13 +1062,8 @@ pub(crate) fn enqueue_via(
     message_id: Option<&MessageId>,
 ) -> Result<()> {
     let (env, _) = seal_next(db, me, c, group, p)?;
-    match group {
-        Some(g) => pass_on::queue(db, me, g, c, message_id, env),
-        None => {
-            db.push_outbox(c.id, message_id, &env, now_ms())?;
-            Ok(())
-        }
-    }
+    db.push_outbox_to(c.id, group, message_id, &env, now_ms())?;
+    Ok(())
 }
 
 /// Encrypt `p` for contact `c` on the session we write on, or on a new one.
@@ -1130,11 +1122,9 @@ fn open_outbound(
         match group {
             // Leaving the group drops it, and with it the note that a newer
             // card has to follow.
-            Some(g) => pass_on::queue(db, me, g, c, None, env)?,
-            None => {
-                db.push_card(c.id, &env, now_ms())?;
-            }
-        }
+            Some(_) => db.push_outbox_to(c.id, group, None, &env, now_ms())?,
+            None => db.push_card(c.id, &env, now_ms())?,
+        };
     } else if removed_sessions(db, &c.identity_key)?.is_some() {
         // Their app may send its cards on this one too. That is no request:
         // we opened it, for a group.
@@ -1795,7 +1785,8 @@ impl MeshCore {
                 // Before the new cards go out, so that they don't name them.
                 let left_node = leave_nodes_of(db, id)?;
                 db.set_contact_state(id, ContactState::Blocked)?;
-                no_more_forwards(db, id, &mut events)?;
+                // Nor do they pass anything on for us (§5.5.7).
+                db.outbox_drop_forwards(id, None)?;
                 db.outbox_clear_contact(id)?;
                 changes::share_photo_again(db, id)?;
                 // Their deposits are refused once the node deletes the inbox (§7.2).
@@ -1853,7 +1844,7 @@ impl MeshCore {
                 crate::groups::withdraw_invites(db, &c)?;
                 let sessions = db.sessions(id)?.into_iter().map(|s| s.session_id).collect();
                 note_removed_sessions(db, &c.identity_key, sessions)?;
-                no_more_forwards(db, id, &mut events)?;
+                db.outbox_drop_forwards(id, None)?;
                 db.remove_contact(id)?;
                 if let Some(me) = me_ref {
                     if c.state == ContactState::Accepted {

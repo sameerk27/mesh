@@ -658,23 +658,6 @@ mod tests {
         assert_eq!(db.group_adder(g, &[1; 32]).unwrap(), Some([3; 32]), "added again");
     }
 
-    /// Nobody passes on a message for a contact we blocked.
-    #[test]
-    fn dropped_forwards_count_as_failed() {
-        let s = Store::open_in_memory(&[7; 32]).unwrap();
-        let db = s.db();
-        let g = group(&db);
-        let (hop, member) = (contact(&db, 1), contact(&db, 2));
-        db.insert_message(&msg(5, None, Some(g), true)).unwrap();
-        db.init_group_status(&[5; 16], &[hop, member]).unwrap();
-        db.push_forward(hop, member, g, Some(&[5; 16]), b"for member", 10).unwrap();
-        let own = db.push_outbox_to(hop, Some(g), Some(&[5; 16]), b"for hop", 10).unwrap();
-        db.outbox_drop_forwards(hop, None).unwrap();
-        assert!(db.outbox_entry(own).unwrap().is_some(), "what is for them stays");
-        let status = db.group_status(&[5; 16]).unwrap();
-        assert!(status.contains(&(member, DeliveryStatus::Failed)) && status.contains(&(hop, DeliveryStatus::Queued)));
-    }
-
     fn msg(id: u8, contact: Option<ContactId>, group: Option<GroupRef>, outgoing: bool) -> MessageRow {
         MessageRow {
             id: [id; 16],

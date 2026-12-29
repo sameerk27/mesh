@@ -113,6 +113,7 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
         member: r.get(11)?,
         passed_from: r.get(12)?,
         copy_of: r.get(13)?,
+        hops: r.get(14)?,
     })
 }
 
@@ -144,7 +145,7 @@ fn finish_media((mut m, d, u): (MediaRow, i64, i64)) -> Result<MediaRow> {
 
 const OUTBOX_COLS: &str =
     "seq, contact_id, message_id, envelope, attempts, next_attempt_ms, created_ms, last_error, held, group_ref, card = 2, \
-     member, passed_from, copy_of";
+     member, passed_from, copy_of, hops";
 
 impl<'c> Db<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
@@ -818,48 +819,34 @@ impl<'c> Db<'c> {
         Ok(seq)
     }
 
-    /// Queue an envelope of our own for `to`, which passes it on to `member`
-    /// of `group` (§5.5.7): `envelope` is the one for `to`.
-    pub fn push_forward(
-        &self,
-        to: ContactId,
-        member: ContactId,
-        group: GroupRef,
-        message_id: Option<&MessageId>,
-        envelope: &[u8],
-        now_ms: u64,
-    ) -> Result<i64> {
-        let seq = self.push_outbox_to(to, Some(group), message_id, envelope, now_ms)?;
-        self.conn.execute("UPDATE outbox SET member = ?2 WHERE seq = ?1", params![seq, member])?;
-        Ok(seq)
-    }
-
-    /// [`Db::push_forward`] with a copy of `original`, whose member we can't
-    /// get through to. That one is still tried directly, but it no longer
-    /// holds up others, and it goes once `to` has the copy.
-    pub fn push_copy(&self, to: ContactId, original: &OutboxRow, group: GroupRef, envelope: &[u8], now_ms: u64) -> Result<i64> {
-        let seq = self.push_forward(to, original.contact_id, group, original.message_id.as_ref(), envelope, now_ms)?;
-        self.conn.execute("UPDATE outbox SET copy_of = ?2 WHERE seq = ?1", params![seq, original.seq])?;
-        self.conn.execute("UPDATE outbox SET held = 2 WHERE seq = ?1", [original.seq])?;
-        Ok(seq)
-    }
-
-    /// Queue an envelope that `from` asked us to pass on in `group`: to
-    /// `member` themselves, or with `via` to somebody who takes it further.
+    /// Queue an envelope that `from` asked us to pass on to `member` of
+    /// `group` (§5.5.7). At most `hops` others may do so after us.
     pub fn push_passed_on(
         &self,
         from: ContactId,
         member: ContactId,
-        via: Option<ContactId>,
         group: GroupRef,
+        hops: u32,
         envelope: &[u8],
         now_ms: u64,
     ) -> Result<i64> {
-        let seq = match via {
-            Some(via) => self.push_forward(via, member, group, None, envelope, now_ms)?,
-            None => self.push_outbox_to(member, Some(group), None, envelope, now_ms)?,
-        };
-        self.conn.execute("UPDATE outbox SET passed_from = ?2 WHERE seq = ?1", params![seq, from])?;
+        let seq = self.push_outbox_to(member, Some(group), None, envelope, now_ms)?;
+        self.conn.execute("UPDATE outbox SET passed_from = ?2, hops = ?3 WHERE seq = ?1", params![seq, from, hops])?;
+        Ok(seq)
+    }
+
+    /// Queue a copy of `original` for `to`, who passes it on to the member it
+    /// is for: `envelope` is the one for `to`. The original stays, as we may
+    /// get through to the member first, or have to ask somebody else. Until
+    /// then it no longer holds up what is behind it.
+    pub fn push_copy(&self, to: ContactId, original: &OutboxRow, envelope: &[u8], now_ms: u64) -> Result<i64> {
+        let seq = self.push_outbox_to(to, original.group, original.message_id.as_ref(), envelope, now_ms)?;
+        // As old as the original, so that both expire together.
+        self.conn.execute(
+            "UPDATE outbox SET member = ?2, passed_from = ?3, copy_of = ?4, created_ms = ?5 WHERE seq = ?1",
+            params![seq, original.contact_id, original.passed_from, original.seq, original.created_ms],
+        )?;
+        self.conn.execute("UPDATE outbox SET held = 2 WHERE seq = ?1", [original.seq])?;
         Ok(seq)
     }
 
@@ -867,64 +854,125 @@ impl<'c> Db<'c> {
     /// Each entry counts a little more than its envelope.
     pub fn passed_on_bytes(&self, from: ContactId) -> Result<(u64, u64)> {
         Ok(self.conn.query_row(
-            "SELECT coalesce(sum((length(envelope) + 512) * (passed_from = ?1)), 0),
-                    coalesce(sum(length(envelope) + 512), 0)
-             FROM outbox WHERE passed_from IS NOT NULL",
+            // The index has all but the lengths, so no envelope is read.
+            "SELECT coalesce(sum((length(o.envelope) + 512) * (i.passed_from = ?1)), 0),
+                    coalesce(sum(length(o.envelope) + 512), 0)
+             FROM outbox i JOIN outbox o ON o.seq = i.seq WHERE i.passed_from IS NOT NULL AND i.member IS NULL",
             [from],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
 
-    /// The group entries for a member that wait for a first delivery, oldest
-    /// first: ours, and meant for them alone.
-    pub fn outbox_group_waiting(&self, contact: ContactId) -> Result<Vec<OutboxRow>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {OUTBOX_COLS} FROM outbox WHERE contact_id = ?1 AND held = 0 AND group_ref IS NOT NULL
-               AND member IS NULL AND passed_from IS NULL ORDER BY seq"
-        ))?;
-        let rows = stmt.query_map([contact], outbox_row)?;
+    /// The group entries that somebody in between might have to pass on, as
+    /// they are for somebody who isn't our contact or whom we couldn't reach
+    /// lately. Oldest first; not those that somebody has a copy of.
+    pub fn outbox_group_waiting(&self) -> Result<Vec<(i64, GroupLine)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.seq, o.contact_id, o.group_ref, o.passed_from FROM outbox o JOIN contacts c ON c.id = o.contact_id
+             WHERE o.held = 0 AND o.member IS NULL AND o.group_ref IS NOT NULL AND (c.missed != 0 OR c.state != ?1)
+             ORDER BY o.seq",
+        )?;
+        let rows = stmt.query_map([ContactState::Accepted.code()], |r| {
+            Ok((r.get(0)?, GroupLine { member: r.get(1)?, group: r.get(2)?, passed_from: r.get(3)? }))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The copy of `original` ([`Db::push_copy`]) didn't make it: it waits in
-    /// line again, for the next one. Returns `false` if it is gone too.
-    pub fn outbox_copy_lost(&self, original: i64) -> Result<bool> {
-        self.conn.execute("UPDATE outbox SET held = 0 WHERE seq = ?1 AND held = 2", [original])?;
-        Ok(self.outbox_entry(original)?.is_some())
+    /// How many copies wait for `to` to take them, of ours or of what `from`
+    /// asked us to pass on.
+    pub fn outbox_copies_waiting(&self, to: ContactId, from: Option<ContactId>) -> Result<usize> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM outbox WHERE contact_id = ?1 AND held = 0 AND member IS NOT NULL AND passed_from IS ?2",
+            params![to, from],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Copies that wait for somebody we couldn't reach lately: for whom, and
+    /// of what.
+    pub fn outbox_copies_stuck(&self) -> Result<Vec<(ContactId, GroupLine)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT o.contact_id, o.member, o.group_ref, o.passed_from
+             FROM outbox o JOIN contacts c ON c.id = o.contact_id
+             WHERE o.held = 0 AND o.member IS NOT NULL AND c.missed != 0",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, GroupLine { member: r.get(1)?, group: r.get(2)?, passed_from: r.get(3)? }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Drop the copies that wait for `to`, of what waits in `line`. Their
+    /// originals wait for somebody again.
+    pub fn outbox_take_back(&self, to: ContactId, line: &GroupLine) -> Result<()> {
+        self.take_back(
+            "contact_id = ?1 AND held = 0 AND member = ?2 AND group_ref = ?3 AND passed_from IS ?4",
+            &[&to, &line.member, &line.group, &line.passed_from],
+        )
     }
 
     /// `contact` won't pass anything on for us any more, in `group` or (with
-    /// `None`) in any: drop what waits for them. Those of our messages count as
-    /// failed for the member they were for, except the copies: their originals
-    /// wait in line again. Returns the messages whose status changed.
-    pub fn outbox_drop_forwards(
-        &self,
-        contact: ContactId,
-        group: Option<GroupRef>,
-    ) -> Result<Vec<(MessageId, DeliveryStatus)>> {
-        let rows: Vec<OutboxRow> = {
-            let mut stmt = self.conn.prepare(&format!(
-                "SELECT {OUTBOX_COLS} FROM outbox
-                 WHERE contact_id = ?1 AND member IS NOT NULL AND (?2 IS NULL OR group_ref = ?2) ORDER BY seq"
-            ))?;
-            let rows = stmt.query_map(params![contact, group], outbox_row)?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut changed = Vec::new();
-        for row in rows {
-            self.outbox_remove(row.seq)?;
-            if let Some(original) = row.copy_of
-                && self.outbox_copy_lost(original)?
-            {
-                continue;
-            }
-            if let Some(id) = row.message_id
-                && let Some(s) = self.advance_status(&id, row.recipient(), DeliveryStatus::Failed)?
-            {
-                changed.push((id, s));
-            }
-        }
-        Ok(changed)
+    /// `None`) in any: as [`Db::outbox_take_back`], for all they have.
+    pub fn outbox_drop_forwards(&self, contact: ContactId, group: Option<GroupRef>) -> Result<()> {
+        self.take_back("contact_id = ?1 AND member IS NOT NULL AND (?2 IS NULL OR group_ref = ?2)", &[&contact, &group])
+    }
+
+    fn take_back(&self, which: &str, params: &[&dyn rusqlite::ToSql]) -> Result<()> {
+        self.conn.execute(
+            &format!("UPDATE outbox SET held = 0 WHERE held = 2 AND seq IN (SELECT copy_of FROM outbox WHERE {which})"),
+            params,
+        )?;
+        self.conn.execute(&format!("DELETE FROM outbox WHERE {which}"), params)?;
+        Ok(())
+    }
+
+    /// The copy of `original` is with somebody who passes it on. We still try
+    /// it directly.
+    pub fn outbox_copy_taken(&self, original: i64) -> Result<()> {
+        self.conn.execute("UPDATE outbox SET held = 3 WHERE seq = ?1 AND held = 2", [original])?;
+        Ok(())
+    }
+
+    /// The copy of `original` didn't make it. At `retry_ms` somebody gets
+    /// another one ([`Db::outbox_ask_again`]).
+    pub fn outbox_copy_lost(&self, original: i64, retry_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = attempts + 1, next_attempt_ms = ?2 WHERE seq = ?1 AND held = 2",
+            params![original, retry_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Entries whose copy was lost and that are due wait for somebody again.
+    pub fn outbox_ask_again(&self, now_ms: u64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE outbox SET held = 0
+             WHERE seq IN (SELECT seq FROM outbox WHERE held = 2) AND next_attempt_ms <= ?1
+               AND NOT EXISTS (SELECT 1 FROM outbox copy WHERE copy.copy_of = outbox.seq)",
+            [now_ms],
+        )?)
+    }
+
+    /// Whether somebody still has to take a copy of `original`.
+    pub fn outbox_has_copy(&self, original: i64) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE copy_of = ?1)", [original], |r| r.get(0))?)
+    }
+
+    /// `original` arrived by itself: nobody needs to pass it on.
+    pub fn outbox_drop_copies(&self, original: i64) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM outbox WHERE copy_of = ?1", [original])?)
+    }
+
+    /// Note whether we got through to `contact`, or failed to a few times.
+    pub fn set_missed(&self, contact: ContactId, missed: bool) -> Result<()> {
+        self.conn.execute("UPDATE contacts SET missed = ?2 WHERE id = ?1 AND missed != ?2", params![contact, missed])?;
+        Ok(())
+    }
+
+    /// Whether we couldn't reach `contact` the last few times.
+    pub fn missed(&self, contact: ContactId) -> Result<bool> {
+        let missed = self.conn.query_row("SELECT missed FROM contacts WHERE id = ?1", [contact], |r| r.get(0));
+        Ok(missed.optional()?.unwrap_or(false))
     }
 
     /// The oldest entry of every contact's queue, plus entries that a mailbox
@@ -934,14 +982,16 @@ impl<'c> Db<'c> {
     ///
     /// Queues of their own have the entries that another member has a copy of,
     /// and those we pass on, one for each contact they came from: they are not
-    /// on our ratchet, and mustn't hold up what is.
+    /// on our ratchet, and mustn't hold up what is. For the same reason, what
+    /// we pass on comes last.
     pub fn outbox_heads(&self) -> Result<Vec<OutboxRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {OUTBOX_COLS} FROM outbox
-             WHERE held = 1 OR seq IN (
+            "SELECT {OUTBOX_COLS} FROM outbox WHERE seq IN (
+                 SELECT seq FROM outbox WHERE held = 1
+                 UNION ALL
                  SELECT MIN(seq) FROM outbox WHERE held != 1
-                 GROUP BY contact_id, held, CASE WHEN member IS NULL THEN passed_from END)
-             ORDER BY next_attempt_ms, seq"
+                 GROUP BY contact_id, held > 0, CASE WHEN member IS NULL THEN passed_from END)
+             ORDER BY member IS NULL AND passed_from IS NOT NULL, next_attempt_ms, seq"
         ))?;
         let rows = stmt.query_map([], outbox_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -972,8 +1022,13 @@ impl<'c> Db<'c> {
         )?)
     }
 
+    /// Remove all that waits for `contact`, also what somebody else would pass
+    /// on to them for us.
     pub fn outbox_clear_contact(&self, contact: ContactId) -> Result<usize> {
-        Ok(self.conn.execute("DELETE FROM outbox WHERE contact_id = ?1", [contact])?)
+        Ok(self.conn.execute(
+            "DELETE FROM outbox WHERE contact_id = ?1 OR (member = ?1 AND passed_from IS NULL)",
+            [contact],
+        )?)
     }
 
     /// Record a failed attempt and when to try again.
@@ -1004,8 +1059,10 @@ impl<'c> Db<'c> {
         Ok(())
     }
 
-    /// Make every entry due now (the network changed, §6.4 step 4).
+    /// Make every entry due now (the network changed, §6.4 step 4). Whom we
+    /// couldn't reach on the old one, we may on this one.
     pub fn outbox_retry_all_now(&self, now_ms: u64) -> Result<usize> {
+        self.conn.execute("UPDATE contacts SET missed = 0 WHERE missed != 0", [])?;
         Ok(self.conn.execute("UPDATE outbox SET next_attempt_ms = ?1 WHERE next_attempt_ms > ?1", [now_ms])?)
     }
 
@@ -1020,10 +1077,12 @@ impl<'c> Db<'c> {
     }
 
     /// The contacts something waits for: a queued envelope or an unfinished
-    /// transfer.
+    /// transfer. And those we couldn't reach lately, as they may be needed to
+    /// pass something on.
     pub fn contacts_waiting(&self) -> Result<Vec<ContactId>> {
         let mut stmt = self.conn.prepare(
             "SELECT contact_id FROM outbox UNION
+             SELECT id FROM contacts WHERE missed != 0 UNION
              SELECT m.contact_id FROM media x JOIN messages m ON m.id = x.message_id
              WHERE (x.download = 1 OR x.upload = 1) AND m.contact_id IS NOT NULL",
         )?;
@@ -1034,6 +1093,7 @@ impl<'c> Db<'c> {
     /// Make a contact's queue and their unfinished transfers due now: they
     /// just connected to us.
     pub fn retry_contact_now(&self, contact: ContactId, now_ms: u64) -> Result<()> {
+        self.set_missed(contact, false)?;
         self.conn.execute(
             "UPDATE outbox SET next_attempt_ms = ?2 WHERE contact_id = ?1 AND next_attempt_ms > ?2",
             params![contact, now_ms],
@@ -2089,44 +2149,80 @@ mod tests {
         let heads = || db.outbox_heads().unwrap().into_iter().map(|r| r.seq).collect::<Vec<_>>();
 
         // Ours for b; two that a gave us for b, one of c's.
-        let own = db.push_outbox_to(b, Some(g), Some(&[1; 16]), b"own", 10).unwrap();
-        let first = db.push_passed_on(a, b, None, g, b"a1", 10).unwrap();
-        let second = db.push_passed_on(a, b, None, g, b"a2", 10).unwrap();
-        let other = db.push_passed_on(c, b, None, g, b"c1", 10).unwrap();
-        assert_eq!(heads(), [own, first, other]);
+        let first = db.push_passed_on(a, b, g, 3, b"a1", 10).unwrap();
+        let second = db.push_passed_on(a, b, g, 3, b"a2", 10).unwrap();
+        let other = db.push_passed_on(c, b, g, 3, b"c1", 10).unwrap();
+        let own = db.push_outbox_to(b, Some(g), Some(&[1; 16]), b"own", 20).unwrap();
+        assert_eq!(heads(), [own, first, other], "ours first, although it is newer");
         assert_eq!(db.passed_on_bytes(a).unwrap(), (2 * 514, 3 * 514));
         assert!(db.outbox_remove(first).unwrap());
         assert_eq!(heads(), [own, second, other]);
-        // One we take further ourselves is on our own ratchet with c.
-        let ours = db.push_outbox(c, None, b"card", 10).unwrap();
-        let further = db.push_passed_on(a, b, Some(c), g, b"wrapped", 10).unwrap();
-        assert!(!heads().contains(&further));
-        assert!(db.outbox_remove(ours).unwrap());
-        assert!(heads().contains(&further));
 
-        // c gets a copy of ours for b, which then holds up nothing.
+        // We can't get through to b: c gets copies, behind our own for c.
+        let line = |passed_from| GroupLine { member: b, group: g, passed_from };
+        assert!(db.outbox_group_waiting().unwrap().is_empty());
+        db.set_missed(b, true).unwrap();
+        assert!(db.missed(b).unwrap() && !db.missed(c).unwrap());
+        let waiting = db.outbox_group_waiting().unwrap();
+        assert_eq!(waiting, [(second, line(Some(a))), (other, line(Some(c))), (own, line(None))]);
+        let ours = db.push_outbox(c, None, b"card", 30).unwrap();
         let row = db.outbox_entry(own).unwrap().unwrap();
-        assert_eq!(db.outbox_group_waiting(b).unwrap(), [row.clone()], "not what is a's or c's");
-        let copy = db.push_copy(c, &row, g, b"copy", 20).unwrap();
-        let next = db.push_outbox_to(b, Some(g), Some(&[2; 16]), b"next", 20).unwrap();
+        let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
+        let next = db.push_outbox_to(b, Some(g), Some(&[2; 16]), b"next", 30).unwrap();
         assert!(db.outbox_entry(own).unwrap().unwrap().held);
-        assert!([own, next].iter().all(|seq| heads().contains(seq)));
+        assert!([own, next, ours].iter().all(|seq| heads().contains(seq)), "the original holds up nothing");
+        assert!(!heads().contains(&copy));
+        assert!(db.outbox_remove(ours).unwrap());
+        assert!(heads().contains(&copy));
         let entry = db.outbox_entry(copy).unwrap().unwrap();
-        assert_eq!((entry.contact_id, entry.recipient(), entry.copy_of), (c, b, Some(own)));
-        assert_eq!(db.outbox_group_waiting(b).unwrap().len(), 1, "only the one without a copy");
+        assert_eq!((entry.contact_id, entry.recipient(), entry.copy_of, entry.created_ms), (c, b, Some(own), 20));
+        let further = db.push_copy(c, &db.outbox_entry(second).unwrap().unwrap(), b"wrapped", 30).unwrap();
+        assert_eq!((db.outbox_copies_waiting(c, None).unwrap(), db.outbox_copies_waiting(c, Some(a)).unwrap()), (1, 1));
+        assert_eq!(db.passed_on_bytes(a).unwrap().0, 514, "a copy doesn't count again");
 
-        // c is no help any more: ours is first in line again.
-        assert!(db.outbox_drop_forwards(c, Some(g)).unwrap().is_empty());
-        assert!(db.outbox_entry(copy).unwrap().is_none() && db.outbox_entry(further).unwrap().is_none());
+        // Nor do we to c: back in line, and c's own stay.
+        assert!(db.outbox_copies_stuck().unwrap().is_empty());
+        db.set_missed(c, true).unwrap();
+        let stuck = db.outbox_copies_stuck().unwrap();
+        assert!(stuck.len() == 2 && stuck.contains(&(c, line(None))) && stuck.contains(&(c, line(Some(a)))));
+        db.outbox_take_back(c, &line(None)).unwrap();
+        assert!(db.outbox_entry(copy).unwrap().is_none() && db.outbox_entry(further).unwrap().is_some());
         assert!(!db.outbox_entry(own).unwrap().unwrap().held);
         assert!(!heads().contains(&next));
+        db.outbox_drop_forwards(c, Some(g)).unwrap();
+        assert!(db.outbox_entry(further).unwrap().is_none() && !db.outbox_entry(second).unwrap().unwrap().held);
+
+        // A copy that got lost: somebody gets another one, but not at once.
+        let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
+        assert_eq!(db.outbox_ask_again(1000).unwrap(), 0, "c still has to take it");
+        db.outbox_remove(copy).unwrap();
+        db.outbox_copy_lost(own, 1000).unwrap();
+        assert_eq!((db.outbox_ask_again(999).unwrap(), db.outbox_ask_again(1000).unwrap()), (0, 1));
+        // One that c took: we still try the original, and nobody else gets it.
+        let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
+        assert!(db.outbox_has_copy(own).unwrap());
+        db.outbox_remove(copy).unwrap();
+        db.outbox_copy_taken(own).unwrap();
+        assert_eq!(db.outbox_ask_again(u64::from(u32::MAX)).unwrap(), 0);
+        assert!(heads().contains(&own) && !db.outbox_group_waiting().unwrap().iter().any(|(seq, _)| *seq == own));
+
+        // Somebody connected to us, or we are on another network.
+        db.retry_contact_now(b, 40).unwrap();
+        assert!(!db.missed(b).unwrap() && db.contacts_waiting().unwrap().contains(&c));
+        db.outbox_retry_all_now(40).unwrap();
+        assert!(!db.missed(c).unwrap());
 
         // b's receipt ends every way to them.
-        db.push_copy(c, &row, g, b"copy", 30).unwrap();
+        db.push_copy(c, &row, b"copy", 30).unwrap();
         assert_eq!(db.outbox_remove_message(b, &[1; 16]).unwrap(), 2);
         // Removing b from the group leaves what others gave us for them.
         db.outbox_clear_group_member(g, b).unwrap();
         assert_eq!(db.outbox_len().unwrap(), 2);
+        // We block b: nothing of ours gets there, not through c either.
+        let last = db.push_outbox_to(b, Some(g), None, b"last", 50).unwrap();
+        db.push_copy(c, &db.outbox_entry(last).unwrap().unwrap(), b"copy", 50).unwrap();
+        db.outbox_clear_contact(b).unwrap();
+        assert_eq!(db.outbox_len().unwrap(), 0);
     }
 
     #[test]

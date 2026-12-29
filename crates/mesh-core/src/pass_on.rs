@@ -6,18 +6,23 @@
 //! somebody in between, as a `GroupForward`. Whoever added a member is their
 //! contact, so that is who we ask first. Only the member can open the
 //! envelope; it is sealed for them before it leaves, as for a mailbox.
+//!
+//! The outbox always has the envelope for the member itself. Whoever is in
+//! between gets a copy, wrapped for them, from [`hand_out`]. So we can still
+//! get through to the member first, or ask somebody else instead.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use mesh_crypto::MAX_PAYLOAD;
 use mesh_proto::{
     ContactCard, Envelope, GroupForward, GroupRole, Message, PROTOCOL_VERSION, SignedGroupCard, card_features,
     payload::Body,
 };
-use mesh_store::{ContactRow, ContactState, Db, GroupRef, MessageId, OutboxRow};
+use mesh_store::{ContactId, ContactRow, ContactState, Db, GroupLine, GroupRef, GroupState, MessageId};
 
-use crate::core::{Me, card_of, now_ms, payload, route_of, seal_next};
+use crate::core::{Me, card_of, payload, route_of, seal_next};
+use crate::groups::was_member;
 use crate::transport::Route;
 use crate::{CoreError, MeshCore, Result};
 
@@ -28,6 +33,10 @@ const MAX_FROM_ONE: u64 = 16 * 1024 * 1024;
 const MAX_FROM_ALL: u64 = 64 * 1024 * 1024;
 /// The largest envelope we pass on: a full payload, and what sealing adds.
 const MAX_ENVELOPE: usize = MAX_PAYLOAD + 4096;
+/// How many copies wait for one contact at a time: of ours, and of what each
+/// member asked us to pass on. They are on our ratchet with that contact, so
+/// what we write to them waits behind these.
+const COPIES: usize = 4;
 /// Members to ask for a photo that its sender can't give us.
 const MAX_HELPERS: usize = 3;
 
@@ -44,7 +53,7 @@ pub(crate) fn group_card(db: &Db<'_>, g: GroupRef, ik: &[u8; 32]) -> Result<Opti
 }
 
 /// Whether we have a way to `c` ourselves: their phone, as they are our
-/// contact, or a mailbox. It may still turn out not to work ([`try_others`]).
+/// contact, or a mailbox. It may still turn out not to work ([`Db::missed`]).
 pub(crate) fn reachable(db: &Db<'_>, g: GroupRef, c: &ContactRow) -> Result<bool> {
     Ok(match c.state {
         ContactState::Accepted => true,
@@ -61,8 +70,9 @@ pub(crate) fn reachable(db: &Db<'_>, g: GroupRef, c: &ContactRow) -> Result<bool
 
 /// Who can pass an envelope on to `member` of `g`, best first: whoever added
 /// them, as those two are contacts, or who added that one, and so on; then who
-/// added us, and at last any admin. Not `asker`, who couldn't do it
-/// themselves. At most `most`, and only those we reach ourselves.
+/// added us, and at last any admin. Those we couldn't reach lately come after
+/// the others. Not `asker`, who couldn't do it themselves. At most `most`, and
+/// only those we have a way to ourselves.
 fn between(
     db: &Db<'_>,
     me: &[u8; 32],
@@ -82,21 +92,20 @@ fn between(
     }
     order.extend(db.group_adder(g, me)?);
     order.extend(db.group_members(g)?.iter().filter(|m| m.role == GroupRole::Admin as i32).map(|m| m.identity_key));
-    let mut found: Vec<ContactRow> = Vec::new();
+    let (mut found, mut missed): (Vec<ContactRow>, Vec<ContactRow>) = (Vec::new(), Vec::new());
     for ik in &order {
-        if found.len() >= most {
-            break;
-        }
-        if ik == me || ik == member || Some(ik) == asker || found.iter().any(|c| c.identity_key == *ik) {
+        if ik == me || ik == member || Some(ik) == asker || found.iter().chain(&missed).any(|c| c.identity_key == *ik) {
             continue;
         }
         let Some(card) = group_card(db, g, ik)? else { continue };
         let Some(c) = db.contact_by_identity(ik)? else { continue };
         let able = knows_how(&card) || c.state == ContactState::Accepted && card_of(&c).is_ok_and(|own| knows_how(&own));
         if able && reachable(db, g, &c)? {
-            found.push(c);
+            if db.missed(c.id)? { missed.push(c) } else { found.push(c) }
         }
     }
+    found.append(&mut missed);
+    found.truncate(most);
     Ok(found)
 }
 
@@ -111,64 +120,102 @@ pub(crate) fn next_hop(
     Ok(between(db, me, g, member, asker, 1)?.pop())
 }
 
-/// Encrypt `envelope`, which is for `member`, for the one who passes it on.
-fn wrap(db: &Db<'_>, me: &mut Me, g: GroupRef, hop: &ContactRow, member: &[u8; 32], envelope: Vec<u8>, hops: u32) -> Result<Vec<u8>> {
-    let group_id = db.group(g)?.ok_or(CoreError::NoSuchGroup)?.group_id.to_vec();
-    let f = GroupForward { group_id, to: member.to_vec(), envelope, hops };
-    Ok(seal_next(db, me, hop, Some(g), payload(Body::GroupForward(f), None))?.0)
+/// Who should get a copy of what waits in `line`, if anybody has to: a member
+/// we have no way to, or a contact of ours whom we couldn't reach lately.
+fn helper(db: &Db<'_>, me: &[u8; 32], line: &GroupLine) -> Result<Option<ContactRow>> {
+    let (Some(c), Some(g)) = (db.contact(line.member)?, db.group(line.group)?) else { return Ok(None) };
+    let asker = match line.passed_from {
+        Some(id) => db.contact(id)?.map(|c| c.identity_key),
+        None => None,
+    };
+    if line.passed_from.is_none() {
+        // Only members pass on, and only between members. So an invite goes
+        // directly, and so does our answer to one.
+        let ours = matches!(g.state, GroupState::Joined | GroupState::Left | GroupState::Removed);
+        if !ours || !was_member(db, &g, &c.identity_key)? {
+            return Ok(None);
+        }
+    }
+    // What we keep for others stays here if the member is our contact. It
+    // would only wander from one to the next while the member is offline.
+    if reachable(db, g.id, &c)? && (line.passed_from.is_some() || !db.missed(c.id)?) {
+        return Ok(None);
+    }
+    next_hop(db, me, g.id, &c.identity_key, asker.as_ref())
 }
 
-/// Queue an envelope sealed for member `c` of `g`: for them, or for somebody
-/// who passes it on if we can't reach them.
-pub(crate) fn queue(
-    db: &Db<'_>,
-    me: &mut Me,
-    g: GroupRef,
-    c: &ContactRow,
-    message_id: Option<&MessageId>,
-    envelope: Vec<u8>,
-) -> Result<()> {
-    if !reachable(db, g, c)?
-        && let Some(hop) = next_hop(db, &me.ik.public(), g, &c.identity_key, None)?
-    {
-        let wrapped = wrap(db, me, g, &hop, &c.identity_key, envelope, HOPS)?;
-        db.push_forward(hop.id, c.id, g, message_id, &wrapped, now_ms())?;
-        return Ok(());
+/// See to it that all that waits for a member we don't get through to has a
+/// copy with somebody in between, a few at a time. `busy` are the contacts we
+/// are sending to right now.
+pub(crate) fn hand_out(db: &Db<'_>, me: &mut Me, busy: &HashSet<ContactId>, now: u64) -> Result<()> {
+    let ik = me.ik.public();
+    // Whoever had copies waiting may be out of reach, and somebody else not.
+    for (hop, line) in db.outbox_copies_stuck()? {
+        if !busy.contains(&hop)
+            && let Some(better) = helper(db, &ik, &line)?
+            && better.id != hop
+            && !db.missed(better.id)?
+        {
+            db.outbox_take_back(hop, &line)?;
+        }
     }
-    // With nobody in between it waits, until one of us adds the other.
-    db.push_outbox_to(c.id, Some(g), message_id, &envelope, now_ms())?;
+    db.outbox_ask_again(now)?;
+
+    let mut helpers: HashMap<GroupLine, Option<ContactRow>> = HashMap::new();
+    let mut copies: HashMap<(ContactId, Option<ContactId>), usize> = HashMap::new();
+    for (seq, line) in db.outbox_group_waiting()? {
+        let hop = match helpers.entry(line) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(helper(db, &ik, &line)?),
+        };
+        let Some(c) = hop else { continue };
+        let waiting = match copies.entry((c.id, line.passed_from)) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(db.outbox_copies_waiting(c.id, line.passed_from)?),
+        };
+        if *waiting >= COPIES {
+            continue;
+        }
+        match db.savepoint(|db| copy(db, me, c, seq, now)) {
+            Ok(true) => *waiting += 1,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::info!(error = %e, "could not give a copy to another member");
+                *hop = None;
+            }
+        }
+    }
     Ok(())
 }
 
-/// We don't get through to a member, although we thought we would: they are
-/// offline, or don't have us as a contact (any more). Give a copy of all that
-/// waits for them to somebody who may reach them sooner. Returns whether
-/// there is somebody.
-pub(crate) fn try_others(db: &Db<'_>, me: &mut Me, row: &OutboxRow) -> Result<bool> {
-    let Some(c) = db.contact(row.contact_id)? else { return Ok(false) };
-    let mut hops: HashMap<GroupRef, Option<ContactRow>> = HashMap::new();
-    let mut copied = false;
-    for waiting in db.outbox_group_waiting(c.id)? {
-        let Some(g) = waiting.group else { continue };
-        let hop = match hops.entry(g) {
-            Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => {
-                // An invite is for somebody who isn't in the group yet.
-                let member = db.group_member(g, &c.identity_key)?.is_some() || db.group_adder(g, &c.identity_key)?.is_some();
-                new.insert(if member { next_hop(db, &me.ik.public(), g, &c.identity_key, None)? } else { None })
-            }
-        };
-        let Some(hop) = hop else { continue };
-        let wrapped = wrap(db, me, g, hop, &c.identity_key, waiting.envelope.clone(), HOPS)?;
-        db.push_copy(hop.id, &waiting, g, &wrapped, now_ms())?;
-        copied |= waiting.seq == row.seq;
-    }
-    Ok(copied)
+/// Give `hop` a copy of entry `seq`. Returns `false` if it may go no further.
+fn copy(db: &Db<'_>, me: &mut Me, hop: &ContactRow, seq: i64, now: u64) -> Result<bool> {
+    let Some(row) = db.outbox_entry(seq)? else { return Ok(false) };
+    let Some(g) = row.group else { return Ok(false) };
+    let hops = match row.passed_from {
+        None => HOPS,
+        Some(_) if row.hops == 0 => return Ok(false),
+        Some(_) => row.hops - 1,
+    };
+    let group_id = db.group(g)?.ok_or(CoreError::NoSuchGroup)?.group_id.to_vec();
+    let to = db.contact(row.contact_id)?.ok_or(CoreError::NoSuchContact)?.identity_key.to_vec();
+    let f = GroupForward { group_id, to, envelope: row.envelope.clone(), hops };
+    let (wrapped, _) = seal_next(db, me, hop, Some(g), payload(Body::GroupForward(f), None))?;
+    db.push_copy(hop.id, &row, &wrapped, now)?;
+    Ok(true)
 }
 
 /// `from` asks us to pass an envelope on to `member` of `g`. Both are in the
 /// group, or were until recently.
-pub(crate) fn pass_on(db: &Db<'_>, me: &mut Me, g: GroupRef, from: &ContactRow, member: &ContactRow, f: GroupForward) -> Result<()> {
+pub(crate) fn pass_on(
+    db: &Db<'_>,
+    me: &[u8; 32],
+    g: GroupRef,
+    from: &ContactRow,
+    member: &ContactRow,
+    f: GroupForward,
+    now: u64,
+) -> Result<()> {
     if f.envelope.len() > MAX_ENVELOPE || Envelope::decode(f.envelope.as_slice())?.version != PROTOCOL_VERSION {
         return Err(CoreError::Rejected("envelope to pass on"));
     }
@@ -177,23 +224,15 @@ pub(crate) fn pass_on(db: &Db<'_>, me: &mut Me, g: GroupRef, from: &ContactRow, 
     if from_one + size > MAX_FROM_ONE || from_all + size > MAX_FROM_ALL {
         return Err(CoreError::Rejected("too much waits here to be passed on"));
     }
-    if !reachable(db, g, member)? {
-        let hops = f.hops.min(HOPS);
-        let next = if hops > 0 {
-            next_hop(db, &me.ik.public(), g, &member.identity_key, Some(&from.identity_key))?
-        } else {
-            None
-        };
-        if let Some(hop) = next {
-            let wrapped = wrap(db, me, g, &hop, &member.identity_key, f.envelope, hops - 1)?;
-            db.push_passed_on(from.id, member.id, Some(hop.id), g, &wrapped, now_ms())?;
-            return Ok(());
-        }
-        if member.state == ContactState::Blocked {
-            return Ok(());
-        }
+    let hops = f.hops.min(HOPS);
+    // We don't write to somebody we blocked. Others may.
+    if member.state == ContactState::Blocked
+        && (hops == 0 || next_hop(db, me, g, &member.identity_key, Some(&from.identity_key))?.is_none())
+    {
+        return Ok(());
     }
-    db.push_passed_on(from.id, member.id, None, g, &f.envelope, now_ms())?;
+    // With nobody further on it waits, until one of us adds the member.
+    db.push_passed_on(from.id, member.id, g, hops, &f.envelope, now)?;
     Ok(())
 }
 
@@ -219,12 +258,13 @@ impl MeshCore {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use mesh_store::Store;
 
     use super::*;
-    use crate::core::{Config, State, enqueue_via};
-    use crate::transport::Offline;
+    use crate::core::{Config, State, enqueue_via, now_ms};
+    use crate::transport::{Delivery, Offline};
 
     /// A phone without a node.
     fn phone(name: &str, letter: &str) -> MeshCore {
@@ -235,13 +275,16 @@ mod tests {
         core
     }
 
-    /// Take the next envelope out of the outbox, with whom it goes to.
+    /// Send the next envelope, as the outbox worker does: only a contact's
+    /// phone takes one. Returns it, with whom it goes to.
     fn next(from: &MeshCore) -> Option<([u8; 32], Vec<u8>)> {
-        let st = from.inner.lock();
-        let db = st.store.db();
-        let head = db.outbox_heads().unwrap().into_iter().next()?;
-        db.outbox_remove(head.seq).unwrap();
-        Some((db.contact(head.contact_id).unwrap().unwrap().identity_key, head.envelope))
+        from.inner.hand_out(&HashSet::new(), now_ms());
+        let (head, ik) = from.inner.outbox_heads().into_iter().find_map(|h| {
+            let c = from.inner.lock().store.db().contact(h.contact_id).unwrap().unwrap();
+            (c.state == ContactState::Accepted).then_some((h, c.identity_key))
+        })?;
+        from.inner.on_send_result(&head, None, Ok(Delivery::Direct), Duration::ZERO, true);
+        Some((ik, head.envelope))
     }
 
     /// Hand over all that waits anywhere, until nothing does.
@@ -332,16 +375,15 @@ mod tests {
     async fn keeps_only_so_much_for_others() {
         let [a, b, c] = group();
         let (bob, carol) = (b.identity_key().unwrap(), c.identity_key().unwrap());
+        let me = a.identity_key().unwrap();
         let mut st = a.inner.lock();
-        let State { store, me, .. } = &mut *st;
-        let me = me.as_mut().unwrap();
-        store
+        st.store
             .write(|db| {
                 let g = db.groups()?.remove(0).id;
                 let (bob, carol) = (db.contact_by_identity(&bob)?.unwrap(), db.contact_by_identity(&carol)?.unwrap());
-                let mut take = |from: &ContactRow, to: &ContactRow, size: usize| {
+                let take = |from: &ContactRow, to: &ContactRow, size: usize| {
                     let f = GroupForward { envelope: envelope(size), hops: HOPS, ..Default::default() };
-                    pass_on(db, me, g, from, to, f).is_ok()
+                    pass_on(db, &me, g, from, to, f, 1).is_ok()
                 };
                 assert!(!take(&bob, &carol, MAX_ENVELOPE), "too large");
                 let taken = (0..1000).take_while(|_| take(&bob, &carol, MAX_PAYLOAD)).count() as u64;
@@ -351,5 +393,62 @@ mod tests {
                 Ok::<_, CoreError>(())
             })
             .unwrap();
+    }
+
+    /// What we write to a contact waits behind only a few copies, however
+    /// much there is for others to get through them.
+    #[tokio::test]
+    async fn only_a_few_copies_wait_at_a_time() {
+        let [a, b, c] = group();
+        let g = b.groups().unwrap()[0].id;
+        let texts: Vec<String> = (0..10).map(|k| format!("{k}")).collect();
+        for text in &texts {
+            b.send_group_text(g, text, None).unwrap();
+        }
+        b.inner.hand_out(&HashSet::new(), now_ms());
+        b.inner.hand_out(&HashSet::new(), now_ms());
+        let alice = b.contacts().unwrap()[0].id;
+        assert_eq!(b.inner.lock().store.db().outbox_copies_waiting(alice, None).unwrap(), COPIES);
+
+        deliver(&[&a, &b, &c]);
+        for p in [&a, &c] {
+            let got = p.group_messages(p.groups().unwrap()[0].id).unwrap();
+            let mut got: Vec<String> = got
+                .into_iter()
+                .filter_map(|m| match m.body {
+                    crate::MessageBody::Text(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            got.sort(); // some were written in the same millisecond
+            assert_eq!(got, texts);
+        }
+        assert!([&a, &b, &c].iter().all(|p| p.outbox_len().unwrap() == 0), "nothing is left");
+    }
+
+    /// An invite isn't between members: it waits for whom it is for, even when
+    /// somebody else can be reached.
+    #[tokio::test]
+    async fn invites_go_directly() {
+        let [a, b, c] = group();
+        let g = a.groups().unwrap()[0].id;
+        // Bob can pass on for Alice: he is an admin, too.
+        a.set_group_role(g, &b.identity_key().unwrap(), GroupRole::Admin).unwrap();
+        let dave = phone("Dave", "d");
+        let dave = a.add_contact(&dave.my_contact_card_qr().unwrap()).unwrap();
+        a.invite_to_group(g, &[dave]).unwrap();
+
+        let id_of = |p: &MeshCore| {
+            let ik = p.identity_key().unwrap();
+            a.inner.lock().store.db().contact_by_identity(&ik).unwrap().unwrap().id
+        };
+        let (bob, carol) = (id_of(&b), id_of(&c));
+        let copies_without = |missed: ContactId| {
+            a.inner.lock().store.db().set_missed(missed, true).unwrap();
+            a.inner.hand_out(&HashSet::new(), now_ms());
+            a.inner.lock().store.db().outbox_copies_waiting(bob, None).unwrap()
+        };
+        assert_eq!(copies_without(dave), 0, "not in the group yet");
+        assert!(copies_without(carol) > 0, "she is, and is to hear of Bob's new role");
     }
 }
