@@ -111,6 +111,7 @@ message ContactCard {
   uint64 issued_at = 10;           // unix seconds
   uint32 features = 11;            // bit 0: groups (§5.5); bit 1: changes (§5.6)
   repeated string device_addrs = 12;  // up to 2 onion addresses of the phone itself (§6.6)
+  bytes  invite_pass = 13;         // 16 bytes or empty; only in a code, next to device_addrs (§6.7)
 }
 message MailboxRef {
   repeated string node_addrs = 1;  // multiaddrs of the community node
@@ -128,7 +129,7 @@ message SignedContactCard {
 
 **Two ways to add a contact:**
 - **In person (recommended):** each person scans the other's QR. Both sides then hold full cards and can message straight away.
-- **One-way or remote:** Alice sends her card as a `MESH1-` code in a message over another channel. Bob adds it, and his first message carries his own card (§5.3). Alice sees a "new contact request" and must accept it before anything is shown. Through Tor alone (§6.6) that first message can't reach her until she has added Bob too. The card is a capability: anyone holding it can message Alice's mailbox inbox, so the app warns before a card is shared remotely.
+- **One-way or remote:** Alice sends her card as a `MESH1-` code in a message over another channel. Bob adds it, and his first message carries his own card (§5.3). Alice sees a "new contact request" and must accept it before anything is shown. Accepting sends Bob her card, so that he knows. Through Tor alone (§6.6) the request goes into her letterbox, with the invite pass from her code (§6.7). The card is a capability: anyone holding it can message Alice's mailbox inbox, so the app warns before a card is shared remotely.
 
 ### 4.3 Verification
 
@@ -640,13 +641,48 @@ rust-libp2p's default circuit relay limits (about 2 minutes and 128 KiB per circ
 In builds with the `tor` feature, and while **Use Tor when needed** is on, the phone itself hosts a Tor onion service. Two contacts then reach each other on any network with no Mesh server in between: no node, no relay, no helper. Tor's own volunteer relays carry the traffic, which stays encrypted end to end (§5) and inside Noise.
 
 - **The address** is `/onion3/<56 characters>:4001`, in `ContactCard.device_addrs`, without `/p2p/`: the peer there is `device_key`. Only onion addresses are allowed in this field, because an IP address in a card would outlive the locator (§6.3). A card with one needs no mailbox, so a fresh install can make its code once Tor has started for the first time.
-- **Contacts only.** The phone asks for every caller through Tor whether its PeerId, proven by the Noise handshake, belongs to an accepted contact. Anyone else is disconnected before any Mesh protocol starts: strangers, contact requests, group peers and blocked contacts. If the contact list can't be read, nobody gets in. Therefore **both people must add each other** before messages go this way.
+- **Contacts only.** The phone asks for every caller through Tor whether its PeerId, proven by the Noise handshake, belongs to an accepted contact. Anyone else is disconnected before any Mesh protocol starts: strangers, contact requests, group peers and blocked contacts. If the contact list can't be read, nobody gets in. Therefore **both people must have each other as contacts** before messages go this way. A contact request has a way of its own (§6.7).
 - **Who gets the address.** Whoever gets the contact card: it is in the QR code and in cards to accepted contacts. It is never in a group card (§5.5.2), the DHT, identify, AutoNAT or DCUtR.
 - **Identify is off through Tor.** Identify tells the other side all our IP addresses. On connections through Tor neither side offers it.
 - **Blocking or removing** a contact replaces the address together with LS (§6.3). Networking restarts, which also cuts their open connection, and the remaining contacts get the new card.
 - **A rotated DK.** The one who changed it is refused until the contact has their new card. So the contact's dial accepts whichever PeerId answers at the onion address, which is as trustworthy as the signed card it came from. Envelopes are sealed to the contact's IK either way.
 - **Coming online.** Nothing in between keeps mail, so a message waits on the sender's phone. When a phone comes online or changes network, it connects to the 8 contacts it wrote with last, unless its own cards name an always-on mailbox. A contact who sees the connection sends at once what waits. The background check every 15 minutes does the same.
 - **Limits.** Both phones have to be online at the same time. In a group, members who aren't contacts write to each other through a member in between (§5.5.7). Two phones that both get a new address while the other is offline lose each other until they scan again. Android stops the service with the app's networking, so without **Always connected** a phone is reachable only while Mesh is open or checking.
+
+### 6.7 The letterbox: a contact request through Tor
+
+Bob has Alice's code, Alice doesn't have his, and neither has a node. Her phone turns him away (§6.6), so his request can't reach her. The **letterbox** takes that one request. It is not a way through the door: nothing of what a contact may do can be reached from it.
+
+- **The pass.** Each code that Alice shows or sends carries a fresh `invite_pass`: 16 random bytes, inside the signed card. It lets one contact request in, once, within **7 days**. It is only in a code, never in a card for a contact or a group. Her phone keeps `BLAKE3-derive("mesh/pass/v1", pass)`, when it ends, and which letter used it. It keeps the 200 newest.
+- **Where.** Port **4002** of the phone's onion service. The door is on every other port. A stream to 4002 is never given to libp2p, so no Noise handshake, no PeerId and no Mesh protocol is involved. Tor itself encrypts the stream end to end and proves that Alice's phone answers, because her signed card names the onion address, which is a public key. The letter inside is sealed to her as always (§5.4).
+- **The exchange.** The caller sends everything at once, so it takes one round trip:
+
+```
+caller → phone   version (1 byte, = 1) || pass (16 bytes) || varint length || Envelope
+phone → caller   answer (1 byte): 0 = no, 1 = taken, 2 = try again later
+```
+
+- **The pass comes first.** The phone reads 17 bytes and looks the pass up before it reads on. An unknown pass and one that has ended get the same `0`, and the stream ends. If the phone can't look it up just then, the answer is `2`, and the pass is still good.
+- **What a letter may be:** the first message of a new Olm session, at most 32 KiB, whose payload is a `ContactIntro` with a card that the sender signed: its IK and Olm key are those the message came from. The phone checks all of that on a copy of its Olm account, before it looks at who the sender is to Alice. Anything else, a group message for example, gets `0` and ends the pass, so its holder gets one try, not many. From somebody unknown the letter makes a contact request, as any first message does (§4.2). From a contact it counts as their new card.
+- **An answer that got lost.** Bob sends the same envelope again. The phone knows its hash and answers `1` again, also if the envelope came another way first, such as through a helper phone. Any other letter with that pass gets `0`.
+- **What the answer gives away.** Somebody Alice has blocked gets `1` for a proper request, like anyone else, and she sees nothing. A letter that only names them as the sender gets `0`, like all junk, so nobody can ask this way whom she has blocked.
+- **Nothing in a request is used before Alice accepts it.** Its card can name any address, so her phone connects to none of them, nor to the nodes in it (§7.6.7).
+- **What Bob's phone does.** His first envelope for Alice, with his card, is the request. While the pass may work, it goes before anything else he has for her, and into the letterbox once no direct way and no mailbox at a direct address worked. Everything else waits, unless a helper phone has the request already: then the rest may go there too. After a `1` the app says that Alice has to accept. After a `0`, or after 7 days, it says that her code no longer works and offers to send his: then both add each other, as without a pass.
+- **When Alice accepts,** her phone sends Bob her card. It has his address from the request, and his phone lets her in, as he has added her. What waits on his side goes out over that connection. Only a card tells his app that she has him: group traffic from her doesn't, as members needn't be contacts. If she had him already, her phone answers the request with her card by itself.
+- **Blocking or removing a contact** ends every pass, because the codes out there name the old onion address. Whoever adds one of them after that gets no answer at all, and their app says after 7 days that the code no longer works. Restoring a backup ends every pass too. Declining a request doesn't.
+
+**Limits.** All callers look alike through Tor, so these count for all of them together, and never for contacts, who use the door:
+
+| Abuse | Limit |
+|---|---|
+| Guessing passes | 128 random bits. There is no lockout after wrong ones: it would protect nothing, and let anyone who knows the address shut the letterbox for everybody |
+| Callers who send nothing, or slowly | 8 at once, 30 seconds for the pass, 60 for the letter. When all places are taken, a new caller takes that of the one who has been there longest without a valid pass |
+| Holding a place with a valid pass | One caller for each pass. The last to come replaces the one before, so nobody can keep the pass from the person it was meant for by staying on the line |
+| Large or malformed letters | 32 KiB, checked before memory is set aside; one letter for each pass |
+
+**Whoever gets the code can use the pass:** somebody who photographed it, or who reads the messages it was sent in. All they get is one contact request, which Alice can decline, but Bob's then fails, and he learns it. They could as well have given Bob a code of their own; the safety number (§4.3) shows that. Anyone who knows the onion address can keep the letterbox busy with wrong passes. Requests then arrive late; contacts notice nothing.
+
+**Storage (migration v13):** `invite_passes (id, ends_ms, used_by)` has the passes we gave out, by their hash. `invites (contact_id, pass, ends_ms, state, request)` has the one from a contact's code until we get their card: 1 = on its way, 2 = delivered, 3 = refused; `request` is the outbox entry it is for.
 
 ---
 
@@ -786,7 +822,7 @@ Phone mailboxes come and go, so client behaviour changes in four places:
 
 #### 7.6.7 Bootstrapping without project nodes
 
-- Every `MailboxRef.node_addrs` in a contact's card adds a **bootstrap candidate**. Two people who swap QR codes in person, where one of them has a reachable phone node, can then talk with no project infrastructure at all.
+- Every `MailboxRef.node_addrs` in the card of a contact we accepted adds a **bootstrap candidate**. Two people who swap QR codes in person, where one of them has a reachable phone node, can then talk with no project infrastructure at all.
 - The app caches the addresses of nodes it reached successfully in the `nodes` table and tries them before the shipped defaults.
 - mDNS (§6.1) still connects phones on the same network directly.
 - The shipped default nodes stay as a last resort. They're needed for a first contact made remotely (a `mesh:` link) when neither side has a reachable node. The project's job is to make them **replaceable**, not to remove them.
@@ -962,7 +998,7 @@ From Android 14, every foreground service must declare a type. None of them fits
 | **Everyone using your phone node** | Your home IP and when your node is online (§7.6.8); with Tor, an address for it that stays the same (§7.6.10) | Your DK or IK (the node has its own key, §7.6.2) |
 | **DHT participants** | Your PeerId and IP (when you query), random record keys | Who you are, who your contacts are, locator contents |
 | **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates; when you are online | Your other contacts |
-| **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates; whether your phone is online, from its onion address (§6.6) | Read your past messages; use the onion address: it lets only accepted contacts in |
+| **Someone who obtained your contact card** | Can message you (and you can block them), and can locate you until LS rotates; whether your phone is online, from its onion address (§6.6); with a code whose pass is unused, send one contact request through Tor (§6.7) | Read your past messages; get in at the onion address: it lets only accepted contacts in |
 | **Tor relays** | That someone uses an onion service, timing and volume | Which phones, content, your IP and the address together |
 | **Push distributor** | That something arrived, and when | Anything else |
 | **Group member** (including a malicious one, §5.5) | Every member's IK, group display name, DK and mailbox addresses; group messages from when it joined; can deposit to every member's group inbox | Messages from before it joined; other members' IPs, unless they are also its contacts (no locator secret in group cards); forging another member's messages (Megolm signatures); members' other contacts |
