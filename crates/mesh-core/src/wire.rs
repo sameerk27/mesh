@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{locator_epoch, locator_record_key, open_locator};
-use mesh_net::{Multiaddr, NetHandle, PeerId, is_onion, is_relayed, peer_id_from_device_key, peer_of};
+use mesh_net::{LetterAnswer, Multiaddr, NetHandle, Pass, PeerId, is_onion, is_relayed, peer_id_from_device_key, peer_of};
 use mesh_proto::{Envelope, Locator, MailboxRef, MailboxRequest, MbxDeposit, MbxStatus, Message, availability, mailbox_request};
 use tokio::time::timeout;
 
@@ -289,7 +289,16 @@ impl Shared {
             return Ok((d, Path::Mailbox));
         }
         if !device_onions.is_empty() {
-            match self.through_tor(&route, device_onions, &envelope).await {
+            let taken = match route.pass {
+                Some(pass) => match self.leave_letter(&route, device_onions, pass, &bytes).await {
+                    Ok(LetterAnswer::Taken) => Ok(Taken { path: Path::Tor, read: true }),
+                    Ok(LetterAnswer::Later) => Err("letterbox: not now".into()),
+                    Ok(LetterAnswer::No) => return Err(TransportError::PassRefused),
+                    Err(e) => Err(e),
+                },
+                None => self.through_tor(&route, device_onions, &envelope).await,
+            };
+            match taken {
                 Ok(taken) => return Ok((taken.delivery(), taken.path)),
                 Err(e) => why.push(e),
             }
@@ -345,6 +354,34 @@ impl Shared {
     async fn through_tor(&self, route: &Route, addrs: Vec<Multiaddr>, envelope: &Envelope) -> Result<Taken, String> {
         let peer = self.dial_onion(route, addrs).await?;
         self.send_msg(peer, envelope).await.ok_or_else(|| "onion: no ACK".into())
+    }
+
+    /// Step 4 for our contact request (§6.7): their phone doesn't let us in
+    /// yet, but the pass from their code opens the letterbox next to its door.
+    async fn leave_letter(&self, route: &Route, addrs: Vec<Multiaddr>, pass: Pass, letter: &[u8]) -> Result<LetterAnswer, String> {
+        let ik = route.identity_key;
+        if recently(&self.onion_unreachable, &ik, ONION_BACKOFF) {
+            return Err("letterbox: recently unreachable".into());
+        }
+        let network = self.network.load(Ordering::Relaxed);
+        let post = async {
+            let mut why = String::from("no address");
+            for addr in addrs {
+                match self.net.post_letter(&addr, pass, letter.to_vec()).await {
+                    Ok(answer) => return Ok(answer),
+                    Err(e) => why = e.to_string(),
+                }
+            }
+            Err(why)
+        };
+        let result = match timeout(ONION_REQUEST, post).await {
+            Ok(r) => r.map_err(|e| format!("letterbox: {e}")),
+            Err(_) => Err("letterbox: timeout".into()),
+        };
+        if result.is_ok() || self.network.load(Ordering::Relaxed) == network {
+            note(&self.onion_unreachable, ik, result.is_ok());
+        }
+        result
     }
 
     /// Connect to the contact's phone at its own onion addresses, and return

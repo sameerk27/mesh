@@ -131,7 +131,7 @@ Write the design into PROTOCOL §5.5 first and review it; then build. Media betw
 
 ### P13-f · Adding someone in one step (J6, J7) · M
 
-**Status (2026-12-29):** the pass is built and tested without a phone: Alice sends her code once, Bob adds it, she accepts, and she never needs his. How it works is in PROTOCOL §6.7. Tried over the real Tor network from a PC (`mesh-net/tests/tor_network.rs`): with Tor running, the letterbox answers in 1 s, and whoever is accepted gets in after 4 s. Open: a try on two phones. The link isn't started.
+**Status (2026-12-29):** the pass is built and tested without a phone: Alice sends her code once, Bob adds it, she accepts, and she never needs his. How it works is in PROTOCOL §6.7. Tried over the real Tor network with two complete apps on a PC (`mesh-core/tests/tor_invite.rs`): with Tor running, the request is there after 4 s, and what Bob wrote 8 s after Alice accepts. Open: a try on two phones. The link isn't started.
 
 | Task | Area | Size |
 |---|---|---|

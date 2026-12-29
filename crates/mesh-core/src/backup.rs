@@ -140,6 +140,8 @@ pub fn restore_backup(backup: &Path, passphrase: &str, db_path: &Path, db_key: &
     // register again either way.
     store.db().set_setting(crate::core::PUSH_ENDPOINT, None)?;
     store.db().reregister_all()?;
+    // The codes the old phone gave out lead there, or nowhere.
+    store.db().end_invite_passes()?;
     // Never encrypt on a rolled-back chain: the next message to each contact
     // opens a fresh session instead (key reuse otherwise, see module docs).
     store.db().retire_sessions_for_sending()?;

@@ -15,10 +15,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mesh_proto::{MediaManifest, Message};
-use mesh_store::{ContactId, ContactState, Db, DeliveryStatus, MessageId, OutboxRow, TransferState};
+use mesh_store::{ContactId, ContactState, Db, DeliveryStatus, InviteState, MessageId, OutboxRow, TransferState};
 use tokio::task::JoinSet;
 
 use crate::core::{Inner, State, now_ms, send_new_card};
+use crate::event::Event;
 use crate::pass_on;
 use crate::transport::{Delivery, TransportError, UNREADABLE};
 
@@ -152,6 +153,7 @@ impl Inner {
             };
         let got_through = matches!(result, Ok(d) if d != Delivery::Unreadable);
         let unreachable = matches!(result, Err(TransportError::Unreachable(_)));
+        let refused = result == Err(TransportError::PassRefused);
         // Hold the lock until the status event is out, so it is ordered
         // with every other change (a receipt's `Delivered` can't overtake
         // our `Sent`).
@@ -182,6 +184,9 @@ impl Inner {
                 Outcome::Retry(now + delay.as_millis() as u64, UNREADABLE.into())
             }
             Err(TransportError::Rejected(e)) => Outcome::Fail(e),
+            // At once, the way everything else goes: perhaps they have added
+            // us meanwhile.
+            Err(e @ TransportError::PassRefused) => Outcome::Retry(now, e.to_string()),
             Err(TransportError::Unreachable(e)) => {
                 if too_old {
                     Outcome::Fail(format!("expired: {e}"))
@@ -192,10 +197,25 @@ impl Inner {
             }
         };
         let State { store, me, .. } = &mut *st;
+        let mut invite = None;
         let changed = store.write(|db| {
+            // Our contact request (§6.7), as long as we wait for its answer.
+            let request = db
+                .invite(row.contact_id)?
+                .is_some_and(|i| i.state == InviteState::OnItsWay && i.request == Some(row.seq));
+            invite = match &outcome {
+                _ if !request => None,
+                Outcome::Done(_) => Some(InviteState::Delivered),
+                Outcome::Fail(_) => Some(InviteState::Refused),
+                Outcome::Retry(..) if refused => Some(InviteState::Refused),
+                Outcome::Retry(..) | Outcome::Held(_) => None,
+            };
+            if let Some(state) = invite {
+                db.set_invite_state(row.contact_id, state)?;
+            }
             // Whether others have to pass on what is for them (§5.5.7). Not
             // after one failure: a phone often is back by the next try.
-            if got_through {
+            if got_through && !request {
                 db.set_missed(row.contact_id, false)?;
             } else if unreachable && no_mailbox && row.attempts > 0 {
                 db.set_missed(row.contact_id, true)?;
@@ -293,7 +313,13 @@ impl Inner {
             // Our group messages have no single contact (§5.5.7).
             Ok(Some((id, status))) => self.emit_status(id, if row.group.is_some() { 0 } else { row.contact_id }, status),
             Ok(None) => {}
-            Err(e) => tracing::warn!(error = %e, "outbox store operation failed"),
+            Err(e) => {
+                invite = None;
+                tracing::warn!(error = %e, "outbox store operation failed");
+            }
+        }
+        if invite.is_some() {
+            let _ = self.events.send(Event::ContactChanged { contact: row.contact_id });
         }
         drop(st);
         if needs_upload {
