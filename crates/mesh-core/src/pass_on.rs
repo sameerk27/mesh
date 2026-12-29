@@ -9,7 +9,8 @@
 //!
 //! The outbox always has the envelope for the member itself. Whoever is in
 //! between gets a copy, wrapped for them, from [`hand_out`]. So we can still
-//! get through to the member first, or ask somebody else instead.
+//! get through to the member first, or ask somebody else instead. The entry
+//! goes once somebody has a copy who is sure to have a way to the member.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -19,10 +20,10 @@ use mesh_proto::{
     ContactCard, Envelope, GroupForward, GroupRole, Message, PROTOCOL_VERSION, SignedGroupCard, card_features,
     payload::Body,
 };
-use mesh_store::{ContactId, ContactRow, ContactState, Db, GroupLine, GroupRef, GroupState, MessageId};
+use mesh_store::{ContactId, ContactRow, ContactState, Db, GroupLine, GroupRef, GroupState, MessageId, OutboxRow};
 
 use crate::core::{Me, card_of, payload, route_of, seal_next};
-use crate::groups::was_member;
+use crate::groups::{invite_key, was_member};
 use crate::transport::Route;
 use crate::{CoreError, MeshCore, Result};
 
@@ -68,29 +69,66 @@ pub(crate) fn reachable(db: &Db<'_>, g: GroupRef, c: &ContactRow) -> Result<bool
     })
 }
 
-/// Who can pass an envelope on to `member` of `g`, best first: whoever added
-/// them, as those two are contacts, or who added that one, and so on; then who
-/// added us, and at last any admin. Those we couldn't reach lately come after
-/// the others. Not `asker`, who couldn't do it themselves. At most `most`, and
-/// only those we have a way to ourselves.
+/// Everybody that `ik` came to `g` through, nearest first: who added them, who
+/// added that one, and so on, as long as they are all still in the group.
+fn added_through(db: &Db<'_>, g: GroupRef, ik: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+    let mut found = Vec::new();
+    let mut at = *ik;
+    while let Some(by) = db.group_adder(g, &at)? {
+        if by == *ik || found.contains(&by) || db.group_member(g, &by)?.is_none() {
+            break;
+        }
+        found.push(by);
+        at = by;
+    }
+    Ok(found)
+}
+
+/// The members between us and `member` of `g`, best first. Whoever added a
+/// member is their contact, so these have a way to `member`, step by step.
+/// None if somebody on the way has left. What others can do, we don't know.
+fn on_the_way(db: &Db<'_>, me: &[u8; 32], g: GroupRef, member: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+    let mut theirs = added_through(db, g, member)?;
+    // They came through us: whoever is beyond would only ask us.
+    if let Some(i) = theirs.iter().position(|ik| ik == me) {
+        theirs.truncate(i);
+        return Ok(theirs);
+    }
+    let ours = added_through(db, g, me)?;
+    if !ours.iter().any(|ik| ik == member || theirs.contains(ik)) {
+        return Ok(Vec::new());
+    }
+    for ik in ours {
+        if ik != *member && !theirs.contains(&ik) {
+            theirs.push(ik);
+        }
+    }
+    Ok(theirs)
+}
+
+/// Whether the member who took `copy` is sure to have a way to whom it is for.
+pub(crate) fn gets_through(db: &Db<'_>, me: &[u8; 32], copy: &OutboxRow) -> Result<bool> {
+    let (Some(hop), Some(to), Some(g)) = (db.contact(copy.contact_id)?, db.contact(copy.recipient())?, copy.group)
+    else {
+        return Ok(false);
+    };
+    Ok(on_the_way(db, me, g, &to.identity_key)?.contains(&hop.identity_key))
+}
+
+/// Who may be able to pass an envelope on to `member` of `g`, best first:
+/// those [`on_the_way`], others that one of us came through, and at last any
+/// admin. Those we couldn't reach lately come after the others. Not `asker`,
+/// who couldn't do it themselves, and only those we have a way to ourselves.
 fn between(
     db: &Db<'_>,
     me: &[u8; 32],
     g: GroupRef,
     member: &[u8; 32],
     asker: Option<&[u8; 32]>,
-    most: usize,
 ) -> Result<Vec<ContactRow>> {
-    let mut order: Vec<[u8; 32]> = Vec::new();
-    let mut at = *member;
-    while let Some(by) = db.group_adder(g, &at)? {
-        if order.contains(&by) {
-            break;
-        }
-        order.push(by);
-        at = by;
-    }
-    order.extend(db.group_adder(g, me)?);
+    let mut order = on_the_way(db, me, g, member)?;
+    order.extend(added_through(db, g, member)?);
+    order.extend(added_through(db, g, me)?);
     order.extend(db.group_members(g)?.iter().filter(|m| m.role == GroupRole::Admin as i32).map(|m| m.identity_key));
     let (mut found, mut missed): (Vec<ContactRow>, Vec<ContactRow>) = (Vec::new(), Vec::new());
     for ik in &order {
@@ -105,7 +143,6 @@ fn between(
         }
     }
     found.append(&mut missed);
-    found.truncate(most);
     Ok(found)
 }
 
@@ -117,12 +154,13 @@ pub(crate) fn next_hop(
     member: &[u8; 32],
     asker: Option<&[u8; 32]>,
 ) -> Result<Option<ContactRow>> {
-    Ok(between(db, me, g, member, asker, 1)?.pop())
+    Ok(between(db, me, g, member, asker)?.into_iter().next())
 }
 
 /// Who should get a copy of what waits in `line`, if anybody has to: a member
-/// we have no way to, or a contact of ours whom we couldn't reach lately.
-fn helper(db: &Db<'_>, me: &[u8; 32], line: &GroupLine) -> Result<Option<ContactRow>> {
+/// we have no way to, or a contact of ours whom we couldn't reach lately. If
+/// somebody `took` it already who may not get through, only somebody who does.
+fn helper(db: &Db<'_>, me: &[u8; 32], line: &GroupLine, took: bool) -> Result<Option<ContactRow>> {
     let (Some(c), Some(g)) = (db.contact(line.member)?, db.group(line.group)?) else { return Ok(None) };
     let asker = match line.passed_from {
         Some(id) => db.contact(id)?.map(|c| c.identity_key),
@@ -130,9 +168,12 @@ fn helper(db: &Db<'_>, me: &[u8; 32], line: &GroupLine) -> Result<Option<Contact
     };
     if line.passed_from.is_none() {
         // Only members pass on, and only between members. So an invite goes
-        // directly, and so does our answer to one.
+        // directly, also to somebody who was in the group before, and so does
+        // our answer to one.
         let ours = matches!(g.state, GroupState::Joined | GroupState::Left | GroupState::Removed);
-        if !ours || !was_member(db, &g, &c.identity_key)? {
+        let invited = db.group_member(g.id, &c.identity_key)?.is_none()
+            && db.setting(&invite_key(g.id, &c.identity_key))?.is_some();
+        if !ours || invited || !was_member(db, &g, &c.identity_key)? {
             return Ok(None);
         }
     }
@@ -141,7 +182,12 @@ fn helper(db: &Db<'_>, me: &[u8; 32], line: &GroupLine) -> Result<Option<Contact
     if reachable(db, g.id, &c)? && (line.passed_from.is_some() || !db.missed(c.id)?) {
         return Ok(None);
     }
-    next_hop(db, me, g.id, &c.identity_key, asker.as_ref())
+    let mut found = between(db, me, g.id, &c.identity_key, asker.as_ref())?;
+    if took {
+        let sure = on_the_way(db, me, g.id, &c.identity_key)?;
+        found.retain(|c| sure.contains(&c.identity_key));
+    }
+    Ok(found.into_iter().next())
 }
 
 /// See to it that all that waits for a member we don't get through to has a
@@ -152,7 +198,7 @@ pub(crate) fn hand_out(db: &Db<'_>, me: &mut Me, busy: &HashSet<ContactId>, now:
     // Whoever had copies waiting may be out of reach, and somebody else not.
     for (hop, line) in db.outbox_copies_stuck()? {
         if !busy.contains(&hop)
-            && let Some(better) = helper(db, &ik, &line)?
+            && let Some(better) = helper(db, &ik, &line, false)?
             && better.id != hop
             && !db.missed(better.id)?
         {
@@ -161,12 +207,12 @@ pub(crate) fn hand_out(db: &Db<'_>, me: &mut Me, busy: &HashSet<ContactId>, now:
     }
     db.outbox_ask_again(now)?;
 
-    let mut helpers: HashMap<GroupLine, Option<ContactRow>> = HashMap::new();
+    let mut helpers: HashMap<(GroupLine, bool), Option<ContactRow>> = HashMap::new();
     let mut copies: HashMap<(ContactId, Option<ContactId>), usize> = HashMap::new();
-    for (seq, line) in db.outbox_group_waiting()? {
-        let hop = match helpers.entry(line) {
+    for (seq, line, took) in db.outbox_group_waiting()? {
+        let hop = match helpers.entry((line, took)) {
             Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => new.insert(helper(db, &ik, &line)?),
+            Entry::Vacant(new) => new.insert(helper(db, &ik, &line, took)?),
         };
         let Some(c) = hop else { continue };
         let waiting = match copies.entry((c.id, line.passed_from)) {
@@ -247,9 +293,10 @@ impl MeshCore {
         let Some(m) = db.message(id)? else { return Ok(Vec::new()) };
         let (Some(g), Some(author)) = (m.group, m.contact_id) else { return Ok(Vec::new()) };
         let Some(author) = db.contact(author)? else { return Ok(Vec::new()) };
-        between(&db, &me, g, &author.identity_key, None, MAX_HELPERS)?
+        between(&db, &me, g, &author.identity_key, None)?
             .iter()
             .filter(|c| c.state == ContactState::Accepted) // the others' phones don't let us in
+            .take(MAX_HELPERS)
             .map(route_of)
             .collect()
     }
@@ -450,5 +497,56 @@ mod tests {
         };
         assert_eq!(copies_without(dave), 0, "not in the group yet");
         assert!(copies_without(carol) > 0, "she is, and is to hear of Bob's new role");
+
+        // Nor is she any longer once she has to be invited again.
+        a.remove_group_member(g, &c.identity_key().unwrap()).unwrap();
+        a.invite_to_group(g, &[carol]).unwrap();
+        a.inner.lock().store.db().outbox_drop_forwards(bob, None).unwrap();
+        assert_eq!(copies_without(carol), 0);
+    }
+
+    /// Alice blocked Carol. What Bob asks her to pass on to Carol she gives to
+    /// somebody else, or nobody.
+    #[tokio::test]
+    async fn we_go_to_nobody_we_blocked() {
+        let [a, b, c] = group();
+        let id_of = |p: &MeshCore| {
+            let ik = p.identity_key().unwrap();
+            a.inner.lock().store.db().contact_by_identity(&ik).unwrap().unwrap().id
+        };
+        let (bob, carol) = (id_of(&b), id_of(&c));
+        a.block_contact(carol).unwrap();
+        let g = a.groups().unwrap()[0].id;
+        let head = {
+            let st = a.inner.lock();
+            let db = st.store.db();
+            let seq = db.push_passed_on(bob, carol, g, HOPS, &envelope(100), 1).unwrap();
+            db.outbox_entry(seq).unwrap().unwrap()
+        };
+        assert!(a.inner.route(&head).is_none());
+    }
+
+    /// Alice added Bob and Carol, and Carol somebody else.
+    #[tokio::test]
+    async fn who_is_sure_to_get_through() {
+        let [a, ..] = group();
+        let st = a.inner.lock();
+        let db = st.store.db();
+        let g = db.groups().unwrap().remove(0).id;
+        let me = st.me.as_ref().unwrap().ik.public();
+        let others: Vec<[u8; 32]> = db.group_members(g).unwrap().iter().map(|m| m.identity_key).filter(|ik| *ik != me).collect();
+        let (bob, carol) = (others[0], others[1]);
+        let way = |from: &[u8; 32], to: &[u8; 32]| on_the_way(&db, from, g, to).unwrap();
+        assert_eq!(way(&bob, &carol), [me], "Alice knows both");
+        assert!(way(&me, &carol).is_empty(), "they would only ask Alice");
+        assert!(way(&bob, &me).is_empty());
+        // Somebody who isn't in the group (any more), whom Carol added.
+        db.set_group_adder(g, &[9; 32], &carol).unwrap();
+        assert_eq!(way(&me, &[9; 32]), [carol]);
+        assert_eq!(way(&bob, &[9; 32]), [carol, me]);
+        assert_eq!(way(&[9; 32], &bob), [me, carol]);
+        // Whoever added this one has left.
+        db.set_group_adder(g, &[8; 32], &[9; 32]).unwrap();
+        assert!(way(&me, &[8; 32]).is_empty());
     }
 }

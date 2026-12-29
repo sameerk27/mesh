@@ -245,10 +245,12 @@ pub struct OutboxRow {
     pub next_attempt_ms: u64,
     pub created_ms: u64,
     pub last_error: Option<String>,
-    /// Somebody else has it too, or is about to: an intermittent mailbox
-    /// (§7.6.6), or a member who passes it on ([`crate::Db::push_copy`]).
-    /// Tried directly, without holding up what is behind it.
+    /// It also waits at an intermittent mailbox (§7.6.6), so we only try them
+    /// directly. It holds up nothing behind it.
     pub held: bool,
+    /// A member who passes it on has a copy, or is about to get one
+    /// ([`crate::Db::push_copy`]). It holds up nothing behind it either.
+    pub copied: bool,
     /// Group traffic: deposit in the member's inbox for this group (§5.5.7).
     pub group: Option<GroupRef>,
     /// Our card, which has changed since: the new one goes out once this one

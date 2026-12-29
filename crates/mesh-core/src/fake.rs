@@ -151,6 +151,14 @@ impl FakeNet {
         }
     }
 
+    /// Give a peer a mailbox, or take it away. With [`Self::set_address`], it
+    /// also takes what comes from those who don't know the address.
+    pub fn set_mailbox(&self, identity_key: &[u8; 32], has_mailbox: bool) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.has_mailbox = has_mailbox;
+        }
+    }
+
     /// The helper phone holding a peer's mailbox went away for good.
     pub fn lose_mailbox(&self, identity_key: &[u8; 32]) {
         if let Some(peer) = self.lock().peers.get_mut(identity_key) {
@@ -243,6 +251,13 @@ impl Transport for FakeTransport {
                 return Err(TransportError::Unreachable("unknown peer".into()));
             };
             if peer.address.as_ref().is_some_and(|a| !route.device_addrs.contains(a)) {
+                if peer.has_mailbox && !route.direct_only && !route.mailboxes.is_empty() {
+                    n.stats.mailbox += 1;
+                    if !peer.online || peer.inbox.send(envelope.clone()).is_err() {
+                        peer.mailbox.push(envelope);
+                    }
+                    return Ok(Delivery::Mailbox);
+                }
                 return Err(TransportError::Unreachable("no way to this peer".into()));
             }
             if peer.capture {

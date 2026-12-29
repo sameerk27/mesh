@@ -107,7 +107,8 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
         next_attempt_ms: r.get(5)?,
         created_ms: r.get(6)?,
         last_error: r.get(7)?,
-        held: r.get(8)?,
+        held: r.get::<_, i64>(8)? == 1,
+        copied: r.get::<_, i64>(8)? > 1,
         group: r.get(9)?,
         outdated: r.get(10)?,
         member: r.get(11)?,
@@ -865,15 +866,18 @@ impl<'c> Db<'c> {
 
     /// The group entries that somebody in between might have to pass on, as
     /// they are for somebody who isn't our contact or whom we couldn't reach
-    /// lately. Oldest first; not those that somebody has a copy of.
-    pub fn outbox_group_waiting(&self) -> Result<Vec<(i64, GroupLine)>> {
+    /// lately. Oldest first; not those that somebody has a copy of. With
+    /// `true` for one that somebody took who may not get through to them.
+    pub fn outbox_group_waiting(&self) -> Result<Vec<(i64, GroupLine, bool)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT o.seq, o.contact_id, o.group_ref, o.passed_from FROM outbox o JOIN contacts c ON c.id = o.contact_id
-             WHERE o.held = 0 AND o.member IS NULL AND o.group_ref IS NOT NULL AND (c.missed != 0 OR c.state != ?1)
-             ORDER BY o.seq",
+            "SELECT o.seq, o.contact_id, o.group_ref, o.passed_from, o.unsure
+             FROM outbox o JOIN contacts c ON c.id = o.contact_id
+             WHERE (o.held = 0 OR (o.held = 3 AND o.unsure != 0)) AND o.member IS NULL AND o.group_ref IS NOT NULL
+               AND (c.missed != 0 OR c.state != ?1)
+             ORDER BY +o.seq", // so that it goes by the index, and reads no envelope
         )?;
         let rows = stmt.query_map([ContactState::Accepted.code()], |r| {
-            Ok((r.get(0)?, GroupLine { member: r.get(1)?, group: r.get(2)?, passed_from: r.get(3)? }))
+            Ok((r.get(0)?, GroupLine { member: r.get(1)?, group: r.get(2)?, passed_from: r.get(3)? }, r.get(4)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -889,12 +893,14 @@ impl<'c> Db<'c> {
     }
 
     /// Copies that wait for somebody we couldn't reach lately: for whom, and
-    /// of what.
+    /// of what. Not when another one has a copy already: this one was asked as
+    /// they surely get through.
     pub fn outbox_copies_stuck(&self) -> Result<Vec<(ContactId, GroupLine)>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT o.contact_id, o.member, o.group_ref, o.passed_from
              FROM outbox o JOIN contacts c ON c.id = o.contact_id
-             WHERE o.held = 0 AND o.member IS NOT NULL AND c.missed != 0",
+             WHERE o.held = 0 AND o.member IS NOT NULL AND c.missed != 0
+               AND NOT EXISTS (SELECT 1 FROM outbox original WHERE original.seq = o.copy_of AND original.unsure != 0)",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get(0)?, GroupLine { member: r.get(1)?, group: r.get(2)?, passed_from: r.get(3)? }))
@@ -902,11 +908,12 @@ impl<'c> Db<'c> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Drop the copies that wait for `to`, of what waits in `line`. Their
-    /// originals wait for somebody again.
+    /// Drop those copies of `line` that are stuck at `to`. Their originals
+    /// wait for somebody again.
     pub fn outbox_take_back(&self, to: ContactId, line: &GroupLine) -> Result<()> {
         self.take_back(
-            "contact_id = ?1 AND held = 0 AND member = ?2 AND group_ref = ?3 AND passed_from IS ?4",
+            "contact_id = ?1 AND held = 0 AND member = ?2 AND group_ref = ?3 AND passed_from IS ?4
+             AND copy_of NOT IN (SELECT seq FROM outbox WHERE unsure != 0)",
             &[&to, &line.member, &line.group, &line.passed_from],
         )
     }
@@ -919,17 +926,21 @@ impl<'c> Db<'c> {
 
     fn take_back(&self, which: &str, params: &[&dyn rusqlite::ToSql]) -> Result<()> {
         self.conn.execute(
-            &format!("UPDATE outbox SET held = 0 WHERE held = 2 AND seq IN (SELECT copy_of FROM outbox WHERE {which})"),
+            &format!(
+                "UPDATE outbox SET held = iif(unsure, 3, 0)
+                 WHERE held = 2 AND seq IN (SELECT copy_of FROM outbox WHERE {which})"
+            ),
             params,
         )?;
         self.conn.execute(&format!("DELETE FROM outbox WHERE {which}"), params)?;
         Ok(())
     }
 
-    /// The copy of `original` is with somebody who passes it on. We still try
-    /// it directly.
-    pub fn outbox_copy_taken(&self, original: i64) -> Result<()> {
-        self.conn.execute("UPDATE outbox SET held = 3 WHERE seq = ?1 AND held = 2", [original])?;
+    /// The copy of `original` is with somebody who passes it on, but may not
+    /// be `sure` to get through. We still try it directly.
+    pub fn outbox_copy_taken(&self, original: i64, sure: bool) -> Result<()> {
+        self.conn
+            .execute("UPDATE outbox SET held = 3, unsure = ?2 WHERE seq = ?1 AND held = 2", params![original, !sure])?;
         Ok(())
     }
 
@@ -946,7 +957,7 @@ impl<'c> Db<'c> {
     /// Entries whose copy was lost and that are due wait for somebody again.
     pub fn outbox_ask_again(&self, now_ms: u64) -> Result<usize> {
         Ok(self.conn.execute(
-            "UPDATE outbox SET held = 0
+            "UPDATE outbox SET held = iif(unsure, 3, 0)
              WHERE seq IN (SELECT seq FROM outbox WHERE held = 2) AND next_attempt_ms <= ?1
                AND NOT EXISTS (SELECT 1 FROM outbox copy WHERE copy.copy_of = outbox.seq)",
             [now_ms],
@@ -2164,12 +2175,13 @@ mod tests {
         db.set_missed(b, true).unwrap();
         assert!(db.missed(b).unwrap() && !db.missed(c).unwrap());
         let waiting = db.outbox_group_waiting().unwrap();
-        assert_eq!(waiting, [(second, line(Some(a))), (other, line(Some(c))), (own, line(None))]);
+        assert_eq!(waiting, [(second, line(Some(a)), false), (other, line(Some(c)), false), (own, line(None), false)]);
         let ours = db.push_outbox(c, None, b"card", 30).unwrap();
         let row = db.outbox_entry(own).unwrap().unwrap();
         let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
         let next = db.push_outbox_to(b, Some(g), Some(&[2; 16]), b"next", 30).unwrap();
-        assert!(db.outbox_entry(own).unwrap().unwrap().held);
+        let copied = |seq| db.outbox_entry(seq).unwrap().unwrap().copied;
+        assert!(copied(own) && !db.outbox_entry(own).unwrap().unwrap().held, "in no mailbox");
         assert!([own, next, ours].iter().all(|seq| heads().contains(seq)), "the original holds up nothing");
         assert!(!heads().contains(&copy));
         assert!(db.outbox_remove(ours).unwrap());
@@ -2187,10 +2199,10 @@ mod tests {
         assert!(stuck.len() == 2 && stuck.contains(&(c, line(None))) && stuck.contains(&(c, line(Some(a)))));
         db.outbox_take_back(c, &line(None)).unwrap();
         assert!(db.outbox_entry(copy).unwrap().is_none() && db.outbox_entry(further).unwrap().is_some());
-        assert!(!db.outbox_entry(own).unwrap().unwrap().held);
+        assert!(!copied(own));
         assert!(!heads().contains(&next));
         db.outbox_drop_forwards(c, Some(g)).unwrap();
-        assert!(db.outbox_entry(further).unwrap().is_none() && !db.outbox_entry(second).unwrap().unwrap().held);
+        assert!(db.outbox_entry(further).unwrap().is_none() && !copied(second));
 
         // A copy that got lost: somebody gets another one, but not at once.
         let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
@@ -2198,13 +2210,24 @@ mod tests {
         db.outbox_remove(copy).unwrap();
         db.outbox_copy_lost(own, 1000).unwrap();
         assert_eq!((db.outbox_ask_again(999).unwrap(), db.outbox_ask_again(1000).unwrap()), (0, 1));
-        // One that c took: we still try the original, and nobody else gets it.
+        // One that c took: we still try the original. Who is sure to get
+        // through may have one too, and keeps it although we miss them.
         let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
         assert!(db.outbox_has_copy(own).unwrap());
         db.outbox_remove(copy).unwrap();
-        db.outbox_copy_taken(own).unwrap();
+        db.outbox_copy_taken(own, false).unwrap();
+        assert!(heads().contains(&own) && db.outbox_group_waiting().unwrap().contains(&(own, line(None), true)));
+        let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
+        assert!(db.missed(c).unwrap() && db.outbox_copies_stuck().unwrap().is_empty());
+        db.outbox_take_back(c, &line(None)).unwrap();
+        assert!(db.outbox_entry(copy).unwrap().is_some());
+        db.outbox_drop_forwards(c, None).unwrap();
+        assert!(db.outbox_entry(copy).unwrap().is_none() && copied(own), "somebody still has one");
+        let copy = db.push_copy(c, &row, b"copy", 30).unwrap();
+        db.outbox_remove(copy).unwrap();
+        db.outbox_copy_taken(own, true).unwrap();
         assert_eq!(db.outbox_ask_again(u64::from(u32::MAX)).unwrap(), 0);
-        assert!(heads().contains(&own) && !db.outbox_group_waiting().unwrap().iter().any(|(seq, _)| *seq == own));
+        assert!(heads().contains(&own) && !db.outbox_group_waiting().unwrap().iter().any(|(seq, ..)| *seq == own));
 
         // Somebody connected to us, or we are on another network.
         db.retry_contact_now(b, 40).unwrap();

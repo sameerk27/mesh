@@ -1055,6 +1055,98 @@ async fn another_admin_passes_on_when_the_first_is_gone() {
     }
 }
 
+/// Erin knows only Carol, who added her and is offline. Dave takes what Alice
+/// writes to Erin, as he is an admin, but has no way to her. So Carol gets it
+/// too when she is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn somebody_who_knows_no_way_is_not_the_last_to_be_asked() {
+    let net = FakeNet::new(0xF17, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let d = Peer::without_node(&net, "Dave", 'd');
+    let e = Peer::without_node(&net, "Erin", 'e');
+    let (gid, refs) = form_group(&a, &[&c, &d], "No way").await;
+    a.core.set_group_role(refs[0], &c.ik, GroupRole::Admin).unwrap();
+    a.core.set_group_role(refs[0], &d.ik, GroupRole::Admin).unwrap();
+    until("both are admins", 30, || settled(&net, &[&a, &c, &d], &gid, 3)).await;
+    let ge = add_member(&c, &e, &gid).await;
+    until("quiet", 30, || settled(&net, &[&a, &c, &d, &e], &gid, 4)).await;
+
+    net.set_online(&c.ik, false);
+    let id = a.core.send_group_text(refs[0], "are you there?", None).unwrap();
+    let status = || {
+        let all = a.core.message_receipts(&id).unwrap();
+        all.into_iter().find(|(who, _)| a.core.contact(*who).unwrap().identity_key == e.ik).unwrap().1
+    };
+    until("Dave has it", 30, || status() == DeliveryStatus::Mailbox).await;
+    assert!(e.texts(ge).is_empty());
+    net.set_online(&c.ik, true);
+    until("Erin has it", 30, || e.texts(ge) == ["are you there?"]).await;
+    until("Alice knows", 30, || status() == DeliveryStatus::Delivered).await;
+    until("nothing is left at Alice's", 30, || a.core.outbox_len().unwrap() == 0).await;
+    for p in [a, c, d, e] {
+        p.stop().await;
+    }
+}
+
+/// Bob is an admin and takes what is for Carol, who is offline, but he has no
+/// way to her. Alice, whose contact she is, still tells her herself: that a
+/// message is gone, and that she was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_contact_still_hears_of_deletes_and_removals() {
+    let net = FakeNet::new(0xF18, Faults::default());
+    let a = Peer::without_node(&net, "Alice", 'a');
+    let b = Peer::without_node(&net, "Bob", 'b');
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let (gid, refs) = form_group(&a, &[&b, &c], "Taken back").await;
+    a.core.set_group_role(refs[0], &b.ik, GroupRole::Admin).unwrap();
+    let id = a.core.send_group_text(refs[0], "oops", None).unwrap();
+    until("both have it", 30, || b.texts(refs[1]).len() == 1 && c.texts(refs[2]).len() == 1).await;
+    until("quiet", 30, || settled(&net, &[&a, &b, &c], &gid, 3)).await;
+
+    net.set_online(&c.ik, false);
+    a.core.delete_for_everyone(&id).unwrap();
+    until("Bob took it for Carol", 30, || b.core.outbox_len().unwrap() == 1 && b.texts(refs[1]).is_empty()).await;
+    net.set_online(&c.ik, true);
+    until("it is gone at Carol's", 30, || c.texts(refs[2]).is_empty()).await;
+    until("nothing is left at Alice's", 30, || a.core.outbox_len().unwrap() == 0).await;
+
+    net.set_online(&c.ik, false);
+    a.core.remove_group_member(refs[0], &c.ik).unwrap();
+    until("Bob took that for Carol, too", 30, || {
+        converged(&[&a, &b], &gid, 2) && b.core.outbox_len().unwrap() == 2
+    })
+    .await;
+    net.set_online(&c.ik, true);
+    until("Carol knows", 30, || c.group(&gid).unwrap().state == GroupState::Removed).await;
+    for p in [a, b, c] {
+        p.stop().await;
+    }
+}
+
+/// Carol passes on between Bob and Erin, and is offline. Then Erin gets a
+/// node: what waits for Carol goes to Erin's mailbox instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_mailbox_takes_what_waits_for_somebody_in_between() {
+    let net = FakeNet::new(0xF19, Faults::default());
+    let c = Peer::without_node(&net, "Carol", 'c');
+    let b = Peer::new(&net, "Bob");
+    let e = Peer::without_node(&net, "Erin", 'e');
+    let (gid, refs) = form_group(&c, &[&b, &e], "Own mailbox").await;
+    until("quiet", 30, || settled(&net, &[&b, &c, &e], &gid, 3)).await;
+
+    net.set_online(&c.ik, false);
+    b.core.send_group_text(refs[1], "one", None).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(e.texts(refs[2]).is_empty());
+    net.set_mailbox(&e.ik, true);
+    e.core.add_node(NODE).unwrap();
+    until("Erin has it", 30, || e.texts(refs[2]) == ["one"]).await;
+    for p in [b, c, e] {
+        p.stop().await;
+    }
+}
+
 /// Alice invited Carol and went offline. Dave, an admin too, could be reached,
 /// but he can do nothing with Carol's answer: it waits for Alice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

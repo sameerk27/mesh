@@ -325,7 +325,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Settings key recording that we invited `ik` (only invitees may join).
-fn invite_key(g: GroupRef, ik: &[u8]) -> String {
+pub(crate) fn invite_key(g: GroupRef, ik: &[u8]) -> String {
     format!("group_invite:{g}:{}", hex(ik))
 }
 
@@ -916,8 +916,9 @@ impl<'a, 'c> Cx<'a, 'c> {
         Ok(out)
     }
 
-    /// The other end of [`Self::adders`]. It only says whom to ask first when
-    /// we can't reach a member, so a wrong one does no harm.
+    /// The other end of [`Self::adders`]. It only says whom to ask when we
+    /// can't reach a member. A wrong one can keep what we write from them, as
+    /// can whoever passes it on, but nobody else gets to read it.
     fn learn_adders(&mut self, g: GroupRef, s: &GroupSnapshot, adders: Vec<GroupAdder>) -> Result<()> {
         for a in adders {
             if find(s, &a.identity_key).is_some() {

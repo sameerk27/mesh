@@ -53,7 +53,12 @@ pub(crate) async fn run(inner: Arc<Inner>) {
                 next_due = Some(next_due.map_or(head.next_attempt_ms, |d| d.min(head.next_attempt_ms)));
                 continue;
             }
-            let Some(mut route) = inner.route(&head) else { continue };
+            let Some(mut route) = inner.route(&head) else {
+                // It waits for somebody else to take it, but not forever.
+                let nowhere = Err(TransportError::Unreachable("no way to them from here".into()));
+                inner.on_send_result(&head, None, nowhere, inner.config.retry_cap, false);
+                continue;
+            };
             route.direct_only = head.held;
             let mut sealed_on = None;
             if head.last_error.as_deref() == Some(UNREADABLE) {
@@ -72,8 +77,8 @@ pub(crate) async fn run(inner: Arc<Inner>) {
                     }
                 }
             }
-            // One that is held also waits at their helper, so no hurry.
-            let cap = if route.device_addrs.is_empty() || head.held {
+            // Somebody else has it for them, too, so no hurry.
+            let cap = if route.device_addrs.is_empty() || head.held || head.copied {
                 inner.config.retry_cap
             } else {
                 inner.config.retry_cap.min(inner.config.retry_cap_onion)
@@ -221,16 +226,22 @@ impl Inner {
                 && let Some(entry) = db.outbox_entry(original)?
             {
                 match &outcome {
-                    // A contact may be back before the message gets to them
-                    // this way, or never get it this way: whoever has it may
-                    // drop it. So we keep trying until their receipt comes.
-                    // Keys, commits and receipts we don't: what is lost of
-                    // those they ask for again.
-                    Outcome::Done(_) if entry.passed_from.is_none() && entry.message_id.is_some() && is_contact(db, row)? => {
-                        db.outbox_copy_taken(original)?;
-                    }
+                    // Whoever took it may not get through to them, unless
+                    // they are on the way there. A contact's message we keep
+                    // even then, until their receipt comes: they may be back
+                    // before it gets to them this way.
                     Outcome::Done(_) => {
-                        db.outbox_remove(original)?;
+                        let sure = match me.as_ref() {
+                            Some(me) => pass_on::gets_through(db, &me.ik.public(), row)?,
+                            None => false,
+                        };
+                        let receipt_comes =
+                            entry.passed_from.is_none() && entry.message_id.is_some() && is_contact(db, row)?;
+                        if sure && !receipt_comes {
+                            db.outbox_remove(original)?;
+                        } else {
+                            db.outbox_copy_taken(original, sure)?;
+                        }
                     }
                     Outcome::Fail(_) if too_old => {
                         db.outbox_remove(original)?;

@@ -622,16 +622,15 @@ impl Inner {
     /// How to send one outbox entry. Group traffic goes to the member's inbox
     /// for that group (§5.5.7); a group peer no longer in that group (just
     /// removed, so it still gets the commit) is reached through any group we
-    /// share, or the group card stored with them. For somebody we blocked,
-    /// there is only what others ask us to pass on, and that takes another way
-    /// ([`crate::pass_on`]).
+    /// share, or the group card stored with them. `None` for somebody we
+    /// blocked: there is only what others ask us to pass on, and that takes
+    /// another way ([`crate::pass_on`]).
     pub(crate) fn route(&self, head: &OutboxRow) -> Option<Route> {
         let st = self.lock();
         let db = st.store.db();
         let c = db.contact(head.contact_id).ok()??;
         if c.state == ContactState::Blocked {
-            let route = route_of(&c).ok()?;
-            return Some(Route { locator_secret: None, mailboxes: Vec::new(), device_addrs: Vec::new(), ..route });
+            return None;
         }
         if let Some(g) = head.group
             && let Ok(Some(m)) = db.group_member(g, &c.identity_key)

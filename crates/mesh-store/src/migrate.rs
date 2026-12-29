@@ -387,7 +387,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE outbox ADD COLUMN copy_of INTEGER;
     -- When we pass this on: how many others may still do so after us.
     ALTER TABLE outbox ADD COLUMN hops INTEGER NOT NULL DEFAULT 0;
-    CREATE INDEX outbox_lines ON outbox(contact_id, held, member, passed_from, group_ref);
+    -- 1 when somebody took a copy who may not get through to the member.
+    ALTER TABLE outbox ADD COLUMN unsure INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX outbox_lines ON outbox(contact_id, held, member, passed_from, group_ref, unsure);
     CREATE INDEX outbox_copies ON outbox(copy_of) WHERE copy_of IS NOT NULL;
     -- 1 when their phone couldn't be reached the last few times.
     ALTER TABLE contacts ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
