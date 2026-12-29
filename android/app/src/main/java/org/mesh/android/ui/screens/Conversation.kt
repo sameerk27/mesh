@@ -85,7 +85,8 @@ import org.mesh.android.core.connected
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.ownReaction
-import org.mesh.android.core.sendCodeBack
+import org.mesh.android.core.note
+import org.mesh.android.core.sendCode
 import org.mesh.android.core.showTheyAddedUs
 import org.mesh.android.core.userMessage
 import org.mesh.android.core.words
@@ -103,6 +104,7 @@ import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
 import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.DeliveryPath
+import org.mesh.ffi.InviteStatus
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 
@@ -345,20 +347,23 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (queued > 0) {
+            val invite = c?.invite
+            if (queued > 0 || invite != null) {
                 item(key = "queued-note") {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            "Queued messages send by themselves once you and ${c?.displayName ?: "your contact"} have added each other and are both online, or sooner if they use a node.",
+                            invite?.note(c.displayName) ?: "Queued messages send by themselves once you and ${c?.displayName ?: "your contact"} have added each other and are both online, or sooner if they use a node.",
                             fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 18.sp,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 8.dp),
                         )
-                        // Nothing says yet that they added us: they may not have our code.
-                        if (c?.status == ContactStatus.ACCEPTED && !window.hasOlder && !list.showTheyAddedUs()) {
+                        // Nothing says yet that they added us: they may not have our code. Nor do they
+                        // need it, unless the one we have from them let nobody in.
+                        val needed = if (invite == null) !window.hasOlder && !list.showTheyAddedUs() else invite == InviteStatus.REFUSED
+                        if (c?.status == ContactStatus.ACCEPTED && needed) {
                             TextButton(enabled = !sendingCode, onClick = {
                                 sendingCode = true
                                 scope.launch {
-                                    attempt { repo.sendCodeBack(context) }.onFailure { error = it.userMessage() }
+                                    attempt { repo.sendCode(context, back = true) }.onFailure { error = it.userMessage() }
                                     sendingCode = false
                                 }
                             }) { Text("Send ${c.displayName} my code", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }

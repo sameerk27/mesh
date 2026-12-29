@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mesh.ffi.InviteStatus
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 
@@ -23,9 +24,17 @@ class InviteTest {
     }
 
     @Test
-    fun onlyTheFirstOneAsksForACodeBack() {
-        assertTrue(inviteText(code, back = false).contains("send me your code"))
-        assertFalse(inviteText(code, back = true).contains("send me your code"))
+    fun oneCodeIsEnough() {
+        for (back in listOf(false, true)) assertFalse(inviteText(code, back).contains("your code"))
+        assertTrue(inviteText(code, back = false).contains("once I accept it we can chat"))
+    }
+
+    @Test
+    fun whereOurRequestStands() {
+        val notes = InviteStatus.entries.map { it.note("Alice") }
+        assertEquals(notes.size, notes.distinct().size)
+        assertTrue(notes.all { it.contains("Alice") })
+        assertTrue(InviteStatus.REFUSED.note("Alice").contains("Ask for a new one, or send them yours"))
     }
 
     @Test
