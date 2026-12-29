@@ -64,6 +64,8 @@ struct Fixture {
     alice_session: String,
     alice_curve25519: [u8; 32],
     bob_curve25519: [u8; 32],
+    /// What a contact card has for a first message to him.
+    bob_fallback_key: [u8; 32],
     /// Alice's first (pre-key) message to Bob.
     prekey_ct: Vec<u8>,
     ik: IdentityKey,
@@ -76,6 +78,7 @@ fn fixture() -> &'static Fixture {
     F.get_or_init(|| {
         let mut bob = OlmAccount::new();
         let otk = bob.generate_one_time_keys(1)[0];
+        let bob_fallback_key = bob.rotate_fallback_key();
         let alice = OlmAccount::new();
         let mut a = alice.create_outbound(&bob.curve25519(), &otk).expect("outbound session");
         let bob_account = bob.pickle(&PICKLE_KEY);
@@ -90,6 +93,7 @@ fn fixture() -> &'static Fixture {
             alice_session: a.pickle(&PICKLE_KEY),
             alice_curve25519: alice.curve25519(),
             bob_curve25519: bob.curve25519(),
+            bob_fallback_key,
             prekey_ct,
             ik: IdentityKey::generate(),
         }
@@ -125,6 +129,17 @@ pub fn envelope_open(data: &[u8]) {
     };
     if let Some(p) = plaintext {
         let _ = mesh_crypto::unpad_payload(&p);
+    }
+}
+
+/// A letter from the letterbox (§6.7), by anybody who has a code. What passes
+/// is a contact request with a card that its sender signed.
+pub fn contact_request(data: &[u8]) {
+    let mut account = OlmAccount::from_pickle(&fixture().bob_account, &PICKLE_KEY).expect("fixture pickle");
+    if let Ok((signed, card)) = mesh_crypto::open_request(&mut account, data) {
+        assert_eq!(mesh_crypto::verify_card(&signed).expect("its card verifies"), card);
+        let sender = Envelope::decode(data).ok().and_then(|e| mesh_crypto::open_envelope(&account, &e).ok());
+        assert!(sender.is_some_and(|(ik, kind, _)| ik.as_slice() == card.identity_key && kind == MessageType::PreKey));
     }
 }
 
@@ -228,6 +243,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("locator_open", locator_open),
     ("media_chunk", media_chunk),
     ("mailbox_auth", mailbox_auth),
+    ("contact_request", contact_request),
 ];
 
 pub mod seeds;

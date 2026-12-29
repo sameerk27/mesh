@@ -1,7 +1,7 @@
 //! Records and enums that cross the FFI boundary, and their conversions.
 
 use mesh_core::{
-    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, MediaMeta, MediaStatus,
+    ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, InviteState, MediaMeta, MediaStatus,
     MessageBody, MessageId, MessageView, Path, Reach, TransferState,
 };
 use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
@@ -122,6 +122,27 @@ impl From<ContactState> for ContactStatus {
     }
 }
 
+/// Where our request to a contact stands whom we added by their code (§6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InviteStatus {
+    /// Not there yet.
+    OnItsWay,
+    /// They have it, and may accept it.
+    Delivered,
+    /// Their code no longer works: somebody else used it, or it is too old.
+    Refused,
+}
+
+impl From<InviteState> for InviteStatus {
+    fn from(s: InviteState) -> Self {
+        match s {
+            InviteState::OnItsWay => Self::OnItsWay,
+            InviteState::Delivered => Self::Delivered,
+            InviteState::Refused => Self::Refused,
+        }
+    }
+}
+
 /// How the last envelope to a contact travelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DeliveryPath {
@@ -160,6 +181,10 @@ pub struct ContactItem {
     /// (§5.6). Offer none of them otherwise.
     #[uniffi(default = false)]
     pub supports_changes: bool,
+    /// We asked them with the code we added them by. `None` once they have
+    /// us as a contact too, and for a code that can't ask.
+    #[uniffi(default = None)]
+    pub invite: Option<InviteStatus>,
 }
 
 fn supports(card: &[u8], feature: u32) -> bool {
@@ -180,6 +205,7 @@ impl From<&ContactRow> for ContactItem {
             added_at: c.card_issued_at.max(c.added_at),
             supports_groups: supports(&c.card, card_features::GROUPS),
             supports_changes: supports(&c.card, card_features::CHANGES),
+            invite: c.invite.map(Into::into),
         }
     }
 }

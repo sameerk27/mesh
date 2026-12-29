@@ -2,7 +2,7 @@
 //! string almost never gets past an AEAD tag or a protobuf tag), and the
 //! smoke test mutates them.
 
-use mesh_crypto::{MessageType, OlmSession};
+use mesh_crypto::{MessageType, OlmAccount, OlmSession};
 use mesh_proto::*;
 
 use crate::{PICKLE_KEY, fixture};
@@ -49,6 +49,7 @@ fn card() -> SignedContactCard {
         display_name: "Alice".into(),
         features: 0,
         device_addrs: vec![],
+        invite_pass: vec![],
     };
     mesh_crypto::sign_card(&f.ik, &c).expect("sign card")
 }
@@ -156,6 +157,21 @@ pub fn for_target(name: &str) -> Vec<Vec<u8>> {
                 mesh_crypto::sign_key_update(&f.ik, &[2; 32], 5).encode_to_vec(),
                 mesh_crypto::certify_device(&f.ik, &[4; 32], 9).encode_to_vec(),
             ]
+        }
+        "contact_request" => {
+            let sender = OlmAccount::new();
+            let mut card = ContactCard::decode(card().card.as_slice()).expect("card");
+            card.olm_curve25519 = sender.curve25519().to_vec();
+            card.olm_ed25519 = sender.ed25519().to_vec();
+            card.device_addrs = vec!["/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001".into()];
+            let signed = mesh_crypto::sign_card(&f.ik, &card).expect("sign card");
+            let letter = |p: Payload| {
+                let mut s = sender.create_outbound(&f.bob_curve25519, &f.bob_fallback_key).expect("outbound session");
+                let (kind, ct) = s.encrypt(&mesh_crypto::pad_payload(p).expect("pad")).expect("encrypt");
+                mesh_crypto::seal_envelope(&f.bob_curve25519, &f.ik.public(), kind, &ct).expect("seal").encode_to_vec()
+            };
+            let intro = payload::Body::Intro(ContactIntro { card: Some(signed) });
+            vec![letter(Payload { body: Some(intro), ..payload() }), letter(payload())]
         }
         _ => Vec::new(),
     }

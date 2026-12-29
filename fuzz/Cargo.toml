@@ -73,3 +73,10 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "contact_request"
+path = "fuzz_targets/contact_request.rs"
+test = false
+doc = false
+bench = false
+
