@@ -12,6 +12,10 @@ pub const CARD_CONTEXT: &[u8] = b"mesh/card/v1";
 pub const QR_PREFIX: &str = "MESH1:";
 /// Prefix of a code written in a message ([`encode_text`]).
 pub const TEXT_PREFIX: &str = "MESH1-";
+/// Length of an invite pass (§6.7).
+pub const PASS_LEN: usize = 16;
+/// Key derivation context: a phone keeps this hash of a pass, not the pass.
+const PASS_CONTEXT: &str = "mesh/pass/v1";
 /// Display names are at most 64 bytes of UTF-8.
 pub const MAX_DISPLAY_NAME: usize = 64;
 /// Longest QR string we will try to parse (a v40 QR holds 4,296 alphanumerics).
@@ -36,6 +40,10 @@ fn validate(card: &ContactCard) -> Result<()> {
     if card.mailboxes.is_empty() && card.device_addrs.is_empty() {
         return Err(CryptoError::Malformed("neither a mailbox nor a device address"));
     }
+    // The pass is for the letterbox at the device address.
+    if !card.invite_pass.is_empty() && (card.invite_pass.len() != PASS_LEN || card.device_addrs.is_empty()) {
+        return Err(CryptoError::Malformed("invite_pass"));
+    }
     check_len(&card.locator_secret, "locator_secret")
 }
 
@@ -50,6 +58,9 @@ pub(crate) fn validate_group_card(card: &ContactCard) -> Result<()> {
     // That address is for contacts, which not every member is.
     if !card.device_addrs.is_empty() {
         return Err(CryptoError::Malformed("group card carries a device address"));
+    }
+    if !card.invite_pass.is_empty() {
+        return Err(CryptoError::Malformed("group card carries an invite pass"));
     }
     Ok(())
 }
@@ -83,6 +94,17 @@ fn validate_fields(card: &ContactCard) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A fresh invite pass, for one code (§6.7).
+pub fn new_invite_pass() -> [u8; PASS_LEN] {
+    crate::util::random()
+}
+
+/// What a phone keeps of a pass it gave out. Looking one up by this hash
+/// also keeps the time it takes from telling how much of a guess is right.
+pub fn pass_id(pass: &[u8; PASS_LEN]) -> [u8; 32] {
+    blake3::derive_key(PASS_CONTEXT, pass)
 }
 
 /// Validate `card` and sign it with `ik`. The card's `identity_key` must be `ik`.
@@ -225,6 +247,7 @@ mod tests {
             issued_at: 1_700_000_000,
             features: 0,
             device_addrs: vec![],
+            invite_pass: vec![],
         }
     }
 
@@ -301,6 +324,11 @@ mod tests {
             ("device IP", Box::new(|c| c.device_addrs = vec!["/ip4/203.0.113.7/tcp/4001".into()])),
             ("long device addr", Box::new(|c| c.device_addrs = vec![format!("/onion3/{}:4001", "a".repeat(200))])),
             ("3 device addrs", Box::new(|c| c.device_addrs = vec![ONION.into(); 3])),
+            ("pass without a device addr", Box::new(|c| c.invite_pass = vec![9; PASS_LEN])),
+            ("short pass", Box::new(|c| {
+                c.device_addrs = vec![ONION.into()];
+                c.invite_pass = vec![9; PASS_LEN - 1];
+            })),
         ];
         for (name, mutate) in cases {
             let mut c = base.clone();
@@ -338,6 +366,27 @@ mod tests {
         assert!(validate_group_card(&card).is_ok());
         card.locator_secret = vec![6; 32];
         assert!(sign_card(&ik, &card).is_err(), "a contact needs one of the two");
+    }
+
+    /// §6.7: a code can carry a pass, and still fits a QR that phones read.
+    #[test]
+    fn a_code_carries_an_invite_pass() {
+        let ik = IdentityKey::generate();
+        let mut card = card_for(&ik);
+        card.mailboxes.clear();
+        card.device_addrs = vec![ONION.into()];
+        let pass = new_invite_pass();
+        card.invite_pass = pass.to_vec();
+        let signed = sign_card(&ik, &card).unwrap();
+        assert!(encode_qr(&signed).len() < 800, "QR too long: {}", encode_qr(&signed).len());
+        assert_eq!(decode_text(&encode_text(&signed)).unwrap().1.invite_pass, pass);
+
+        assert_ne!(new_invite_pass(), pass);
+        assert_ne!(pass_id(&pass), pass_id(&new_invite_pass()));
+
+        card.locator_secret.clear();
+        card.device_addrs.clear();
+        assert!(validate_group_card(&card).is_err(), "never in a group");
     }
 
     #[test]

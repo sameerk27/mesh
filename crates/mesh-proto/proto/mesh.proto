@@ -21,6 +21,10 @@ message ContactCard {
   // Onion addresses of the device itself (§6.6), without /p2p/: the peer
   // there is device_key. At most 2. Never in a group card.
   repeated string device_addrs = 12;
+  // Lets one contact request into the letterbox at device_addrs (§6.7): 16
+  // bytes, or empty. Only in a code we show or send, never in a card for a
+  // contact or a group.
+  bytes  invite_pass = 13;
 }
 
 message MailboxRef {
