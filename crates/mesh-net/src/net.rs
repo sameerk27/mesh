@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::behaviour::{Behaviour, BehaviourEvent};
 use crate::caller::{InboundCaps, is_onion};
+use crate::letterbox::{LetterAnswer, Pass};
 use crate::config::{NetConfig, Reachability, RelayGate};
 use crate::{NetError, Result};
 
@@ -141,6 +142,8 @@ enum Command {
 pub struct NetHandle {
     tx: mpsc::Sender<Command>,
     peer_id: PeerId,
+    /// Set if we have Tor.
+    letters: Option<crate::tor::Letters>,
 }
 
 impl std::fmt::Debug for NetHandle {
@@ -198,6 +201,13 @@ impl NetHandle {
     pub async fn dial_owner(&self, addr: Multiaddr) -> Result<PeerId> {
         let opts = DialOpts::unknown_peer_id().address(addr).build();
         self.call(|reply| Command::Dial { opts, reply }).await?
+    }
+
+    /// Leave `letter` in the letterbox of the onion service at `addr` (§6.7).
+    /// This can take minutes; wrap in a timeout.
+    pub async fn post_letter(&self, addr: &Multiaddr, pass: Pass, letter: Vec<u8>) -> Result<LetterAnswer> {
+        let Some(letters) = &self.letters else { return Err(NetError::Dial("no Tor".into())) };
+        letters(addr, pass, letter).await
     }
 
     /// Open connections to `peer`.
@@ -335,7 +345,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
     let keypair = identity::Keypair::ed25519_from_bytes(&mut seed).map_err(|_| NetError::InvalidKey)?;
     let peer_id = keypair.public().to_peer_id();
     let build_err = |e: &dyn std::fmt::Display| NetError::Transport(e.to_string());
-    let tor = crate::tor::transport(&keypair, config.tor.as_ref()).map_err(|e| build_err(&e))?;
+    let tor = crate::tor::transport(&keypair, config.tor.as_ref(), config.letterbox.clone()).map_err(|e| build_err(&e))?;
     let (transport, relay_client) = crate::transport::build(&keypair, tor.transport).map_err(|e| build_err(&e))?;
     let behaviour = Behaviour::new(&keypair, relay_client, &config).map_err(|e| build_err(&e))?;
     let swarm_config = swarm::Config::with_tokio_executor().with_idle_connection_timeout(config.idle_timeout);
@@ -402,7 +412,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         }
     }
     tokio::spawn(driver.run(cmd_rx));
-    Ok((NetHandle { tx: cmd_tx, peer_id }, ev_rx))
+    Ok((NetHandle { tx: cmd_tx, peer_id, letters: tor.letters }, ev_rx))
 }
 
 enum ReplyReady {

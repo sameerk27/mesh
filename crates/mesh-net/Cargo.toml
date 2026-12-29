@@ -17,6 +17,7 @@ tracing.workspace = true
 arti-client = { workspace = true, optional = true }
 tor-rtcompat = { workspace = true, optional = true }
 tor-hsservice = { workspace = true, optional = true }
+tor-proto = { workspace = true, optional = true }
 tor-cell = { workspace = true, optional = true }
 safelog = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
@@ -24,10 +25,11 @@ async-trait = { workspace = true, optional = true }
 [features]
 # Dial and host Tor onion services (docs/TOR_PLAN.md). Off by default here,
 # as it adds Arti to every build and test; the Android app turns it on.
-tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:tor-hsservice", "dep:tor-cell", "dep:safelog", "dep:async-trait"]
+tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:tor-hsservice", "dep:tor-proto", "dep:tor-cell", "dep:safelog", "dep:async-trait"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util", "io-util"] }
+tokio-util = { workspace = true, features = ["compat"] }
 
 [lints]
 workspace = true

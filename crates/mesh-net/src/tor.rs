@@ -10,7 +10,9 @@ use libp2p::core::muxing::StreamMuxerBox;
 use libp2p::core::transport::{Boxed, OptionalTransport};
 use libp2p::{Multiaddr, PeerId};
 #[cfg(not(feature = "tor"))]
-use {crate::TorConfig, libp2p::identity};
+use {crate::TorConfig, crate::Letterbox, libp2p::identity};
+
+use crate::letterbox::{LetterAnswer, Pass};
 
 /// The Tor side of the transport stack (transport.rs): nothing without a
 /// [`crate::TorConfig`].
@@ -52,6 +54,11 @@ pub struct TorStatus {
 /// Reads the current [`TorStatus`].
 pub(crate) type Monitor = Box<dyn Fn() -> TorStatus + Send>;
 
+/// Leaves a letter in the letterbox of an onion service (§6.7).
+pub(crate) type Letters = std::sync::Arc<
+    dyn Fn(&Multiaddr, Pass, Vec<u8>) -> futures::future::BoxFuture<'static, crate::Result<LetterAnswer>> + Send + Sync,
+>;
+
 /// Tor, as the swarm needs it.
 pub(crate) struct Tor {
     /// None without a [`crate::TorConfig`], or when Tor failed to start.
@@ -60,17 +67,19 @@ pub(crate) struct Tor {
     pub onion: Option<Multiaddr>,
     /// Set when an onion service was asked for, even if it failed.
     pub monitor: Option<Monitor>,
+    /// Set if Tor started.
+    pub letters: Option<Letters>,
 }
 
 impl Tor {
     fn none() -> Self {
-        Self { transport: OptionalTransport::none(), onion: None, monitor: None }
+        Self { transport: OptionalTransport::none(), onion: None, monitor: None, letters: None }
     }
 }
 
 /// The Tor transport and onion service `cfg` asks for.
 #[cfg(not(feature = "tor"))]
-pub(crate) fn transport(_key: &identity::Keypair, cfg: Option<&TorConfig>) -> Result<Tor, BoxError> {
+pub(crate) fn transport(_: &identity::Keypair, cfg: Option<&TorConfig>, _: Option<Letterbox>) -> Result<Tor, BoxError> {
     match cfg {
         Some(_) => Err("this build has no Tor support (mesh-net feature `tor`)".into()),
         None => Ok(Tor::none()),
@@ -281,7 +290,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use arti_client::config::TorClientConfigBuilder;
-    use arti_client::{DataStream, DormantMode, ErrorKind, HasKind, TorAddr, TorClient};
+    use arti_client::{DataStream, DormantMode, ErrorKind, HasKind, StreamPrefs, TorAddr, TorClient};
     use futures::future::BoxFuture;
     use futures::stream::BoxStream;
     use futures::{AsyncRead, AsyncWrite, StreamExt};
@@ -298,12 +307,15 @@ mod imp {
     use tor_hsservice::config::OnionServiceConfigBuilder;
     use tor_hsservice::status::{OnionServiceStatus, Problem, State};
     use tor_hsservice::{RunningOnionService, StreamRequest, handle_rend_requests};
+    use tor_proto::stream::IncomingStreamRequest;
     use tor_rtcompat::tokio::TokioRustlsRuntime as Tokio;
     use tor_rtcompat::{CompoundRuntime, RuntimeSubstExt};
 
     use super::counted::Counted;
     use super::{BoxError, InUse, Monitor, Tor, TorState, TorStatus, Uses, doze_when_idle, onion_multiaddr, onion_target};
-    use crate::TorConfig;
+    use super::Letters;
+    use crate::letterbox::{self, LETTERBOX_PORT, Letterbox};
+    use crate::{NetError, TorConfig};
 
     /// Tokio, with the TCP connections counted.
     type Runtime = CompoundRuntime<Tokio, Tokio, Tokio, Counted<Tokio>, Tokio, Tokio, Tokio>;
@@ -333,10 +345,14 @@ mod imp {
     /// cut off: Arti replaces a single one in seconds.
     const REPAIR_MAX: Duration = Duration::from_secs(60);
 
-    pub(crate) fn transport(key: &identity::Keypair, cfg: Option<&TorConfig>) -> Result<Tor, BoxError> {
+    pub(crate) fn transport(
+        key: &identity::Keypair,
+        cfg: Option<&TorConfig>,
+        letterbox: Option<Letterbox>,
+    ) -> Result<Tor, BoxError> {
         let Some(cfg) = cfg else { return Ok(Tor::none()) };
         // Tor only adds a way in. Without it the direct addresses still work.
-        Ok(start(key, cfg).unwrap_or_else(|e| {
+        Ok(start(key, cfg, letterbox).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "Tor failed to start; running without it");
             let failed: Monitor = Box::new(|| TorStatus { state: TorState::Failed, bytes: 0 });
             Tor { monitor: cfg.onion_port.map(|_| failed), ..Tor::none() }
@@ -412,7 +428,7 @@ mod imp {
         }
     }
 
-    fn start(key: &identity::Keypair, cfg: &TorConfig) -> Result<Tor, BoxError> {
+    fn start(key: &identity::Keypair, cfg: &TorConfig, letterbox: Option<Letterbox>) -> Result<Tor, BoxError> {
         let rt = Tokio::current()?;
         let bytes = Arc::new(AtomicU64::new(0));
         let runtime = rt.with_tcp_provider(Counted { inner: rt.clone(), bytes: bytes.clone() });
@@ -447,7 +463,9 @@ mod imp {
                 tracing::info!(secs = started.elapsed().as_secs(), "Tor connected");
             });
         }
-        let mut tor = OnionTransport { client, uses, hosted: None, listening: None, _background: background };
+        let letters = letters(&client, &uses);
+        let letterbox = letterbox.map(letterbox::Host::new);
+        let mut tor = OnionTransport { client, uses, hosted: None, listening: None, letterbox, _background: background };
         let onion = cfg.onion_port.and_then(|port| {
             tor.host(&cfg.onion_name, port)
                 .inspect_err(|e| tracing::warn!(error = %e, "can't host an onion service; only dialling through Tor"))
@@ -461,7 +479,38 @@ mod imp {
             .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
         let timed = TransportTimeout::with_ingoing_timeout(upgraded, ACCEPT_TIMEOUT);
         let timed = TransportTimeout::with_outgoing_timeout(timed, DIAL_TIMEOUT);
-        Ok(Tor { transport: OptionalTransport::some(timed.boxed()), onion, monitor })
+        Ok(Tor { transport: OptionalTransport::some(timed.boxed()), onion, monitor, letters: Some(letters) })
+    }
+
+    /// Doesn't keep Tor running: that ends with the transport.
+    fn letters(client: &Arc<TorClient<Runtime>>, uses: &watch::Sender<Uses>) -> Letters {
+        let (client, uses) = (Arc::downgrade(client), uses.clone());
+        Arc::new(move |addr, pass, letter| {
+            let target = onion_target(addr).and_then(|(domain, _)| TorAddr::from((domain.as_str(), LETTERBOX_PORT)).ok());
+            let (client, used) = (client.upgrade(), InUse::new(&uses));
+            Box::pin(async move {
+                let _used = used;
+                let target = target.ok_or(NetError::Protocol("not an onion address"))?;
+                // Send the letter along with the call, without waiting for
+                // the phone to answer it: that takes a second or more.
+                let mut prefs = StreamPrefs::new();
+                prefs.optimistic();
+                let mut stream = client
+                    .ok_or(NetError::Closed)?
+                    .connect_with_prefs(target, &prefs)
+                    .await
+                    .map_err(|e| NetError::Dial(e.to_string()))?;
+                letterbox::post(&mut stream, &pass, &letter).await.map_err(|e| NetError::Request(e.to_string()))
+            })
+        })
+    }
+
+    /// The port a caller asks for.
+    fn port_of(req: &StreamRequest) -> Option<u16> {
+        match req.request() {
+            IncomingStreamRequest::Begin(begin) => Some(begin.port().get()),
+            _ => None,
+        }
     }
 
     /// A failed Tor dial or accept.
@@ -489,6 +538,8 @@ mod imp {
         uses: watch::Sender<Uses>,
         hosted: Option<Hosted>,
         listening: Option<(ListenerId, Hosted)>,
+        /// Serves the callers at [`LETTERBOX_PORT`].
+        letterbox: Option<letterbox::Host>,
         /// Connects to the Tor network, or pauses Tor when it isn't used.
         /// Stops with the transport, so a node that stopped doesn't keep a
         /// client running.
@@ -609,7 +660,8 @@ mod imp {
         }
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
-            let Some((id, h)) = self.listening.as_mut() else { return Poll::Pending };
+            let this = &mut *self;
+            let Some((id, h)) = this.listening.as_mut() else { return Poll::Pending };
             let id = *id;
             // Log each state change, with the time since launch: T0 measures
             // how long publishing takes.
@@ -638,10 +690,19 @@ mod imp {
             // No `NewAddress` event for the onion address: every behaviour
             // would see it, and identify and Kademlia would pass it on. The
             // driver has it from `transport`.
-            match h.requests.poll_next_unpin(cx) {
+            let request = loop {
+                match (h.requests.poll_next_unpin(cx), this.letterbox.as_mut()) {
+                    // These never get to libp2p.
+                    (Poll::Ready(Some(req)), Some(letterbox)) if port_of(&req) == Some(LETTERBOX_PORT) => {
+                        letterbox.serve(async move { req.accept(Connected::new_empty()).await });
+                    }
+                    (request, _) => break request,
+                }
+            };
+            match request {
                 Poll::Ready(Some(req)) => {
-                    // Any port of ours is accepted: there is one service, and
-                    // Noise decides who gets in.
+                    // Any other port of ours is accepted: there is one
+                    // service, and Noise decides who gets in.
                     let upgrade: Self::ListenerUpgrade = Box::pin(async move {
                         let stream = req.accept(Connected::new_empty()).await.map_err(err)?;
                         Ok(TorStream { stream, _used: None })
@@ -657,7 +718,7 @@ mod imp {
                     })
                 }
                 Poll::Ready(None) => {
-                    self.listening = None;
+                    this.listening = None;
                     Poll::Ready(TransportEvent::ListenerClosed { listener_id: id, reason: Ok(()) })
                 }
                 Poll::Pending => Poll::Pending,
@@ -764,8 +825,8 @@ mod tests {
             onion_name: crate::ONION_NAME.into(),
             on_demand: false,
         };
-        assert!(transport(&key, Some(&cfg)).is_err());
-        assert!(transport(&key, None).is_ok());
+        assert!(transport(&key, Some(&cfg), None).is_err());
+        assert!(transport(&key, None, None).is_ok());
     }
 
     /// Tor that can't start (here: a file where its directory should be)
