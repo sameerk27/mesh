@@ -436,12 +436,16 @@ How it works, and what differs from the T4 plan above:
   | Shared inbound bucket | `tor_callers_share_one_bucket` |
 
 - **Network test:** `crates/mesh-net/tests/tor_network.rs`. It publishes a
-  service, reaches it from a second Tor client, and restarts it to check
-  that the address stays. CI only compiles it. To run it on a PC:
+  phone's service. A stranger with a second Tor client is kept out at the
+  door, leaves a letter (PROTOCOL.md §6.7) and gets in once accepted. A
+  restart checks that the address stays. CI only compiles it. To run it on a PC:
 
   ```bash
   cargo test -p mesh-net --features tor --test tor_network -- --ignored --nocapture
   ```
+
+  `crates/mesh-core/tests/tor_invite.rs` does the same with two complete
+  apps: one adds the other's code, asks, is accepted, and they write.
 
 - **Phone test:** docs/P8_DEMO.md, section 5, with a table for the numbers
   T0 needs. There is no P9_DEMO.md, and P8 is where phone nodes are tested.
@@ -453,10 +457,11 @@ knowing besides:
 
 - **Contacts only** is checked in the swarm (`mesh-net/src/onion_gate.rs`),
   right after the handshake proves who calls. It asks the contact list each
-  time, so a block counts at once. A photographed QR code gets nobody in.
-- **Both have to add each other.** Until the second scan, a message through
-  Tor is refused and waits. On the same Wi-Fi, or with a node, a one-way
-  add works as before.
+  time, so a block counts at once. A photographed QR code gets nobody in,
+  except to leave one contact request in the letterbox (PROTOCOL.md §6.7).
+- **One code is enough** since P13-f: whoever adds it asks through the
+  letterbox, and is let in once the other side accepts. With a code from an
+  older app both still have to add each other.
 - **It is for reachability first.** The gate is for Tor callers. A phone
   that is reachable at an IP address is reachable there as before, and
   someone with its code can send a contact request.

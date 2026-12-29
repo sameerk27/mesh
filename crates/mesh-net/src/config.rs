@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId};
 
+use crate::letterbox::Letterbox;
 use crate::onion_gate::OnionGate;
 
 /// Which side of the network this swarm is.
@@ -227,6 +228,9 @@ pub struct NetConfig {
     /// Who may call our onion service. `None`: whoever has its address, as
     /// for a node that keeps other people's mail.
     pub onion_gate: Option<OnionGate>,
+    /// Takes contact requests from strangers at our onion service (§6.7).
+    /// `None`: it has no letterbox, as a node's hasn't.
+    pub letterbox: Option<Letterbox>,
 }
 
 impl NetConfig {
@@ -262,6 +266,7 @@ impl NetConfig {
             limits: ConnLimits::client(),
             tor: None,
             onion_gate: None,
+            letterbox: None,
         }
     }
 

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mesh_crypto::{decode_node_pairing, locator_epoch, locator_record_key, seal_locator, verify_one_time_key};
 use mesh_net::mailbox::{signed_keys_request, signed_mailbox_request};
 use mesh_net::{
-    Multiaddr, NetConfig, NetEvent, NetHandle, OnionGate, PeerId, is_onion, peer_id_from_device_key, peer_of,
+    LetterAnswer, Letterbox, Multiaddr, NetConfig, NetEvent, NetHandle, OnionGate, PeerId, is_onion, peer_id_from_device_key, peer_of,
 };
 use mesh_proto::{
     AdmPair, AdmSetAllowlist, AdmSetScope, AdmStats, AdmUnpair, AdminResponse, AllowedContact, ChunkResponse,
@@ -181,6 +181,15 @@ impl Agent {
         cfg.net.onion_gate = Some(OnionGate::new(move |caller| {
             core.get().and_then(Weak::upgrade).is_some_and(|core| core.is_contacts_device(|dk| is_peer(dk, caller)))
         }));
+        // Next to that door, the letterbox for contact requests (§6.7).
+        let desk: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+        let (known, taken) = (desk.clone(), desk.clone());
+        cfg.net.letterbox = Some(Letterbox::new(
+            move |pass| known.get().and_then(Weak::upgrade)?.core.knows_pass(pass),
+            move |pass, letter| {
+                taken.get().and_then(Weak::upgrade).map_or(LetterAnswer::Later, |s| s.core.receive_letter(pass, letter))
+            },
+        ));
         let (net, events) = mesh_net::spawn(&identity.dk_secret, cfg.net.clone())?;
         let policy =
             Policy { tor: cfg.net.tor.is_some(), force_relay: cfg.force_relay, force_mailbox: cfg.force_mailbox };
@@ -208,6 +217,7 @@ impl Agent {
             greet_lock: Mutex::new(()),
             admin_ts: AtomicU64::new(0),
         });
+        let _ = desk.set(Arc::downgrade(&shared));
         let tasks = vec![
             tokio::spawn(event_loop(shared.clone(), events)),
             tokio::spawn(locator_loop(shared.clone())),

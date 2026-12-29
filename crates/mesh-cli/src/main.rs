@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use mesh_core::{
-    Agent, AgentConfig, Config, ContactId, ContactState, DeliveryStatus, Event, MediaMeta, MeshCore, MessageBody,
+    Agent, AgentConfig, Config, ContactId, ContactState, DeliveryStatus, Event, InviteState, MediaMeta, MeshCore, MessageBody,
     MessageId, Offline, Store, TransferState,
 };
 use mesh_net::{Multiaddr, NetConfig, TorConfig, peer_of};
@@ -310,7 +310,12 @@ async fn main() -> Res {
             let core = offline(&cli.data)?;
             for c in core.contacts()? {
                 let state = match c.state {
-                    ContactState::Accepted => "",
+                    ContactState::Accepted => match c.invite {
+                        None => "",
+                        Some(InviteState::OnItsWay) => " (our request is on its way)",
+                        Some(InviteState::Delivered) => " (has our request)",
+                        Some(InviteState::Refused) => " (their code no longer works)",
+                    },
                     ContactState::Request => " (request)",
                     ContactState::Blocked => " (blocked)",
                     ContactState::GroupPeer => " (group member)",

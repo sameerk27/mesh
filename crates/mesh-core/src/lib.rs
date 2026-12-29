@@ -32,7 +32,7 @@ pub use groups::{GroupMemberView, GroupView, Reach};
 pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta, clean_file_name};
 pub use mesh_proto::GroupRole;
 pub use mesh_store::{
-    ContactId, ContactRow, ContactState, DeliveryStatus, GroupId, GroupRef, GroupState, MessageId, NodeKind, NodeRow,
+    ContactId, ContactRow, ContactState, DeliveryStatus, GroupId, GroupRef, GroupState, InviteState, MessageId, NodeKind, NodeRow,
     Store, TransferState,
 };
 pub use outbox::backoff;

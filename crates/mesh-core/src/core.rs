@@ -12,17 +12,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{
     DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_text,
-    encode_qr, open_envelope, pad_payload, prekey_info, safety_number, seal_envelope, sign_card, sign_group_card,
+    encode_qr, new_invite_pass, open_envelope, open_request, pad_payload, pass_id, prekey_info, safety_number, seal_envelope, sign_card, sign_group_card,
     sign_key_update, sign_admin_request, sign_friend_proof, sign_locator, sign_one_time_key, unpad_payload,
     verify_card,
 };
+use mesh_net::{LetterAnswer, Pass};
 use mesh_proto::{
     AdminRequest, ContactCard, ContactIntro, Envelope, FriendProof, KeyUpdate, Locator, MailboxRef, Message,
     PROTOCOL_VERSION, Payload, ProfileUpdate, Receipt, SignedContactCard, SignedGroupCard, SignedOneTimeKey, Text, Typing, admin_request,
     availability, card_features, payload::Body, receipt::Kind,
 };
 use mesh_store::{
-    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, MessageCursor, MessageId,
+    ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, IdentityRow, InboxSync, InvitePass, InviteState, MessageCursor, MessageId,
     MessageKind, MessageRow, NewContact, NodeKind, NodeRow, OutboxRow, ReceiptKind, SessionRow, Store,
     TransferState,
 };
@@ -57,6 +58,8 @@ pub struct Config {
     /// default: the app applies the user's rules (§8.3 step 4) and calls
     /// [`MeshCore::request_download`].
     pub auto_download: bool,
+    /// How long the invite pass in a code of ours lets somebody in (§6.7: 7 days).
+    pub invite_ttl: Duration,
 }
 
 impl Default for Config {
@@ -69,6 +72,7 @@ impl Default for Config {
             event_capacity: 1024,
             receipt_batch: 256,
             auto_download: false,
+            invite_ttl: Duration::from_secs(7 * 86_400),
         }
     }
 }
@@ -139,15 +143,19 @@ fn note_removed_sessions(db: &Db<'_>, identity_key: &[u8; 32], sessions: Vec<Str
     Ok(())
 }
 
-/// Send a contact our current card if we removed them before: they may only
-/// have the one from then, which no longer leads to us.
-fn send_card_after_removal(db: &Db<'_>, me: &mut Me, contact: ContactId) -> Result<()> {
+/// We accepted `contact`: they get our card. It tells their app that we did
+/// (§6.7), and if we removed them before, they may only have the one from
+/// then, which no longer leads to us.
+fn send_card_on_accept(db: &Db<'_>, me: &mut Me, contact: ContactId) -> Result<()> {
     let c = db.contact(contact)?.ok_or(CoreError::NoSuchContact)?;
-    if removed_sessions(db, &c.identity_key)?.is_none() || !has_address(db)? {
+    if !has_address(db)? {
         return Ok(());
     }
     enqueue_card(db, me, &c)
 }
+
+/// How many of the invite passes we gave out we keep (§6.7).
+const KEEP_PASSES: usize = 200;
 
 /// The name our onion service is kept under ([`mesh_net::TorConfig::onion_name`]).
 /// A new one after each block, so a new address: the blocked contact knows
@@ -194,6 +202,14 @@ pub(crate) struct Me {
 }
 
 impl Me {
+    /// Go back to the stored Olm account, after a transaction that used one
+    /// of its keys in memory didn't commit.
+    fn reload_olm(&mut self, db: &Db<'_>) -> Result<()> {
+        let stored = db.identity()?.ok_or(CoreError::NoIdentity)?;
+        self.olm = OlmAccount::from_pickle(&stored.olm_account, &self.pickle_key)?;
+        Ok(())
+    }
+
     fn from_row(row: &IdentityRow) -> Result<Self> {
         Ok(Self {
             ik: IdentityKey::from_secret_bytes(&row.ik_secret),
@@ -213,7 +229,10 @@ impl Me {
     /// node they have none on gets a new one: so a contact keeps one inbox
     /// per node, and a card re-sent because a node moved (§7.6.9) changes
     /// only the address.
-    fn make_card(&self, db: &Db<'_>, contact: Option<ContactId>) -> Result<SignedContactCard> {
+    ///
+    /// `pass` lets one stranger in with a contact request (§6.7), so it is
+    /// only for a card that we show or send ourselves.
+    fn make_card(&self, db: &Db<'_>, contact: Option<ContactId>, pass: Option<Pass>) -> Result<SignedContactCard> {
         let now = now_ms() / 1000;
         let bound = match contact {
             Some(c) => db.contact_inboxes(c)?,
@@ -252,6 +271,7 @@ impl Me {
             issued_at: now,
             features: FEATURES,
             device_addrs,
+            invite_pass: pass.map(Vec::from).unwrap_or_default(),
         };
         Ok(sign_card(&self.ik, &card)?)
     }
@@ -312,6 +332,7 @@ impl Me {
             features: FEATURES,
             // For contacts only, which not every member is.
             device_addrs: Vec::new(),
+            invite_pass: Vec::new(),
         };
         Ok(sign_group_card(&self.ik, group_id, &card)?)
     }
@@ -378,13 +399,14 @@ pub(crate) fn pick_mailboxes(nodes: Vec<NodeRow>) -> Vec<NodeRow> {
     nodes
 }
 
-/// Every node address in a non-blocked contact's card (§7.6.7), except onion
-/// addresses: these are bootstrap candidates, and joining the DHT isn't
-/// worth starting Tor for.
+/// Every node address in the card of a contact we accepted (§7.6.7), except
+/// onion addresses: these are bootstrap candidates, and joining the DHT isn't
+/// worth starting Tor for. Not those in a contact request: we would connect to
+/// whatever address a stranger wrote there.
 pub(crate) fn contact_node_addrs(db: &Db<'_>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for c in db.contacts()? {
-        if matches!(c.state, ContactState::Blocked | ContactState::GroupPeer) {
+        if c.state != ContactState::Accepted {
             continue;
         }
         if let Ok(card) = card_of(&c) {
@@ -543,6 +565,7 @@ pub(crate) fn route_of(c: &ContactRow) -> Result<Route> {
         mailboxes: card.mailboxes,
         device_addrs: card.device_addrs,
         direct_only: false,
+        pass: None,
     })
 }
 
@@ -565,6 +588,7 @@ fn group_route(c: &ContactRow, signed_group_card: &[u8]) -> Result<Route> {
         mailboxes: card.mailboxes,
         device_addrs,
         direct_only: false,
+        pass: None,
     })
 }
 
@@ -647,7 +671,15 @@ impl Inner {
                 }
             }
         }
-        route_of(&c).ok()
+        let mut route = route_of(&c).ok()?;
+        // Our contact request, which a pass from their code lets in (§6.7).
+        if c.invite == Some(InviteState::OnItsWay)
+            && let Ok(Some(invite)) = db.invite(c.id)
+            && invite.request == Some(head.seq)
+        {
+            route.pass = Some(invite.pass);
+        }
+        Some(route)
     }
 
     /// Their phone couldn't read `row` (§6.4): encrypt its message again, on
@@ -768,12 +800,25 @@ impl Inner {
             db.prune_group_pending(now.saturating_sub(crate::groups::PENDING_KEEP_MS))?;
             Ok(())
         });
+        self.expire_invites(now);
         self.tidy_changes(now);
         if let Err(e) = self.settle_after_restore() {
             tracing::warn!(error = %e, "could not tell people about the restored backup; will retry");
         }
         if let Err(e) = self.rotate_fallback_key(false) {
             tracing::warn!(error = %e, "fallback key rotation failed; will retry");
+        }
+    }
+
+    /// The passes we have from others' codes don't last (§6.7).
+    fn expire_invites(&self, now: u64) {
+        let mut st = self.lock();
+        match st.store.write(|db| Ok::<_, CoreError>(db.expire_invites(now)?)) {
+            // Under the lock, so they stay in order with other changes.
+            Ok(over) => over.into_iter().for_each(|contact| {
+                let _ = self.events.send(Event::ContactChanged { contact });
+            }),
+            Err(e) => tracing::warn!(error = %e, "could not end the invites that are over"),
         }
     }
 
@@ -841,9 +886,7 @@ impl Inner {
             });
             if let Err(e) = done {
                 // Memory follows the rolled-back store.
-                if let Some(stored) = store.db().identity()? {
-                    me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
-                }
+                me.reload_olm(&store.db())?;
                 me.fallback_key = previous;
                 return Err(e);
             }
@@ -907,10 +950,16 @@ fn set_retired_secrets(db: &Db<'_>, secrets: &[Zeroizing<[u8; 32]>]) -> Result<(
 
 /// Queue our current card (`ContactIntro`) for `c`, behind what waits already.
 fn enqueue_card(db: &Db<'_>, me: &mut Me, c: &ContactRow) -> Result<()> {
-    let card = me.make_card(db, Some(c.id))?;
+    let card = me.make_card(db, Some(c.id), None)?;
     let (env, _) = seal_next(db, me, c, None, payload(Body::Intro(ContactIntro { card: Some(card) }), None))?;
-    db.push_card(c.id, &env, now_ms())?;
-    Ok(())
+    queue_card(db, c.id, &env)
+}
+
+/// Queue an envelope with our card. If a pass of theirs waits for our contact
+/// request (§6.7), this is it.
+fn queue_card(db: &Db<'_>, contact: ContactId, envelope: &[u8]) -> Result<()> {
+    let seq = db.push_card(contact, envelope, now_ms())?;
+    Ok(db.set_invite_request(contact, seq)?)
 }
 
 /// Our card changed: `c` gets the new one. While an older one still waits
@@ -1002,6 +1051,8 @@ fn rotate_locator_secret(db: &Db<'_>, me: &mut Me) -> Result<Zeroizing<[u8; 32]>
     let fresh = Zeroizing::new(random::<32>());
     db.set_locator_secret(&fresh)?;
     db.set_setting(ONION_GENERATION, Some(&(onion_generation(db)? + 1).to_string()))?;
+    // The codes we gave out have the old address.
+    db.end_invite_passes()?;
     let mut retired = retired_secrets(db)?;
     retired.push(me.locator_secret.clone());
     let skip = retired.len().saturating_sub(MAX_RETIRED_SECRETS);
@@ -1116,14 +1167,16 @@ fn open_outbound(
     let key = one_time_key.map_or(card.fallback_key.as_slice(), |k| k.as_slice());
     let mut s = me.olm.create_outbound(&card.olm_curve25519, key)?;
     if c.state != ContactState::GroupPeer {
-        let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id))?) };
+        let intro = ContactIntro { card: Some(me.make_card(db, Some(c.id), None)?) };
         let env = seal(&mut s, me, card, payload(Body::Intro(intro), None))?;
         match group {
             // Leaving the group drops it, and with it the note that a newer
             // card has to follow.
-            Some(_) => db.push_outbox_to(c.id, group, None, &env, now_ms())?,
-            None => db.push_card(c.id, &env, now_ms())?,
-        };
+            Some(_) => {
+                db.push_outbox_to(c.id, group, None, &env, now_ms())?;
+            }
+            None => queue_card(db, c.id, &env)?,
+        }
     } else if removed_sessions(db, &c.identity_key)?.is_some() {
         // Their app may send its cards on this one too. That is no request:
         // we opened it, for a group.
@@ -1530,6 +1583,9 @@ impl MeshCore {
                 break;
             }
             let Some(c) = db.contact(id)? else { continue };
+            if c.invite.is_some() {
+                continue; // they don't let us in yet
+            }
             out.extend(route_of(&c).ok().filter(|r| !r.device_addrs.is_empty()));
         }
         Ok(out)
@@ -1637,12 +1693,22 @@ impl MeshCore {
         }
     }
 
-    /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs.
+    /// Our signed card as a `MESH1:` QR string, with fresh inbox IDs. If our
+    /// phone has an address of its own, also with a fresh invite pass, so that
+    /// whoever gets this code can ask us through Tor (§6.7).
     pub fn my_contact_card_qr(&self) -> Result<String> {
         let mut st = self.inner.lock();
         let State { store, me, .. } = &mut *st;
         let me = me.as_ref().ok_or(CoreError::NoIdentity)?;
-        let signed = store.write(|db| me.make_card(db, None))?;
+        let ttl = self.inner.config.invite_ttl.as_millis() as u64;
+        let signed = store.write(|db| {
+            let pass = if device_addrs(db)?.is_empty() { None } else { Some(new_invite_pass()) };
+            if let Some(pass) = &pass {
+                let now = now_ms();
+                db.add_invite_pass(&pass_id(pass), now + ttl, KEEP_PASSES, now)?;
+            }
+            me.make_card(db, None, pass)
+        })?;
         Ok(encode_qr(&signed))
     }
 
@@ -1677,6 +1743,13 @@ impl MeshCore {
             }
             Ok::<_, CoreError>(())
         };
+        // Whether it is over we only know by our own clock. It can't be older
+        // than the moment we got it, so that is late enough.
+        let ends_ms = now_ms() + self.inner.config.invite_ttl.as_millis() as u64;
+        let keep_pass = |db: &Db<'_>, contact: ContactId| match <Pass>::try_from(card.invite_pass.as_slice()) {
+            Ok(pass) => db.set_invite(contact, &pass, ends_ms),
+            Err(_) => db.forget_invite(contact).map(drop),
+        };
         store.write(|db| {
             if let Some(c) = db.contact_by_identity(&ik)? {
                 if c.state == ContactState::Blocked {
@@ -1694,6 +1767,7 @@ impl MeshCore {
                     // talk. Unless we have no address to put in a card.
                     if c.state != ContactState::Request && has_address(db)? {
                         db.retire_contact_sessions(c.id)?;
+                        keep_pass(db, c.id)?;
                     }
                 }
                 // Scanning someone whose request is waiting accepts it: owe
@@ -1706,7 +1780,7 @@ impl MeshCore {
                 }
                 db.set_contact_state(c.id, ContactState::Accepted)?;
                 if c.state == ContactState::Request {
-                    send_card_after_removal(db, me, c.id)?;
+                    send_card_on_accept(db, me, c.id)?;
                 }
                 return Ok(c.id);
             }
@@ -1719,6 +1793,7 @@ impl MeshCore {
                 added_at: now_ms() / 1000,
             })?;
             take_nodes(db, id)?;
+            keep_pass(db, id)?;
             Ok(id)
         })
     }
@@ -1735,7 +1810,7 @@ impl MeshCore {
     }
 
     /// Accept a contact request: its messages may now be shown, and we send
-    /// the delivery receipts we held back.
+    /// our card and the delivery receipts we held back.
     pub fn accept_contact(&self, id: ContactId) -> Result<()> {
         let mut st = self.inner.lock();
         let State { store, me, .. } = &mut *st;
@@ -1755,7 +1830,7 @@ impl MeshCore {
             if c.state == ContactState::Request
                 && let Some(me) = me
             {
-                send_card_after_removal(db, me, id)?;
+                send_card_on_accept(db, me, id)?;
             }
             Ok(())
         })?;
@@ -2305,7 +2380,12 @@ impl MeshCore {
                     return Err(CoreError::ContactNotAccepted);
                 }
                 if db.sending_session(contact)?.is_some() {
-                    return Ok(false);
+                    // Group traffic may have opened one meanwhile. But their
+                    // phone only takes a contact request on a new one (§6.7).
+                    if !db.invite(contact)?.is_some_and(|i| i.state == InviteState::OnItsWay && i.request.is_none()) {
+                        return Ok(false);
+                    }
+                    db.retire_contact_sessions(contact)?;
                 }
                 let card = card_of(&c)?;
                 open_outbound(db, me, &c, None, &card, one_time_key.as_ref())?;
@@ -2366,11 +2446,8 @@ impl MeshCore {
                     Err(e) => {
                         // The transaction rolled back, but decrypting a
                         // pre-key message may already have used a one-time
-                        // key in memory: go back to the stored account so
-                        // memory and disk agree.
-                        if let Some(stored) = store.db().identity()? {
-                            me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
-                        }
+                        // key in memory.
+                        me.reload_olm(&store.db())?;
                         // A held envelope that is now rejected for good is
                         // dropped; a local failure leaves it for next time.
                         if held_since.is_some() && !e.is_local() {
@@ -2398,6 +2475,89 @@ impl MeshCore {
         let (outcome, media) = outcome;
         self.wake_after(media);
         Ok(outcome)
+    }
+
+    /// Whether `pass` is one of the invite passes we gave out (§6.7) and not
+    /// over, used or not. `None` if we can't tell.
+    pub fn knows_pass(&self, pass: &Pass) -> Option<bool> {
+        match self.inner.lock().store.db().invite_pass(&pass_id(pass), now_ms()) {
+            Ok(pass) => Some(pass.is_some()),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not look up an invite pass");
+                None
+            }
+        }
+    }
+
+    /// Take in what somebody left in our letterbox with an invite pass
+    /// (§6.7): a contact request, and nothing else.
+    pub fn receive_letter(&self, pass: &Pass, letter: &[u8]) -> LetterAnswer {
+        let answer = self.receive_letter_inner(&pass_id(pass), letter).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not take in a letter");
+            LetterAnswer::Later
+        });
+        self.retry_held();
+        answer
+    }
+
+    /// Fails only for reasons of this phone's own; the pass is still good then.
+    fn receive_letter_inner(&self, pass: &[u8; 32], letter: &[u8]) -> Result<LetterAnswer> {
+        let hash: [u8; 32] = blake3::hash(letter).into();
+        let mut events = Vec::new();
+        let mut st = self.inner.lock();
+        let State { store, me, groups } = &mut *st;
+        let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
+        match store.db().invite_pass(pass, now_ms())? {
+            None => return Ok(LetterAnswer::No),
+            // Their answer got lost, or somebody else has the code too.
+            Some(InvitePass { used_by: Some(by) }) => {
+                return Ok(if by == hash { LetterAnswer::Taken } else { LetterAnswer::No });
+            }
+            Some(InvitePass { used_by: None }) => {}
+        }
+        // It came another way first, such as through a mailbox.
+        if store.db().is_seen(&hash)? {
+            store.db().use_invite_pass(pass, &hash)?;
+            return Ok(LetterAnswer::Taken);
+        }
+        // Before we look at who it says it is from: until it has proven that,
+        // the answer mustn't depend on what we know about them.
+        let mut copy = OlmAccount::from_pickle(&me.olm.pickle(&me.pickle_key), &me.pickle_key)?;
+        let (sender_ik, kind, ct) = match open_request(&mut copy, letter)
+            .and_then(|_| open_envelope(&me.olm, &Envelope::decode(letter)?))
+        {
+            Ok(opened) => opened,
+            Err(e) => {
+                tracing::info!(error = %e, "refusing a letter that is no contact request");
+                store.db().end_invite_pass(pass)?;
+                return Ok(LetterAnswer::No);
+            }
+        };
+        let blocked = store.db().contact_by_identity(&sender_ik)?.is_some_and(|c| c.state == ContactState::Blocked);
+        let auto = self.inner.config.auto_download;
+        let received = store.write(|db| {
+            db.use_invite_pass(pass, &hash)?;
+            receive_in_tx(db, me, groups, &hash, sender_ik, kind, &ct, auto, &mut events)
+        });
+        match received {
+            Ok(Inbound::Accepted) => {}
+            // Nobody learns that they are blocked.
+            Ok(Inbound::Dropped) if blocked => return Ok(LetterAnswer::Taken),
+            Err(e) if e.is_local() => {
+                me.reload_olm(&store.db())?;
+                return Err(e);
+            }
+            other => {
+                tracing::info!(?other, "could not use a contact request");
+                me.reload_olm(&store.db())?;
+                store.db().end_invite_pass(pass)?;
+                return Ok(LetterAnswer::No);
+            }
+        }
+        let media = self.emit_all(events);
+        drop(st);
+        self.wake_after(media);
+        Ok(LetterAnswer::Taken)
     }
 
     /// Emit the events of a committed transaction. Call it while still
@@ -2530,8 +2690,7 @@ fn receive_in_tx(
                 // Perhaps a group member added by a commit we haven't
                 // applied yet (§5.5.2): hold it, and undo the in-memory
                 // account change so a retry starts from the stored account.
-                let stored = db.identity()?.ok_or(CoreError::NoIdentity)?;
-                me.olm = OlmAccount::from_pickle(&stored.olm_account, &me.pickle_key)?;
+                me.reload_olm(db)?;
                 return Ok(Inbound::Held);
             };
             let card = verify_card(signed)?;
@@ -2571,7 +2730,7 @@ fn receive_in_tx(
     let before = events.len();
     let handled = db.savepoint(|db| {
         let p = unpad_payload(&plaintext)?;
-        handle_payload(db, me, mem, &contact, p, &session.session_id(), now, auto_download, events)
+        handle_payload(db, me, mem, &contact, p, &session.session_id(), account_changed, now, auto_download, events)
     });
     if let Err(e) = handled {
         events.truncate(before);
@@ -2589,6 +2748,7 @@ fn handle_payload(
     c: &ContactRow,
     p: Payload,
     session_id: &str,
+    new_session: bool,
     now: u64,
     auto_download: bool,
     events: &mut Vec<Event>,
@@ -2653,7 +2813,13 @@ fn handle_payload(
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                 db.set_contact_state(c.id, ContactState::Request)?;
                 events.push(Event::ContactRequest { contact: c.id, display_name: card.display_name });
-            } else if card.issued_at > c.card_issued_at
+                return Ok(());
+            }
+            // Only our contacts get our card, so they have added us: we no
+            // longer wait for that (§6.7). Unless it is one from before the
+            // code we have added them by.
+            let mut changed = card.issued_at >= c.card_issued_at && db.forget_invite(c.id)?;
+            if card.issued_at > c.card_issued_at
                 || (card.issued_at == c.card_issued_at && signed.encode_to_vec() != c.card)
             {
                 // A known contact re-sent their card (new session, or their
@@ -2664,7 +2830,20 @@ fn handle_payload(
                 if let Err(e) = db.savepoint(|db| follow_nodes(db, me, c.id, &card)) {
                     tracing::info!(error = %e, contact = c.id, "could not follow a contact's nodes");
                 }
+                changed = true;
+            }
+            if changed {
                 events.push(Event::ContactChanged { contact: c.id });
+            }
+            // Perhaps they have added us again, and wait to hear that we have
+            // them. On the session they opened, so they don't answer in turn.
+            if new_session
+                && c.state == ContactState::Accepted
+                && has_address(db)?
+                && !db.card_waits(c.id)?
+                && let Err(e) = db.savepoint(|db| enqueue_card(db, me, c))
+            {
+                tracing::info!(error = %e, contact = c.id, "could not answer with our card");
             }
             return Ok(());
         }

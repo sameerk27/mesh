@@ -8,6 +8,7 @@
 mod changes;
 mod db;
 mod groups;
+mod invites;
 mod migrate;
 mod types;
 

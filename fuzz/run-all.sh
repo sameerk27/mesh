@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 secs="${1:-86400}"
-targets=(proto_decode envelope_open olm_decrypt payload_unpad contact_card_qr locator_open media_chunk mailbox_auth)
+targets=(proto_decode envelope_open olm_decrypt payload_unpad contact_card_qr locator_open media_chunk mailbox_auth contact_request)
 
 cargo run -q -p mesh-fuzz --example seed_corpus
 mkdir -p fuzz/logs

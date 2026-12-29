@@ -8,6 +8,7 @@ mod behaviour;
 mod caller;
 pub mod codec;
 mod config;
+mod letterbox;
 pub mod mailbox;
 mod net;
 mod onion_gate;
@@ -17,6 +18,7 @@ mod unadvertised;
 
 pub use caller::{Caller, is_onion};
 pub use config::{ConnLimits, NetConfig, ONION_NAME, Reachability, RelayGate, RelayLimits, Role, TorConfig};
+pub use letterbox::{LETTERBOX_PORT, LetterAnswer, Letterbox, MAX_LETTER, Pass};
 pub use onion_gate::OnionGate;
 pub use tor::{TorState, TorStatus};
 

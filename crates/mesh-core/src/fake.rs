@@ -8,8 +8,9 @@
 //! sender's own ones) arrive shuffled, as through mailboxes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use mesh_net::{LetterAnswer, Pass};
 use mesh_proto::MsgAck;
 use tokio::sync::mpsc;
 
@@ -40,6 +41,11 @@ pub struct Stats {
 /// What a peer's device answers to an envelope, as `/mesh/msg` does.
 type Device = Arc<dyn Fn(&[u8]) -> MsgAck + Send + Sync>;
 
+/// Whom a phone without a node lets in, by identity key.
+type Door = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+/// Its letterbox (§6.7).
+type Letters = Arc<dyn Fn(&Pass, &[u8]) -> LetterAnswer + Send + Sync>;
+
 struct Peer {
     inbox: mpsc::UnboundedSender<Vec<u8>>,
     /// Asked before a send counts as delivered, instead of using `inbox`.
@@ -47,6 +53,7 @@ struct Peer {
     online: bool,
     /// Its onion address: without that in the route, no send gets through.
     address: Option<String>,
+    door: Option<(Door, Letters)>,
     has_mailbox: bool,
     /// The mailbox is a helper phone (§7.6.6).
     intermittent: bool,
@@ -102,7 +109,13 @@ impl FakeNet {
 
     /// A transport that sends into this network.
     pub fn transport(&self) -> Arc<dyn Transport> {
-        Arc::new(FakeTransport { net: self.clone() })
+        self.transport_of(Arc::default())
+    }
+
+    /// The same for the peer with the identity key `from`, once that is known:
+    /// phones with a door only open to some.
+    pub fn transport_of(&self, from: Arc<OnceLock<[u8; 32]>>) -> Arc<dyn Transport> {
+        Arc::new(FakeTransport { net: self.clone(), from })
     }
 
     /// Register a peer; envelopes for it arrive on the returned receiver.
@@ -115,6 +128,7 @@ impl FakeNet {
             device: None,
             online: true,
             address: None,
+            door: None,
             has_mailbox,
             intermittent: false,
             mailbox: Vec::new(),
@@ -148,6 +162,19 @@ impl FakeNet {
     pub fn set_address(&self, identity_key: &[u8; 32], address: &str) {
         if let Some(peer) = self.lock().peers.get_mut(identity_key) {
             peer.address = Some(address.to_owned());
+        }
+    }
+
+    /// Give a peer's phone a door that only opens to some, and a letterbox
+    /// next to it for whoever comes with an invite pass.
+    pub fn set_door(
+        &self,
+        identity_key: &[u8; 32],
+        door: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
+        letters: impl Fn(&Pass, &[u8]) -> LetterAnswer + Send + Sync + 'static,
+    ) {
+        if let Some(peer) = self.lock().peers.get_mut(identity_key) {
+            peer.door = Some((Arc::new(door), Arc::new(letters)));
         }
     }
 
@@ -229,14 +256,54 @@ impl FakeNet {
 
 struct FakeTransport {
     net: FakeNet,
+    from: Arc<OnceLock<[u8; 32]>>,
+}
+
+/// Post a letter, with the same faults as any other send.
+fn post(net: &FakeNet, letters: &Letters, pass: &Pass, letter: &[u8]) -> Result<Delivery, TransportError> {
+    let lost_ack = {
+        let mut n = net.lock();
+        n.stats.attempts += 1;
+        let faults = n.faults;
+        if n.roll(faults.drop) {
+            n.stats.dropped += 1;
+            return Err(TransportError::Unreachable("injected drop".into()));
+        }
+        n.roll(faults.lost_ack)
+    };
+    let answer = letters(pass, letter); // takes the lock of the phone's core
+    let mut n = net.lock();
+    if lost_ack {
+        n.stats.lost_acks += 1;
+        return Err(TransportError::Unreachable("injected lost answer".into()));
+    }
+    match answer {
+        LetterAnswer::Taken => {
+            n.stats.direct += 1;
+            Ok(Delivery::Direct)
+        }
+        LetterAnswer::Later => Err(TransportError::Unreachable("not now".into())),
+        LetterAnswer::No => Err(TransportError::PassRefused),
+    }
 }
 
 impl Transport for FakeTransport {
     fn send(&self, route: Route, envelope: Vec<u8>) -> BoxFuture<Result<Delivery, TransportError>> {
-        let net = self.net.clone();
+        let (net, from) = (self.net.clone(), self.from.get().copied());
         Box::pin(async move {
             // Let other tasks run between attempts, like a real network would.
             tokio::task::yield_now().await;
+            let door = net.lock().peers.get(&route.identity_key).filter(|p| p.online).and_then(|p| p.door.clone());
+            if let Some((door, letters)) = door {
+                match route.pass {
+                    Some(pass) => return post(&net, &letters, &pass, &envelope),
+                    None if !from.is_some_and(|ik| door(&ik)) => {
+                        net.lock().stats.attempts += 1;
+                        return Err(TransportError::Unreachable("not let in".into()));
+                    }
+                    None => {}
+                }
+            }
             let mut guard = net.lock();
             let n = &mut *guard;
             n.stats.attempts += 1;
@@ -329,7 +396,7 @@ mod tests {
     use super::*;
 
     fn route(ik: u8) -> Route {
-        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: None, mailboxes: vec![], device_addrs: vec![], direct_only: false }
+        Route { identity_key: [ik; 32], device_key: [0; 32], locator_secret: None, mailboxes: vec![], device_addrs: vec![], direct_only: false, pass: None }
     }
 
     #[tokio::test]

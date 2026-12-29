@@ -403,6 +403,25 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (group_ref, identity_key)
     ) WITHOUT ROWID;
     "#,
+    // v13: a contact request through Tor (§6.7).
+    r#"
+    -- The invite passes in codes we gave out, by their hash.
+    CREATE TABLE invite_passes (
+        id              BLOB    PRIMARY KEY,
+        ends_ms         INTEGER NOT NULL,
+        used_by         BLOB                       -- hash of the envelope that came with it
+    );
+
+    -- The pass from a contact's code, until we hear from them. state: 1 = our
+    -- request is on its way, 2 = it was delivered, 3 = the pass was refused.
+    CREATE TABLE invites (
+        contact_id      INTEGER PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+        pass            BLOB    NOT NULL,
+        ends_ms         INTEGER NOT NULL,
+        state           INTEGER NOT NULL,
+        request         INTEGER REFERENCES outbox(seq) ON DELETE SET NULL
+    );
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

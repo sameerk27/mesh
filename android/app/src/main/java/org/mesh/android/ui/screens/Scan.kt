@@ -67,7 +67,7 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.contactCodeInPicture
-import org.mesh.android.core.sendCodeBack
+import org.mesh.android.core.sendCode
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.attempt
@@ -243,7 +243,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
                         if (!busy) {
                             busy = true
                             scope.launch {
-                                attempt { repo.sendCodeBack(context) }
+                                attempt { repo.sendCode(context, back = true) }
                                     .onSuccess { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }
                                     .onFailure { e -> (result as? ScanResult.Added)?.let { result = it.copy(offerNote = e.userMessage()) } }
                                 busy = false
@@ -292,6 +292,8 @@ private fun ResultSheet(
             is ScanResult.Added, is ScanResult.Verified -> {
                 val c = if (r is ScanResult.Added) r.contact else (r as ScanResult.Verified).contact
                 val fromAfar = r is ScanResult.Added && r.fromAfar
+                // Their code let us ask them, so they needn't have ours.
+                val asked = c.invite != null
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Avatar(c.id, c.displayName)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -306,8 +308,11 @@ private fun ResultSheet(
                 Text(
                     when {
                         r is ScanResult.Verified -> "Codes match. ${c.displayName} is now marked as verified."
+                        c.verified && asked -> "${c.displayName} is marked as verified and gets a request from you. You can chat once " +
+                            "they accept it. If they scan your code too, you are verified on their phone as well."
                         c.verified -> "${c.displayName} is marked as verified. Show them your code next so they can add you too."
-                        fromAfar -> "You can chat once ${c.displayName} has added you too. If they don't have your code yet, send it now.\n\n" +
+                        fromAfar -> (if (asked) "${c.displayName} gets a request from you. You can chat once they accept it.\n\n"
+                        else "You can chat once ${c.displayName} has added you too. If they don't have your code yet, send it now.\n\n") +
                             "They aren't verified: a code that was sent on doesn't prove who made it. " +
                             "When you meet, open Safety number in their contact info and scan the code on their phone."
                         else -> "Did you scan this from ${c.displayName}'s phone, in person? A code someone sent you as a photo " +
@@ -332,9 +337,12 @@ private fun ResultSheet(
                     if (mode == ScanMode.VERIFY) {
                         PrimaryButton("Done", { nav.popBackStack() }, Modifier.weight(1f), height = 52.dp)
                     } else {
+                        val chat = { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }
+                        if (fromAfar && asked) PrimaryButton("Start chatting", chat, Modifier.weight(1f), height = 52.dp)
                         // They need our code as well, so that comes first.
-                        SecondaryButton("Start chatting", { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f))
-                        if (fromAfar) PrimaryButton("Send my code", { onSendCode(c) }, Modifier.weight(1f), height = 52.dp)
+                        else SecondaryButton("Start chatting", chat, Modifier.weight(1f))
+                        if (fromAfar && asked) Unit
+                        else if (fromAfar) PrimaryButton("Send my code", { onSendCode(c) }, Modifier.weight(1f), height = 52.dp)
                         else PrimaryButton("Show my code", { nav.navigate(Routes.ADD) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f), height = 52.dp)
                     }
                 }

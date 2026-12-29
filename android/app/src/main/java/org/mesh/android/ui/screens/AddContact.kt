@@ -64,7 +64,10 @@ import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.QrCode
 import org.mesh.android.ui.components.SecondaryButton
+import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.ContactItem
+import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.MeshException
 import org.mesh.ffi.torSupported
 
@@ -76,17 +79,19 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
     val me by repo.me.collectAsState()
     var paste by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf(false) }
-    var pictureError by remember { mutableStateOf<String?>(null) }
-    // Just added from a code that was sent to us: their number and name.
-    var added by rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    // Just added from a code that was sent to us: their number and name, and
+    // whether that code let us ask them.
+    var added by rememberSaveable { mutableStateOf<Triple<Long, String, Boolean>?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             reading = true
             scope.launch {
                 // Unverified, like a pasted code: a picture can come from anyone.
                 attempt { contactCodeInPicture(context, uri).let { code -> repo.io { addContact(code, false) } } }
-                    .onSuccess { repo.refresh(); added = it.id to it.displayName }
-                    .onFailure { pictureError = it.userMessage() }
+                    .onSuccess { repo.refresh(); added = it.shown() }
+                    .onFailure { problem = it.userMessage() }
                 reading = false
             }
         }
@@ -94,8 +99,12 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
     val torDialing by repo.settings.torDialing.collectAsState()
     val hasTor = remember { torSupported() }
     val hosting = hasTor && torDialing
-    // The card is made once per visit: each one carries fresh inbox IDs.
-    val card by produceState<Result<String>?>(null, hosting) {
+    // The card is made once per visit: each one carries fresh inbox IDs. And
+    // again when a request came, as the code may let in no one else then.
+    val waiting by rememberLoad(repo) { contacts().count { it.status == ContactStatus.REQUEST } }
+    val requests = waiting?.getOrDefault(0)
+    val card by produceState<Result<String>?>(null, hosting, requests) {
+        if (requests == null) return@produceState
         var tries = 0
         while (true) {
             val r = runCatching { repo.io { myCard() } }
@@ -104,6 +113,14 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
             if (!soon || ++tries >= CARD_TRIES) value = r
             if (!soon) break
             delay(2_000)
+        }
+    }
+    fun send(back: Boolean, then: () -> Unit = {}) {
+        problem = null
+        sending = true
+        scope.launch {
+            attempt { repo.sendCode(context, back) }.onSuccess { then() }.onFailure { problem = it.userMessage() }
+            sending = false
         }
     }
 
@@ -140,8 +157,8 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                 }
             }
             Text(
-                "Together? Let your friend scan this, then scan theirs. Far apart? Send your code in a message and paste theirs. " +
-                    "You can chat once you have added each other.",
+                "Let your friend scan this, or send them your code in a message. They send you a request, and you can chat once " +
+                    "you accept it. When you are together, scan their code too: then you both know who is who.",
                 textAlign = TextAlign.Center, color = Mesh.Muted, fontSize = 14.sp, lineHeight = 21.sp,
             )
             Button(
@@ -154,19 +171,17 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                 Text("  Scan their code", style = MaterialTheme.typography.labelLarge)
             }
             SecondaryButton(if (reading) "Reading the picture…" else "Scan a saved picture", enabled = !reading, onClick = {
-                pictureError = null
+                problem = null
                 repo.lock.leavingOnPurpose()
                 pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             })
-            pictureError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center) }
+            problem?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center) }
             // Without a card (no address yet, or still loading) there is nothing to share.
-            SecondaryButton("Send my code in a message", enabled = card?.isSuccess == true, onClick = {
-                card?.getOrNull()?.let { repo.sendCode(context, it, back = false) }
-            })
+            SecondaryButton("Send my code in a message", enabled = card?.isSuccess == true && !sending, onClick = { send(back = false) })
             TextButton(onClick = { paste = true }) { Text(PASTE_CODE, color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) }
             Notice(Mesh.AmberBg, Mesh.AmberInk) {
                 Icon(Icons.Outlined.WarningAmber, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text("Anyone with your code can message you, and you can block them later. Codes from text or a picture aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
+                Text("Whoever gets your code can ask to chat with you, so send it only to your friend. Codes from text or a picture aren't verified.", fontSize = 13.sp, lineHeight = 19.sp)
             }
         }
     }
@@ -175,30 +190,36 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
         PasteDialog(onDismiss = { paste = false }) { code, setError ->
             scope.launch {
                 runCatching { repo.io { addContact(code, false) } }
-                    .onSuccess { paste = false; repo.refresh(); added = it.id to it.displayName }
+                    .onSuccess { paste = false; repo.refresh(); added = it.shown() }
                     .onFailure { setError(it.userMessage()) }
             }
         }
     }
 
-    added?.let { (id, name) ->
-        val mine = card?.getOrNull()
+    added?.let { (id, name, asked) ->
         fun openChat() {
             added = null
             nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) }
         }
-        SendBackDialog(
-            name, ready = mine != null,
-            onSend = {
-                mine?.let { repo.sendCode(context, it, back = true) }
-                openChat()
-            },
-            onSkip = ::openChat,
-        )
+        if (asked) AskedDialog(name, ::openChat)
+        else SendBackDialog(name, ready = card?.isSuccess == true && !sending, onSend = { send(back = true, ::openChat) }, onSkip = ::openChat)
     }
 }
 
-/** Adding someone from afar is half of it: without our code they can't be reached, and nothing would say so. */
+private fun ContactItem.shown() = Triple(id, displayName, invite != null)
+
+/** Their code let us in with a request, so all that is left is theirs to do. */
+@Composable
+private fun AskedDialog(name: String, onDone: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("$name is added") },
+        text = { Text("$name gets a request from you. You can chat once they accept it, and they don't need your code.") },
+        confirmButton = { TextButton(onClick = onDone) { Text("Start chatting") } },
+    )
+}
+
+/** Their code can't let us in, so adding them is half of it: without our code they can't be reached, and nothing would say so. */
 @Composable
 private fun SendBackDialog(name: String, ready: Boolean, onSend: () -> Unit, onSkip: () -> Unit) {
     AlertDialog(

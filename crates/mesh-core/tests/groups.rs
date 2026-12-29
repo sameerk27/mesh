@@ -456,6 +456,7 @@ async fn contacts_without_groups_are_refused() {
         issued_at: 1,
         features: 0,
         device_addrs: vec![],
+        invite_pass: vec![],
     };
     let old = a.core.add_contact(&encode_qr(&sign_card(&ik, &card).unwrap())).unwrap();
 
@@ -1262,6 +1263,7 @@ async fn older_apps_keep_a_group_on_nodes() {
         issued_at: 1,
         features: card_features::GROUPS | card_features::CHANGES,
         device_addrs: vec![],
+        invite_pass: vec![],
     };
     let code = encode_qr(&sign_card(&ik, &card).unwrap());
     let old = a.core.add_contact(&code).unwrap();

@@ -16,6 +16,7 @@ mod media;
 mod node_admin;
 mod olm;
 mod padding;
+mod request;
 mod safety;
 mod seal;
 mod util;
@@ -25,8 +26,8 @@ pub use backup::{
     open_backup_header, seal_backup_header,
 };
 pub use card::{
-    CARD_CONTEXT, MAX_DISPLAY_NAME, MAX_QR_LEN, QR_PREFIX, TEXT_PREFIX, decode_qr, decode_text, encode_qr,
-    encode_text, sign_card, verify_card,
+    CARD_CONTEXT, MAX_DISPLAY_NAME, MAX_QR_LEN, PASS_LEN, QR_PREFIX, TEXT_PREFIX, decode_qr, decode_text, encode_qr,
+    encode_text, new_invite_pass, pass_id, sign_card, verify_card,
 };
 pub use error::{CryptoError, Result};
 pub use group::{
@@ -57,5 +58,6 @@ pub use node_admin::{
 };
 pub use olm::{MessageType, OlmAccount, OlmSession, PreKeyInfo, prekey_info};
 pub use padding::{BUCKETS, MAX_PAYLOAD, pad_payload, unpad_payload};
+pub use request::open_request;
 pub use safety::safety_number;
 pub use seal::{SEAL_CONTEXT, open_envelope, seal_envelope};

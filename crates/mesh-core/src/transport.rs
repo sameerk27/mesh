@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use mesh_net::Pass;
 use mesh_proto::{MailboxRef, MsgAck};
 
 use crate::{Inbound, Result as CoreResult};
@@ -33,6 +34,9 @@ pub struct Route {
     /// Skip mailboxes: this envelope already sits in an intermittent one and
     /// we keep trying the contact directly (§7.6.6).
     pub direct_only: bool,
+    /// The envelope is our contact request, and this lets it into the
+    /// letterbox at their onion address (§6.7).
+    pub pass: Option<Pass>,
 }
 
 /// How an envelope left this device.
@@ -80,6 +84,9 @@ pub enum TransportError {
     /// Refused for good (e.g. every mailbox deleted our inbox); the message fails.
     #[error("rejected: {0}")]
     Rejected(String),
+    /// Their phone doesn't take [`Route::pass`], or no longer (§6.7).
+    #[error("the invite pass was refused")]
+    PassRefused,
 }
 
 /// Sends one sealed envelope to one contact.

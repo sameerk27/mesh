@@ -173,6 +173,50 @@ pub struct ContactRow {
     pub state: ContactState,
     pub verified: bool,
     pub added_at: u64,
+    /// The pass in the code we added them by (§6.7), until we hear from them.
+    pub invite: Option<InviteState>,
+}
+
+/// An invite pass we gave out (§6.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitePass {
+    /// Hash of the envelope that came with it.
+    pub used_by: Option<[u8; 32]>,
+}
+
+/// What became of the invite pass in a contact's code (§6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteState {
+    /// Our request hasn't reached them yet.
+    OnItsWay,
+    /// They have it. Our contacts get their card when they accept.
+    Delivered,
+    /// The pass was used by somebody else, or is over.
+    Refused,
+}
+
+impl InviteState {
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            Self::OnItsWay => 1,
+            Self::Delivered => 2,
+            Self::Refused => 3,
+        }
+    }
+
+    pub(crate) fn from_code(code: i64) -> Option<Self> {
+        [Self::OnItsWay, Self::Delivered, Self::Refused].into_iter().find(|s| s.code() == code)
+    }
+}
+
+/// The invite pass from a contact's code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteRow {
+    pub pass: [u8; 16],
+    pub ends_ms: u64,
+    pub state: InviteState,
+    /// The outbox entry with our request, which the pass is for.
+    pub request: Option<i64>,
 }
 
 /// Fields for a new contact.

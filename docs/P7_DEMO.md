@@ -25,6 +25,7 @@ The fuzz target bodies live in `crates/mesh-fuzz`, so they build on stable and C
 | `locator_open` | DHT record values (anyone can put any bytes) |
 | `media_chunk` | A contact's manifest plus a chunk from anyone |
 | `mailbox_auth` | Signed node requests, one-time keys, key updates, device certificates |
+| `contact_request` | A letter from the letterbox (PROTOCOL §6.7): what passes is a contact request by whoever signed its card |
 
 The coverage-guided run needs Linux (or WSL) with nightly Rust:
 

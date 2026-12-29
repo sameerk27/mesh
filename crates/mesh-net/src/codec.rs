@@ -29,22 +29,26 @@ pub async fn read_frame<T: AsyncRead + Unpin>(io: &mut T, max: usize) -> io::Res
     Err(io::Error::new(io::ErrorKind::InvalidData, "length prefix too long"))
 }
 
+/// Append a frame's length prefix to `out`.
+pub(crate) fn push_len(out: &mut Vec<u8>, len: usize) {
+    let mut n = len as u64;
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            return out.push(byte);
+        }
+        out.push(byte | 0x80);
+    }
+}
+
 /// Write one frame and close the write half.
 pub async fn write_frame<T: AsyncWrite + Unpin>(io: &mut T, data: &[u8]) -> io::Result<()> {
     if data.len() > MAX_FRAME {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too large"));
     }
     let mut prefix = Vec::with_capacity(5);
-    let mut n = data.len() as u64;
-    loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
-            prefix.push(byte);
-            break;
-        }
-        prefix.push(byte | 0x80);
-    }
+    push_len(&mut prefix, data.len());
     io.write_all(&prefix).await?;
     io.write_all(data).await?;
     io.close().await

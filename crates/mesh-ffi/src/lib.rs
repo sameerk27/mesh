@@ -1085,7 +1085,8 @@ impl MeshClient {
         Ok(())
     }
 
-    /// Our `MESH1:` card for the QR code (screen 4). Registers its inboxes
+    /// Our `MESH1:` card for the QR code (screen 4). A new one each time: with
+    /// no node, it lets one person send us a request (§6.7). Registers its inboxes
     /// with our mailbox nodes before returning when we are online.
     pub async fn my_card(&self) -> Result<String> {
         self.run(|s| async move {

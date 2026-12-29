@@ -131,16 +131,28 @@ Write the design into PROTOCOL §5.5 first and review it; then build. Media betw
 
 ### P13-f · Adding someone in one step (J6, J7) · M
 
-**Status (2026-12-29):** nothing in the table is started. Until then both still add each other, but from afar it is easier: a code goes out in a message that says what to do, in letters and digits only (PROTOCOL §4.2), Mesh finds it in the pasted message, and then offers to send ours back.
+**Status (2026-12-29):** the pass is built and tested without a phone: Alice sends her code once, Bob adds it, she accepts, and she never needs his. How it works is in PROTOCOL §6.7. Tried over the real Tor network with two complete apps on a PC (`mesh-core/tests/tor_invite.rs`): with Tor running, the request is there after 4 s, and what Bob wrote 8 s after Alice accepts. Open: a try on two phones. The link isn't started.
 
 | Task | Area | Size |
 |---|---|---|
 | **Invite pass:** a one-time secret in the code. It lets one stranger through the Tor door to deliver a contact request and nothing else. It ends on first use, or after 7 days. | mesh-crypto, mesh-net, mesh-core | M |
-| Rate limit on failed passes, checked before any other work | mesh-net | S |
+| Limits on callers, checked before any other work. Not a lockout after failed passes, as planned at first: a stranger could then shut everybody out with wrong ones, and 128 random bits can't be guessed anyway. | mesh-net | S |
 | Shareable link carrying the card after `#`, so the web host never sees it. A static page is enough (GitHub Pages, for example); it isn't part of message delivery. | android, web | S |
-| **Lost contacts:** keep the old onion address for 7 days after a change, except after blocking or removing someone | mesh-net, mesh-core | S |
+| ~~**Lost contacts:** keep the old onion address for 7 days after a change, except after blocking or removing someone~~ Nothing to build: the address changes only then, or on a new phone, which doesn't have the old one's key. | | |
 
-The door check is security-critical. The gate only knows a caller's PeerId today, so the pass needs a small exchange before any other protocol runs. It needs its own abuse tests and a fuzz target.
+This is security-critical, so the gate stays as it is and lets only contacts in. The pass has a port of its own, where nothing but one contact request can be left. The abuse tests are in `mesh-net/src/letterbox.rs` and `mesh-core/tests/invites.rs`, and the fuzz target is `contact_request`.
+
+**Phone test.** Two phones on different networks, no node, **Use Tor when needed** on, neither has the other:
+
+| Step | What should happen |
+|---|---|
+| 1. Alice sends her code from Add a contact. Bob copies the message and pastes it | Bob reads that Alice gets a request, and isn't asked to send his code |
+| 2. Bob writes "hi" | His chat says that the request is on its way, then that Alice has it |
+| 3. Alice accepts the request | "hi" arrives, and the note in Bob's chat goes away |
+| 4. Both remove each other. Bob adds a new code of Alice's and waits until she has his request. Before she accepts, he removes her and adds the same code again | The chat says that her code no longer works, and offers to send his |
+| 5. Bob sends his code from there. Alice pastes it | Both can write |
+
+Write down how long 2 and 3 take. Both phones have to be on the new version.
 
 ## 4. Order
 

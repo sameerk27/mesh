@@ -2047,6 +2047,7 @@ mod tests {
             issued_at: 1,
             features: card_features::GROUPS,
             device_addrs: vec![],
+            invite_pass: vec![],
         };
         sign_group_card(ik, gid, &c).unwrap()
     }

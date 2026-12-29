@@ -47,6 +47,7 @@ fn contact_row(r: &Row<'_>) -> rusqlite::Result<(ContactRow, i64)> {
             state: ContactState::Request, // fixed up by `finish_contact`
             verified: r.get(6)?,
             added_at: r.get(7)?,
+            invite: r.get::<_, Option<i64>>(8)?.and_then(InviteState::from_code),
         },
         r.get(5)?,
     ))
@@ -58,7 +59,8 @@ fn finish_contact((mut c, state): (ContactRow, i64)) -> Result<ContactRow> {
 }
 
 const CONTACT_COLS: &str =
-    "id, identity_key, display_name, card, card_issued_at, state, verified, added_at";
+    "id, identity_key, display_name, card, card_issued_at, state, verified, added_at,
+     (SELECT state FROM invites WHERE contact_id = contacts.id)";
 
 pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
     Ok((
@@ -360,6 +362,7 @@ impl<'c> Db<'c> {
             self.conn.execute("UPDATE contacts SET card = ?2 WHERE id = ?1", params![id, m.card])?;
         }
         self.set_contact_verified(id, false)?;
+        self.forget_invite(id)?;
         self.set_contact_state(id, ContactState::GroupPeer)
     }
 
@@ -806,13 +809,19 @@ impl<'c> Db<'c> {
         Ok(self.conn.execute("UPDATE outbox SET card = 2 WHERE contact_id = ?1 AND card > 0 AND held = 0", [contact])? > 0)
     }
 
+    /// Whether a card of ours waits for `contact`.
+    pub fn card_waits(&self, contact: ContactId) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE contact_id = ?1 AND card > 0)", [contact], |r| r.get(0))?)
+    }
+
     /// Queue an envelope with our card. Older ones that a mailbox has already
     /// needn't be tried directly any more, except the first: what is behind it
-    /// may need it.
+    /// may need it. And except the one that is our contact request.
     pub fn push_card(&self, contact: ContactId, envelope: &[u8], now_ms: u64) -> Result<i64> {
         self.conn.execute(
             "DELETE FROM outbox WHERE contact_id = ?1 AND card > 0 AND held = 1
-               AND seq > (SELECT min(seq) FROM outbox WHERE contact_id = ?1 AND card > 0)",
+               AND seq > (SELECT min(seq) FROM outbox WHERE contact_id = ?1 AND card > 0)
+               AND seq IS NOT (SELECT request FROM invites WHERE contact_id = ?1)",
             [contact],
         )?;
         let seq = self.push_outbox(contact, None, envelope, now_ms)?;
@@ -991,6 +1000,9 @@ impl<'c> Db<'c> {
     /// order; one that is held already left once, so it no longer blocks the
     /// ones behind it.
     ///
+    /// A contact request that an invite pass is for (§6.7) goes first: until
+    /// it is there, their phone takes nothing else from us.
+    ///
     /// Queues of their own have the entries that another member has a copy of,
     /// and those we pass on, one for each contact they came from: they are not
     /// on our ratchet, and mustn't hold up what is. For the same reason, what
@@ -1000,7 +1012,8 @@ impl<'c> Db<'c> {
             "SELECT {OUTBOX_COLS} FROM outbox WHERE seq IN (
                  SELECT seq FROM outbox WHERE held = 1
                  UNION ALL
-                 SELECT MIN(seq) FROM outbox WHERE held != 1
+                 SELECT coalesce(max(CASE WHEN seq = request AND state = 1 THEN seq END), min(seq))
+                 FROM outbox LEFT JOIN invites USING (contact_id) WHERE held != 1
                  GROUP BY contact_id, held > 0, CASE WHEN member IS NULL THEN passed_from END)
              ORDER BY member IS NULL AND passed_from IS NOT NULL, next_attempt_ms, seq"
         ))?;
