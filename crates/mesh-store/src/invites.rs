@@ -95,6 +95,24 @@ impl Db<'_> {
         Ok(self.conn.execute("DELETE FROM invites WHERE contact_id = ?1", [contact])? > 0)
     }
 
+    /// We heard from `contact` that they have us, so their pass has done what
+    /// it was for. Returns whether that is new.
+    pub fn they_have_us(&self, contact: ContactId) -> Result<bool> {
+        let waited = self.forget_invite(contact)?;
+        Ok(self.set_has_us(contact, true)? || waited)
+    }
+
+    /// Returns whether that changed anything.
+    pub fn set_has_us(&self, contact: ContactId, has_us: bool) -> Result<bool> {
+        let n = self.conn.execute("UPDATE contacts SET has_us = ?2 WHERE id = ?1 AND has_us != ?2", params![contact, has_us])?;
+        Ok(n > 0)
+    }
+
+    /// Whether we have a pass from `contact`, but no request that goes with it.
+    pub fn owes_request(&self, contact: ContactId) -> Result<bool> {
+        Ok(self.invite(contact)?.is_some_and(|i| i.state == InviteState::OnItsWay && i.request.is_none()))
+    }
+
     /// The passes that ended before our request arrived count as refused.
     /// Returns whose they were.
     pub fn expire_invites(&self, now_ms: u64) -> Result<Vec<ContactId>> {
@@ -202,5 +220,32 @@ mod tests {
         db.set_invite(alice, &[3; 16], 1000).unwrap();
         db.remove_contact(alice).unwrap();
         assert_eq!(db.invite(alice).unwrap(), None);
+    }
+
+    #[test]
+    fn whoever_has_us_needs_no_request() {
+        let s = Store::open_in_memory(&[7; 32]).unwrap();
+        let db = s.db();
+        let (alice, bob) = (contact(&db, 1), contact(&db, 2));
+        let has_us = |id| db.contact(id).unwrap().unwrap().has_us;
+        assert_eq!([alice, bob].map(has_us), [false, false]);
+        assert!(!db.owes_request(alice).unwrap(), "no pass");
+        db.set_invite(alice, &[3; 16], 1000).unwrap();
+        assert!(db.owes_request(alice).unwrap());
+        let request = db.push_card(alice, b"card", 0).unwrap();
+        db.set_invite_request(alice, request).unwrap();
+        assert!(!db.owes_request(alice).unwrap(), "it is in the queue");
+        db.set_invite(alice, &[4; 16], 1000).unwrap();
+        db.set_invite_state(alice, InviteState::Refused).unwrap();
+        assert!(!db.owes_request(alice).unwrap(), "the pass is no good");
+
+        assert!(db.they_have_us(alice).unwrap());
+        assert_eq!((has_us(alice), has_us(bob), db.invite(alice).unwrap()), (true, false, None));
+        assert!(!db.they_have_us(alice).unwrap(), "nothing new");
+        db.set_invite(alice, &[4; 16], 1000).unwrap();
+        assert!(db.they_have_us(alice).unwrap(), "we no longer wait");
+        // Somebody we remove who is in a group with us keeps their row.
+        assert!(db.set_has_us(alice, false).unwrap() && !db.set_has_us(alice, false).unwrap());
+        assert!(!has_us(alice));
     }
 }

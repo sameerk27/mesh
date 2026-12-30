@@ -200,18 +200,21 @@ impl Inner {
         let mut invite = None;
         let changed = store.write(|db| {
             // Our contact request (§6.7), as long as we wait for its answer.
-            let request = db
-                .invite(row.contact_id)?
-                .is_some_and(|i| i.state == InviteState::OnItsWay && i.request == Some(row.seq));
+            // Refused with the pass, it may still get there another way.
+            let ours = db.invite(row.contact_id)?.filter(|i| i.request == Some(row.seq)).map(|i| i.state);
+            let request = ours == Some(InviteState::OnItsWay);
             invite = match &outcome {
+                Outcome::Done(_) if ours.is_some() => Some(InviteState::Delivered),
                 _ if !request => None,
-                Outcome::Done(_) => Some(InviteState::Delivered),
                 Outcome::Fail(_) => Some(InviteState::Refused),
                 Outcome::Retry(..) if refused => Some(InviteState::Refused),
-                Outcome::Retry(..) | Outcome::Held(_) => None,
+                Outcome::Done(_) | Outcome::Retry(..) | Outcome::Held(_) => None,
             };
             if let Some(state) = invite {
                 db.set_invite_state(row.contact_id, state)?;
+                // They may have asked us once and removed us since. If they
+                // still have us, their phone answers with their card.
+                db.set_has_us(row.contact_id, false)?;
             }
             // Whether others have to pass on what is for them (§5.5.7). Not
             // after one failure: a phone often is back by the next try.

@@ -103,6 +103,10 @@ impl Phone {
         self.core.contact(contact).unwrap().invite
     }
 
+    fn has_us(&self, contact: ContactId) -> bool {
+        self.core.contact(contact).unwrap().has_us
+    }
+
     /// Who asked us, and isn't accepted yet.
     fn requests(&self) -> Vec<ContactId> {
         self.core.contacts().unwrap().iter().filter(|c| c.state == ContactState::Request).map(|c| c.id).collect()
@@ -176,20 +180,28 @@ impl Stranger {
 
     /// `body` as a first message to the owner of `to`, in the name of `from`.
     fn seal(&self, to: &ContactCard, from: &[u8; 32], body: Body) -> Vec<u8> {
-        let p = Payload { message_id: vec![1; 16], sent_at_ms: 1, body: Some(body), ..Default::default() };
-        let (kind, ct) = self.session(to).encrypt(&pad_payload(p).unwrap()).unwrap();
-        let to: [u8; 32] = to.olm_curve25519.as_slice().try_into().unwrap();
-        seal_envelope(&to, from, kind, &ct).unwrap().encode_to_vec()
+        seal_on(&mut self.session(to), to, from, Payload { body: Some(body), ..Default::default() })
     }
 
     fn signed_card(&self) -> SignedContactCard {
         sign_card(&self.ik, &self.card).unwrap()
     }
 
+    fn intro(&self) -> Body {
+        Body::Intro(ContactIntro { card: Some(self.signed_card()) })
+    }
+
     /// A proper contact request.
     fn request(&self, to: &ContactCard) -> Vec<u8> {
-        self.seal(to, &self.ik.public(), Body::Intro(ContactIntro { card: Some(self.signed_card()) }))
+        self.seal(to, &self.ik.public(), self.intro())
     }
+}
+
+fn seal_on(session: &mut OlmSession, to: &ContactCard, from: &[u8; 32], p: Payload) -> Vec<u8> {
+    let p = Payload { message_id: vec![1; 16], sent_at_ms: 1, ..p };
+    let (kind, ct) = session.encrypt(&pad_payload(p).unwrap()).unwrap();
+    let to: [u8; 32] = to.olm_curve25519.as_slice().try_into().unwrap();
+    seal_envelope(&to, from, kind, &ct).unwrap().encode_to_vec()
 }
 
 /// P13-f: Alice sends her code once. Bob adds it and writes. Alice sees his
@@ -216,6 +228,7 @@ async fn one_code_is_enough() {
     assert!(bob.drain_events().iter().any(|e| matches!(e, Event::ContactChanged { contact } if *contact == alice_id)));
     let bob_id = alice.requests()[0];
     assert_eq!(alice.core.contact(bob_id).unwrap().display_name, "Bob");
+    assert!(alice.has_us(bob_id) && !bob.has_us(alice_id), "only he has added somebody");
     let asked = alice.drain_events();
     assert_eq!(asked.iter().filter(|e| matches!(e, Event::ContactRequest { .. })).count(), 1, "{asked:?}");
 
@@ -226,6 +239,7 @@ async fn one_code_is_enough() {
 
     alice.core.accept_contact(bob_id).unwrap();
     until("Bob learns that she accepted", || bob.invite(alice_id).is_none()).await;
+    assert!(bob.has_us(alice_id));
     until("Bob's message", || alice.texts(bob_id) == ["hi, it's Bob"]).await;
     alice.core.send_text(bob_id, "hello Bob", None).unwrap();
     until("Alice's reply", || bob.texts(alice_id) == ["hello Bob"]).await;
@@ -271,7 +285,8 @@ async fn a_code_works_once() {
     let carol_id = alice.requests()[1];
     alice.core.accept_contact(carol_id).unwrap();
     until("Carol's message", || alice.texts(carol_id) == ["it's me"]).await;
-    assert_eq!(carol.invite(at_carol), None);
+    // Her message may overtake the card that tells her.
+    until("Carol knows", || carol.invite(at_carol).is_none()).await;
     for p in [alice, bob, carol] {
         p.stop().await;
     }
@@ -391,6 +406,251 @@ async fn nobody_learns_whom_we_blocked() {
     assert_eq!(alice.core.receive_letter(&pass_in(&alice.code()), &carol.request(&to)), LetterAnswer::Taken);
     assert_eq!(alice.requests().len(), 1);
     alice.stop().await;
+}
+
+/// Letters that are proper requests, or nearly, but made to go wrong once
+/// somebody uses them: those say no more about whom Alice blocked.
+#[tokio::test]
+async fn nobody_learns_whom_we_blocked_from_odd_requests() {
+    let net = FakeNet::new(73, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let mut answers = Vec::new();
+    for state in ["unknown", "a request", "accepted", "removed", "blocked"] {
+        let who = Stranger::new(state);
+        let to = card_in(&alice.code());
+        let me = who.ik.public();
+        let post = |letter: &[u8]| {
+            let pass = pass_in(&alice.code());
+            // Twice, and then a good one with the same pass.
+            [letter, letter, &who.request(&to)].map(|l| alice.core.receive_letter(&pass, l))
+        };
+        let mut session = who.session(&to);
+        let start = session.pickle(&[1; 32]);
+        let request = Payload { body: Some(who.intro()), ..Default::default() };
+        if state != "unknown" {
+            assert_eq!(post(&seal_on(&mut session, &to, &me, request.clone()))[0], LetterAnswer::Taken);
+            let id = *alice.requests().last().unwrap();
+            if state != "a request" {
+                alice.core.accept_contact(id).unwrap();
+            }
+            if state == "removed" {
+                alice.core.remove_contact(id).unwrap();
+            } else if state == "blocked" {
+                alice.core.block_contact(id).unwrap();
+            }
+        }
+        // The key for this was used for the first letter.
+        let mut again = OlmSession::from_pickle(&start, &[1; 32]).unwrap();
+        let again = seal_on(&mut again, &to, &me, Payload { sent_at_ms: 2, ..request.clone() });
+        let answering = |id: Vec<u8>| Payload { reply_to: Some(id), ..request.clone() };
+        let mut late = ContactCard { issued_at: u64::MAX, ..who.card.clone() }.encode_to_vec();
+        let signature = who.ik.sign(b"mesh/card/v1", &late).to_vec();
+        let late = SignedContactCard { card: std::mem::take(&mut late), signature };
+        let intro = |card| Body::Intro(ContactIntro { card: Some(card) });
+        answers.push((
+            state,
+            [
+                post(&again),
+                post(&seal_on(&mut who.session(&to), &to, &me, answering(vec![1; 16]))),
+                post(&seal_on(&mut who.session(&to), &to, &me, answering(vec![1; 3]))),
+                post(&who.seal(&to, &me, intro(late))),
+            ],
+        ));
+    }
+    let (taken, no) = (LetterAnswer::Taken, LetterAnswer::No);
+    for (state, answers) in answers {
+        assert_eq!(answers, [[taken, taken, no], [no; 3], [no; 3], [no; 3]], "{state}");
+    }
+    alice.stop().await;
+}
+
+/// Alice accepts Bob while he is away. By then he has added her once more, and
+/// perhaps removed her before: he still learns that she has him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_answer_counts() {
+    for (seed, removes) in [(74, false), (75, true)] {
+        let net = FakeNet::new(seed, Faults::default());
+        let alice = Phone::new(&net, "Alice", 'a');
+        let bob = Phone::new(&net, "Bob", 'b');
+        let at_bob = bob.add(&alice.code());
+        until("Bob's request", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+        net.set_online(&bob.ik, false);
+        next_second().await;
+        alice.core.accept_contact(alice.requests()[0]).unwrap();
+        next_second().await;
+        if removes {
+            bob.core.remove_contact(at_bob).unwrap();
+        }
+        let at_bob = bob.add(&alice.code());
+        until("his second request", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+        assert!(!bob.has_us(at_bob));
+        net.set_online(&bob.ik, true);
+        alice.core.on_network_changed().unwrap();
+        until("Bob knows", || bob.has_us(at_bob) && bob.invite(at_bob).is_none()).await;
+        alice.core.send_text(alice.core.contacts().unwrap()[0].id, "hi", None).unwrap();
+        until("Alice's message", || bob.texts(at_bob) == ["hi"]).await;
+        alice.stop().await;
+        bob.stop().await;
+    }
+}
+
+/// Bob asked Alice and then removed her, which she can't know. She scans his
+/// code: that gets her in with a request of her own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_somebody_who_asked_uses_their_pass() {
+    let net = FakeNet::new(76, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let bob = Phone::new(&net, "Bob", 'b');
+    let at_bob = bob.add(&alice.code());
+    until("Bob's request", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+    bob.core.remove_contact(at_bob).unwrap();
+    net.set_address(&bob.ik, &onion('d'));
+    bob.core.set_device_onion(Some(&onion('d'))).unwrap();
+    next_second().await;
+    let at_alice = alice.add(&bob.code());
+    assert_eq!(at_alice, alice.core.contacts().unwrap()[0].id);
+    until("Alice's request", || bob.requests().len() == 1).await;
+    until("she knows it is there", || alice.invite(at_alice) == Some(InviteState::Delivered)).await;
+    assert!(!alice.has_us(at_alice), "that he asked her once no longer counts");
+    bob.core.accept_contact(bob.requests()[0]).unwrap();
+    until("she knows he accepted", || alice.invite(at_alice).is_none()).await;
+    assert!(alice.has_us(at_alice));
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// The app was closed between adding somebody and asking them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_made_up_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = || Store::open(dir.path().join("bob.db"), &[0x42; 32]).unwrap();
+    let net = FakeNet::new(77, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let bob = Phone::open(&net, "Bob", 'b', store(), fast());
+    // Once the first look for such requests is over.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let at_bob = bob.core.add_contact(&alice.code()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((bob.invite(at_bob), bob.core.outbox_len().unwrap()), (Some(InviteState::OnItsWay), 0));
+    bob.stop().await;
+    let bob = Phone::open(&net, "Bob", 'b', store(), fast());
+    until("Bob's request", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+    assert_eq!(alice.requests().len(), 1);
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Tor hasn't started yet when Bob adds Alice, so he has no address she could
+/// answer to. The request follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waits_for_our_address() {
+    let net = FakeNet::new(78, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let bob = Phone::new(&net, "Bob", 'b');
+    bob.core.set_device_onion(None).unwrap();
+    let at_bob = bob.core.add_contact(&alice.code()).unwrap();
+    assert!(matches!(bob.core.establish_session(at_bob, None), Err(CoreError::NoMailboxNode)));
+    assert_eq!(bob.invite(at_bob), Some(InviteState::OnItsWay));
+    // Again with a newer code: that is the one to use then.
+    next_second().await;
+    let code = alice.code();
+    assert_eq!(bob.core.add_contact(&code).unwrap(), at_bob);
+    bob.core.set_device_onion(Some(&onion('b'))).unwrap();
+    until("Bob's request", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+    assert_eq!(alice.letters.lock().unwrap()[0].0, pass_in(&code));
+    // The same once they have a session going: the request needs a new one.
+    alice.core.accept_contact(alice.requests()[0]).unwrap();
+    until("she accepted", || bob.invite(at_bob).is_none()).await;
+    until("all is told", || [&alice, &bob].iter().all(|p| p.core.outbox_len().unwrap() == 0)).await;
+    bob.core.set_device_onion(None).unwrap();
+    next_second().await;
+    let code = alice.code();
+    bob.core.add_contact(&code).unwrap();
+    assert_eq!((bob.invite(at_bob), bob.has_us(at_bob)), (Some(InviteState::OnItsWay), false), "she may have removed him");
+    bob.core.set_device_onion(Some(&onion('b'))).unwrap();
+    until("her answer", || bob.invite(at_bob).is_none()).await;
+    let letters = alice.letters.lock().unwrap().clone();
+    assert_eq!((letters.len(), letters[1].0), (2, pass_in(&code)));
+    assert_eq!(alice.core.knows_pass(&pass_in(&code)), Some(true));
+    assert_eq!(alice.core.receive_letter(&letters[1].0, &letters[1].1), LetterAnswer::Taken, "that was the one");
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// A code that somebody else has used doesn't spoil an older one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_code_may_still_work() {
+    let net = FakeNet::new(79, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let bob = Phone::new(&net, "Bob", 'b');
+    let older = alice.code();
+    next_second().await;
+    let newer = alice.code();
+    let mallory = Stranger::new("Mallory");
+    assert_eq!(alice.core.receive_letter(&pass_in(&newer), &mallory.request(&card_in(&newer))), LetterAnswer::Taken);
+    let at_bob = bob.add(&newer);
+    until("Bob is refused", || bob.invite(at_bob) == Some(InviteState::Refused)).await;
+    bob.add(&newer);
+    assert_eq!(bob.invite(at_bob), Some(InviteState::Refused), "nothing new about that one");
+    bob.add(&older);
+    until("Bob's request", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+    assert_eq!(alice.requests().len(), 2);
+    assert_eq!(card_in(&newer).issued_at, bob.core.contact(at_bob).unwrap().card_issued_at, "the newer card stays");
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Refused with the pass, Bob's request still gets to Alice another way: here
+/// through a mailbox she has since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_can_still_arrive() {
+    let net = FakeNet::new(80, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let bob = Phone::new(&net, "Bob", 'b');
+    alice.core.add_node(NODE).unwrap();
+    net.set_address(&alice.ik, &onion('x')); // the one in her code no longer leads to her
+    let code = alice.code();
+    let mallory = Stranger::new("Mallory");
+    assert_eq!(alice.core.receive_letter(&pass_in(&code), &mallory.request(&card_in(&code))), LetterAnswer::Taken);
+    let at_bob = bob.add(&code);
+    until("Bob is refused", || bob.invite(at_bob) == Some(InviteState::Refused)).await;
+    net.set_online(&alice.ik, false); // her letterbox is, but the node isn't
+    net.set_mailbox(&alice.ik, true);
+    until("the node has it", || bob.invite(at_bob) == Some(InviteState::Delivered)).await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// A code on the screen is to be renewed once somebody used it, or after a day.
+#[tokio::test]
+async fn a_code_goes_stale() {
+    let net = FakeNet::new(81, Faults::default());
+    let mut alice = Phone::new(&net, "Alice", 'a');
+    let bob = Stranger::new("Bob");
+    let (used, other) = (alice.code(), alice.code());
+    let fresh = |alice: &Phone, code: &str| alice.core.code_is_fresh(code).unwrap();
+    assert!(fresh(&alice, &used) && fresh(&alice, &other));
+    assert_eq!(alice.core.receive_letter(&pass_in(&used), &bob.request(&card_in(&used))), LetterAnswer::Taken);
+    assert!(!fresh(&alice, &used) && fresh(&alice, &other));
+    // She has moved, so it doesn't lead to her any more.
+    alice.core.accept_contact(alice.requests()[0]).unwrap();
+    alice.core.block_contact(alice.core.contacts().unwrap()[0].id).unwrap();
+    assert!(!fresh(&alice, &other));
+    // One without a pass is good for as long as her nodes are.
+    alice.core.set_device_onion(None).unwrap();
+    alice.core.add_node(NODE).unwrap();
+    assert!(fresh(&alice, &alice.code()));
+    assert!(alice.core.code_is_fresh("hello").is_err());
+    alice.drain_events();
+
+    let day = Config { invite_ttl: Duration::from_millis(700), ..fast() };
+    let late = Phone::open(&net, "Late", 'l', Store::open_in_memory(&[0x5A; 32]).unwrap(), day);
+    let code = late.code();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!fresh(&late, &code), "a seventh of its time is over");
+    assert_eq!(late.core.knows_pass(&pass_in(&code)), Some(true), "but it still works");
+    alice.stop().await;
+    late.stop().await;
 }
 
 /// A pass is over after a while, and with the address it leads to.

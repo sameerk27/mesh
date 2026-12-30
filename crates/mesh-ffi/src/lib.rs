@@ -511,6 +511,14 @@ pub fn contact_code_text(code: String) -> Result<String> {
     Ok(mesh_crypto::encode_text(&signed))
 }
 
+/// Whether the code of [`MeshClient::my_card`] is good for one person, and
+/// not for long (§6.7). With a node, a request also gets in without its pass.
+#[uniffi::export]
+pub fn contact_code_works_once(code: String) -> Result<bool> {
+    let (_, card) = mesh_crypto::decode_qr(&code).map_err(|e| bad_contact_code(e.into()))?;
+    Ok(!card.invite_pass.is_empty() && card.mailboxes.is_empty())
+}
+
 /// A Mesh client for one data directory.
 #[derive(uniffi::Object)]
 pub struct MeshClient {
@@ -1104,6 +1112,13 @@ impl MeshClient {
         .await
     }
 
+    /// Whether the code of [`MeshClient::my_card`] can still be shown to the
+    /// next person. Otherwise get a new one: somebody has used it, or it is
+    /// older than a day.
+    pub fn my_card_is_fresh(&self, code: String) -> Result<bool> {
+        self.core(|c| c.code_is_fresh(&code))
+    }
+
     // ───────────── backup (P7, screen 14) ─────────────
 
     /// Write an encrypted backup to `dest_path` (app cache; Kotlin copies it
@@ -1165,7 +1180,11 @@ impl MeshClient {
                 Session::Online(a) => a.add_contact(&code).await.map_err(bad_contact_code)?,
                 Session::Offline(c) => {
                     let id = c.add_contact(&code).map_err(bad_contact_code)?;
-                    c.establish_session(id, None)?;
+                    match c.establish_session(id, None) {
+                        // They are added. The rest follows once we have an address.
+                        Ok(_) | Err(CoreError::NoMailboxNode) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     id
                 }
             };
@@ -1884,6 +1903,30 @@ mod tests {
         assert_eq!(block(c.on_wake()).unwrap(), 0, "offline wake does nothing");
     }
 
+    /// Neither has a node, and Tor hasn't started on Bob's phone. Alice is
+    /// added all the same, and Bob's request waits.
+    #[test]
+    fn adds_somebody_before_we_have_an_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let c = MeshClient::open(path.display().to_string(), key(), Arc::new(Recorder::default())).unwrap();
+            c.core(|core| core.create_identity(name)).unwrap();
+            c
+        };
+        let (a, b) = (open("Alice"), open("Bob"));
+        a.core(|core| core.set_device_onion(Some(&format!("/onion3/{}:4001", "a".repeat(56))))).unwrap();
+        let code = block(a.my_card()).unwrap();
+        assert!(contact_code_works_once(code.clone()).unwrap());
+        assert!(a.my_card_is_fresh(code.clone()).unwrap());
+        assert!(!b.my_card_is_fresh(code.clone()).unwrap(), "not one of his");
+        let alice = block(b.add_contact(code, false)).unwrap();
+        assert_eq!((alice.invite, alice.has_us), (Some(InviteStatus::OnItsWay), false));
+        assert_eq!(b.contacts().unwrap(), [alice]);
+        assert!(contact_code_works_once("hello".into()).is_err());
+    }
+
     /// Two offline clients with a (fake, unreachable) node: cards swap, the
     /// chat list fills, sending queues, and marking read is a no-op on our side.
     #[test]
@@ -1899,6 +1942,8 @@ mod tests {
         // Stay offline: these are database paths only.
         let card_b = block(b.my_card()).unwrap();
         assert!(card_b.starts_with("MESH1:"));
+        assert!(!contact_code_works_once(card_b.clone()).unwrap(), "the node takes any request");
+        assert!(b.my_card_is_fresh(card_b.clone()).unwrap());
         let bob = block(a.add_contact(card_b, true)).unwrap();
         assert_eq!(bob.display_name, "Bob");
         assert!(bob.verified);

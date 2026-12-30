@@ -77,6 +77,10 @@ fn validate_fields(card: &ContactCard) -> Result<()> {
     if card.display_name.len() > MAX_DISPLAY_NAME {
         return Err(CryptoError::Malformed("display_name too long"));
     }
+    // The database keeps signed numbers. No clock gets that far.
+    if i64::try_from(card.issued_at).is_err() {
+        return Err(CryptoError::Malformed("issued_at"));
+    }
     if card.mailboxes.len() > MAX_MAILBOXES {
         return Err(CryptoError::Malformed("more than 3 mailboxes"));
     }
@@ -314,6 +318,7 @@ mod tests {
             ("olm_ed", Box::new(|c| c.olm_ed25519.push(0))),
             ("fbk", Box::new(|c| c.fallback_key.clear())),
             ("ls", Box::new(|c| c.locator_secret.clear())),
+            ("issued_at", Box::new(|c| c.issued_at = i64::MAX as u64 + 1)),
             ("no mailbox", Box::new(|c| c.mailboxes.clear())),
             ("4 mailboxes", Box::new(|c| {
                 let m = c.mailboxes[0].clone();

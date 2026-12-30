@@ -387,6 +387,25 @@ mod tests {
         assert_eq!(count("SELECT count(*) FROM media"), 0);
     }
 
+    /// v14: whoever waits for us to accept them has us. Of the others we
+    /// don't know.
+    #[test]
+    fn v14_knows_who_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.db");
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, &migrate::MIGRATIONS[..13]).unwrap();
+        let insert = "INSERT INTO contacts (id, identity_key, display_name, card, card_issued_at, state, added_at)
+                          VALUES (?1, randomblob(32), 'Bob', x'00', 1, ?2, 1)";
+        for state in [ContactState::Request, ContactState::Accepted, ContactState::Blocked] {
+            s.db().conn().execute(insert, [state.code() + 1, state.code()]).unwrap();
+        }
+        drop(s);
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, migrate::MIGRATIONS).unwrap();
+        let known: Vec<_> = s.db().contacts().unwrap().into_iter().map(|c| (c.state, c.has_us, c.invite)).collect();
+        assert_eq!(known.iter().filter(|c| c.1).collect::<Vec<_>>(), [&(ContactState::Request, true, None)]);
+        assert_eq!(known.len(), 3);
+    }
+
     #[test]
     fn failed_migration_rolls_back_to_previous_version() {
         let dir = tempfile::tempdir().unwrap();

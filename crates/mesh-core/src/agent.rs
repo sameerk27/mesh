@@ -257,7 +257,11 @@ impl Agent {
         if otk.is_none() {
             tracing::info!("no one-time key claimed; using the card's fallback key");
         }
-        self.shared.core.establish_session(id, otk)?;
+        match self.shared.core.establish_session(id, otk) {
+            // They are added. Our request follows once we have an address.
+            Ok(_) | Err(CoreError::NoMailboxNode) => {}
+            Err(e) => return Err(e),
+        }
         self.allowlist_changed();
         // The card may have brought a contact's node to keep a mailbox on.
         self.shared.sync_now.notify_one();
