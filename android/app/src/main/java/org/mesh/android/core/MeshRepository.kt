@@ -185,13 +185,22 @@ class MeshRepository(context: Context) : EventListener {
      * group) in the app's scope, not the screen's: converting a video takes
      * a while, and leaving the chat must not cancel a send the user confirmed.
      */
-    fun sendMediaInBackground(chat: Long, items: List<Pair<Uri, MediaKind>>, original: Boolean, replyTo: String?, caption: String?) {
+    fun sendMediaInBackground(
+        chat: Long,
+        items: List<Pair<Uri, MediaKind>>,
+        original: Boolean,
+        replyTo: String?,
+        caption: String?,
+        picked: List<Mention> = emptyList(),
+    ) {
         _sendErrors.update { it - chat }
         scope.launch {
+            // Before anything is converted: somebody may have another name by then.
+            val mentions = if (caption == null) emptyList() else runCatching { io { meant(chat, caption, picked) } }.getOrDefault(emptyList())
             items.forEachIndexed { i, (uri, kind) ->
                 // Only the first answers the message, or each would quote it.
                 // The caption goes under the last, so that it stands below them all.
-                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }, caption.takeIf { i == items.lastIndex }, written = true) {
+                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }, caption.takeIf { i == items.lastIndex }, mentions) {
                     try {
                         MediaPrep.prepare(app, uri, kind, original)
                     } finally {
@@ -204,15 +213,14 @@ class MeshRepository(context: Context) : EventListener {
 
     /**
      * Prepare one photo, video or file, and send it to each of [chats]; one
-     * that can't get it says so, and has the [caption] as its draft. Only one
-     * [written] for the chat means somebody in it with "@".
+     * that can't get it says so, and has the [caption] as its draft.
      */
     private suspend fun sendMediaTo(
         chats: List<Long>,
         kind: MediaKind,
         replyTo: String?,
         caption: String?,
-        written: Boolean = false,
+        mentions: List<Mention> = emptyList(),
         prepare: suspend () -> PreparedMedia,
     ) {
         fun failed(chat: Long, e: Exception) {
@@ -226,7 +234,7 @@ class MeshRepository(context: Context) : EventListener {
             try {
                 for (chat in chats) {
                     try {
-                        sendPrepared(chat, p, replyTo, caption, written)
+                        sendPrepared(chat, p, replyTo, caption, mentions)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -260,7 +268,7 @@ class MeshRepository(context: Context) : EventListener {
     /** Send [item] to each of [chats] (contacts, or [groupKey] for groups), in the app's scope. */
     fun sendToChats(item: ToSend, chats: List<Long>) {
         _sendErrors.update { it - chats.toSet() }
-        fun text(text: String) = chats.forEach { sendTextInBackground(it, text, null, written = false) {} }
+        fun text(text: String) = chats.forEach { sendTextInBackground(it, text, null, picked = null) {} }
         when (item) {
             is ToSend.Forward -> {
                 val media = item.message.media
@@ -317,16 +325,17 @@ class MeshRepository(context: Context) : EventListener {
      * Send a text, also in the app's scope: while the core restarts this waits
      * for it, and leaving the chat meanwhile must not lose the message.
      * If it fails the text is the chat's draft again, and [onFailed] gives it
-     * to the screen, if still there. What wasn't [written] for this chat, but
-     * forwarded or shared, means nobody in it.
+     * to the screen, if still there. [picked] are the names picked in it; null
+     * if it wasn't written for this chat, but forwarded or shared: then it
+     * means nobody.
      */
-    fun sendTextInBackground(chat: Long, text: String, replyTo: String?, written: Boolean = true, onFailed: (String) -> Unit) {
+    fun sendTextInBackground(chat: Long, text: String, replyTo: String?, picked: List<Mention>? = emptyList(), onFailed: (String) -> Unit) {
         _sendErrors.update { it - chat }
         typingTold = null // the message says so, and what follows is new
         scope.launch {
             try {
                 io {
-                    if (chat < 0) sendGroupText(-chat, text, replyTo, if (written) meant(chat, text) else emptyList())
+                    if (chat < 0) sendGroupText(-chat, text, replyTo, if (picked == null) emptyList() else meant(chat, text, picked))
                     else sendText(chat, text, replyTo)
                     Unit
                 }
@@ -560,11 +569,9 @@ class MeshRepository(context: Context) : EventListener {
     fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
 
     /** Returns once the core has encrypted [p] into its store; its file can go then. */
-    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?, caption: String?, written: Boolean = false) {
-        io {
-            val media = p.outgoing(replyTo, caption, if (written && caption != null) meant(chat, caption) else emptyList())
-            if (chat < 0) sendGroupMedia(-chat, media) else sendMedia(chat, media)
-        }
+    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?, caption: String?, mentions: List<Mention> = emptyList()) {
+        val media = p.outgoing(replyTo, caption, mentions)
+        io { if (chat < 0) sendGroupMedia(-chat, media) else sendMedia(chat, media) }
         refresh()
     }
 

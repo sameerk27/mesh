@@ -549,8 +549,9 @@ A text, a photo's caption or an edit in a group can mean members: "@" and their 
 
 - **It goes inside the Megolm payload,** like the text. Only members can read who is meant, and they know every member's IK from the roster already.
 - **Who counts.** The sender's app names only members of the group, and never the sender. A receiver leaves out a mention that doesn't fit the text (not starting with "@", cutting a letter in half, overlapping the one before, with a line break) and keeps the message. The words are the sender's choice: a modified app can write "@Bob" and mean Carol. So a tap on a name shows who is behind the IK, by the name the receiver knows them by.
-- **An edit** replaces the mentions with its own. Nobody is notified of an edit.
-- **Two members of the same name** have the start of their ID behind it, "@Sam (7KQ2)", so the words alone tell them apart.
+- **While writing,** whoever was picked from the list stays meant, whatever is written behind the name: otherwise somebody called "Bob can you" would catch "@Bob can you help?". A name that was typed by hand, or that stands in a draft opened again, goes by the words, and the longest name counts. An "@" in an e-mail or web address means nobody.
+- **An edit** replaces the mentions with its own, also when the words stay the same. Nobody is notified of an edit.
+- **Two members of the same name** have the start of their ID behind it, "@Sam (7KQ2)", so the words alone tell them apart; all of it if the start is the same too. So does a name that already looks like that.
 - **Forwarded and shared texts** mean nobody in the chat they go to.
 - **Muted groups** stay silent, also for whoever is meant. A switch in the group's info lets those messages through. It is local, like muting.
 - In a 1:1 chat the field is ignored.

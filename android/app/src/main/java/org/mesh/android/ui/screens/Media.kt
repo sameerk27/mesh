@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -77,7 +78,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,6 +100,7 @@ import org.mesh.android.core.Mentionable
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.VOICE_MIME
+import org.mesh.android.core.trimmed
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.DarkSystemBars
@@ -108,6 +109,7 @@ import org.mesh.android.ui.components.topBarPadding
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
+import org.mesh.ffi.Mention
 import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.TransferStatus
@@ -406,13 +408,14 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
 fun SendMediaDialog(
     pending: List<PendingMedia>,
     name: String,
-    onSend: (original: Boolean, caption: String?) -> Unit,
+    onSend: (original: Boolean, caption: String?, picked: List<Mention>) -> Unit,
     onDismiss: () -> Unit,
     who: List<Mentionable> = emptyList(),
 ) {
     val context = LocalContext.current
     var original by rememberSaveable { mutableStateOf(false) }
-    var caption by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    val caption = rememberSaveable(saver = Writing.Saver) { Writing() }
+    val found = caption.suggested(who)
     val kinds = pending.map { it.kind }
     val seen = pending.filter { it.kind != MediaKind.FILE }
     val files by androidx.compose.runtime.produceState("", pending) {
@@ -434,7 +437,8 @@ fun SendMediaDialog(
                     val moving = if (one.kind != MediaKind.GIF) null else rememberPicture(one.uri, remember { mayPlay() }) {
                         MediaPrep.readSmall(context, one.uri)?.let { decodePicture(it, SMALL_SIDE) }
                     }
-                    if (still != null) {
+                    // With the keyboard open there is only room for this or the names.
+                    if (still != null && found == null) {
                         // All of a sticker or GIF, but as much of a photo as fits.
                         val small = one.kind == MediaKind.GIF || maxOf(still.width, still.height) <= SMALL_SIDE
                         Image(
@@ -442,7 +446,7 @@ fun SendMediaDialog(
                             modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)),
                         )
                     }
-                } else if (seen.isNotEmpty()) {
+                } else if (seen.isNotEmpty() && found == null) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(seen) { p ->
                             Box(Modifier.size(96.dp).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)), contentAlignment = Alignment.Center) {
@@ -453,12 +457,12 @@ fun SendMediaDialog(
                         }
                     }
                 }
+                if (found != null) MentionPicker(found, Modifier.heightIn(max = 168.dp)) { caption.pick(found, it) }
                 OutlinedTextField(
-                    caption, { caption = it }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
-                    visualTransformation = rememberMentionMarks(who),
+                    caption.value, { caption.type(it) }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = rememberMentionMarks(who, caption.pickedIn(caption.value.text)),
                     shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 )
-                MentionPicker(caption, who) { caption = it }
                 if (files.isNotEmpty()) Text(files, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(
                     kinds.distinct().sorted().joinToString(" ") { kind ->
@@ -479,7 +483,7 @@ fun SendMediaDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onSend(original, caption.text.trim().ifEmpty { null }) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
+        confirmButton = { TextButton(onClick = { caption.value.text.let { onSend(original, it.trim().ifEmpty { null }, caption.pickedIn(it).trimmed(it)) } }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
         dismissButton = { TextButton(onClick = ::drop) { Text("Cancel", color = Mesh.Muted) } },
     )
 }

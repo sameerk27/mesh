@@ -296,6 +296,13 @@ impl<'c> Db<'c> {
             .transpose()
     }
 
+    /// The row of whoever has this identity key. Cheap: showing a chat may ask
+    /// for thousands (§5.5.13).
+    pub fn contact_id_by_identity(&self, identity_key: &[u8; 32]) -> Result<Option<ContactId>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM contacts WHERE identity_key = ?1")?;
+        Ok(stmt.query_row([identity_key], |r| r.get(0)).optional()?)
+    }
+
     pub fn contacts(&self) -> Result<Vec<ContactRow>> {
         let mut stmt = self.conn.prepare(&format!("SELECT {CONTACT_COLS} FROM contacts ORDER BY id"))?;
         let rows = stmt.query_map([], contact_row)?;
@@ -1738,6 +1745,7 @@ mod tests {
             .is_err());
         assert_eq!(db.contact_by_identity(&[2; 32]).unwrap().unwrap().id, b);
         assert!(db.contact_by_identity(&[9; 32]).unwrap().is_none());
+        assert_eq!([2, 9].map(|k| db.contact_id_by_identity(&[k; 32]).unwrap()), [Some(b), None]);
         db.set_contact_state(a, ContactState::Blocked).unwrap();
         db.set_contact_verified(a, true).unwrap();
         db.update_contact_card(a, &[8; 4], 50, "Alice").unwrap();

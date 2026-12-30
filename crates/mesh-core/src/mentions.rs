@@ -97,8 +97,8 @@ pub(crate) fn view(db: &Db<'_>, stored: &[u8]) -> Result<Vec<MentionView>> {
     let mut out = Vec::new();
     for m in Mentions::decode(stored)?.members {
         let Ok(identity_key) = <[u8; 32]>::try_from(m.identity_key.as_slice()) else { continue };
-        let contact = match db.contact_by_identity(&identity_key)? {
-            Some(c) => c.id,
+        let contact = match db.contact_id_by_identity(&identity_key)? {
+            Some(c) => c,
             None => {
                 if me.is_none() {
                     let row = db.identity()?.ok_or(CoreError::NoIdentity)?;

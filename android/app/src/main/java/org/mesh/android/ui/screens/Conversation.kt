@@ -73,6 +73,7 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.material3.CircularProgressIndicator
+import org.mesh.android.core.Link
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
@@ -82,6 +83,7 @@ import org.mesh.android.core.canChange
 import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
 import org.mesh.android.core.connected
+import org.mesh.android.core.findLinks
 import org.mesh.android.core.TorUse
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.messagePreview
@@ -452,7 +454,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             }
         }
         pending?.let { p ->
-            SendMediaDialog(p, c?.displayName ?: "", onSend = { original, caption -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
+            SendMediaDialog(p, c?.displayName ?: "", onSend = { original, caption, _ -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
         }
         deleting?.let { m ->
             fun letGo() {

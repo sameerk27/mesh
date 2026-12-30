@@ -9,6 +9,7 @@ import org.junit.Test
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.Unsent
 import org.mesh.android.core.VOICE_MIME
+import org.mesh.android.core.findLinks
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.restoredDraft
 import org.mesh.android.core.unsent
@@ -16,7 +17,6 @@ import org.mesh.android.ui.screens.MISSING_QUOTE
 import org.mesh.android.ui.screens.Quote
 import org.mesh.android.ui.screens.SMALL_SIDE
 import org.mesh.android.ui.screens.canPlay
-import org.mesh.android.ui.screens.findLinks
 import org.mesh.android.ui.screens.mediaCount
 import org.mesh.android.ui.screens.noPicture
 import org.mesh.android.ui.screens.quoteFor

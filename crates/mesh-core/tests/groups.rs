@@ -867,9 +867,17 @@ async fn a_message_says_whom_it_means() {
     until("Carol has it", 10, || carol.core.message(&id).unwrap().is_some()).await;
     assert_eq!(meant(&carol, &id), seen_by(&carol));
 
-    // An edit says it anew; the same words again change nothing.
+    // An edit says it anew. The same words change nothing, unless they mean
+    // somebody they didn't mean before.
     alice.core.edit(&id, text).unwrap();
+    alice.core.edit_with(&id, text, &who[..1]).unwrap();
     assert_eq!(meant(&alice, &id).len(), 2);
+    assert!(!alice.core.message(&id).unwrap().unwrap().edited);
+    let forwarded = alice.core.send_group_text(refs[0], "@Bob", None).unwrap();
+    until("Bob has that too", 10, || bob.core.message(&forwarded).unwrap().is_some()).await;
+    assert_eq!(meant(&bob, &forwarded), []);
+    alice.core.edit_with(&forwarded, "@Bob", &[mention(&bob, "@Bob", "@Bob")]).unwrap();
+    until("it means him now", 10, || meant(&bob, &forwarded) == [(bob.ik, true, "@Bob".to_string())]).await;
     alice.core.edit_with(&id, "@Bob only", &[mention(&bob, "@Bob only", "@Bob")]).unwrap();
     for p in [&alice, &bob, &carol] {
         until("edited", 10, || meant(p, &id) == [(bob.ik, p.ik == bob.ik, "@Bob".to_string())]).await;

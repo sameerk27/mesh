@@ -496,11 +496,16 @@ impl MeshCore {
             }
         };
         let stored = mentions::stored(who.as_ref());
+        let means = who.clone().unwrap_or_default().members;
         let body = Body::Edit(Edit { message_id: id.to_vec(), text: text.to_owned() });
         self.change(id, Payload { mentions: who, ..payload(body, None) }, |db, m, at| {
             check_ours(m, at)?;
             let now = with_text(m, text)?.ok_or(CoreError::CannotChange("a message can't be empty"))?;
-            Ok(now != m.body && db.edit_message(&m.id, &now, &stored, at)?)
+            // The same words may mean somebody now: a name in a forwarded text
+            // didn't. Who has left since is no change.
+            let meant = mentions::sent_with(m)?.unwrap_or_default().members;
+            let same = now == m.body && means.iter().all(|x| meant.contains(x));
+            Ok(!same && db.edit_message(&m.id, &now, &stored, at)?)
         })
     }
 

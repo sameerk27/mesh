@@ -49,10 +49,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,10 +62,12 @@ import org.mesh.android.core.canEdit
 import org.mesh.android.core.meant
 import org.mesh.android.core.ownReaction
 import org.mesh.android.core.timerLabel
+import org.mesh.android.core.trimmed
 import org.mesh.android.core.words
 import org.mesh.android.ui.attempt
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
+import org.mesh.ffi.Mention
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.ReactionItem
 
@@ -110,18 +110,20 @@ internal class ChatActions(
         editText = ""
     }
 
-    fun save() {
+    /** [picked] are the names picked in the text, in a group. */
+    fun save(picked: List<Mention> = emptyList()) {
         val m = editing ?: return
         if (saving || !canSave) return
         saving = true
         val text = editText.trim()
+        val names = picked.trimmed(editText)
         val done = { error: String? ->
             saving = false
             // If it failed, what they typed stays in the box. They may be changing another one by now.
             if (error == null && editing?.id == m.id) stopEditing()
             onError(error)
         }
-        repo.change(chat, done) { editMessage(m.id, text, meant(chat, text, before = m)) }
+        repo.change(chat, done) { editMessage(m.id, text, meant(chat, text, names, before = m)) }
     }
 }
 
@@ -377,10 +379,9 @@ internal fun RoundButton(icon: ImageVector, label: String, enabled: Boolean, onC
 }
 
 /**
- * The message box. Text that didn't come from typing here (a draft, a
- * message to edit) gets the cursor at its end, where one goes on writing.
- * [onPicture] gets the GIFs, stickers and pictures of the keyboard. [box]
- * keeps what was typed here, with the cursor; names of [who] stand out.
+ * The message box, saying [text]. [onPicture] gets the GIFs, stickers and
+ * pictures of the keyboard. [box] keeps what was typed here; names of [who]
+ * stand out.
  */
 @Composable
 internal fun MessageField(
@@ -391,15 +392,14 @@ internal fun MessageField(
     focus: FocusRequester,
     onPicture: (InputContentInfo) -> Boolean,
     modifier: Modifier = Modifier,
-    box: MutableState<TextFieldValue> = remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) },
+    box: Writing = remember { Writing(text) },
     who: List<Mentionable> = emptyList(),
 ) = TakesPictures(onPicture) {
-    var typed by box
     TextField(
-        value = if (typed.text == text) typed else TextFieldValue(text, TextRange(text.length)),
-        visualTransformation = rememberMentionMarks(who),
+        value = box.showing(text),
+        visualTransformation = rememberMentionMarks(who, box.pickedIn(text)),
         onValueChange = {
-            typed = it
+            box.type(it, before = text)
             if (it.text != text) onChange(it.text)
         },
         enabled = enabled,

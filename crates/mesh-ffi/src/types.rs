@@ -320,7 +320,13 @@ pub struct MentionItem {
 }
 
 fn mention_items(text: &str, mentions: &[MentionView]) -> Vec<MentionItem> {
-    let units = |at: usize| text.get(..at).map_or(0, |s| s.encode_utf16().count()) as u32;
+    // Once through the text: they are in its order and don't overlap.
+    let (mut at, mut units) = (0, 0);
+    let mut units = |to: usize| {
+        units += text.get(at..to).map_or(0, |s| s.encode_utf16().count()) as u32;
+        at = to;
+        units
+    };
     mentions
         .iter()
         .map(|m| MentionItem { identity_key: hex(&m.identity_key), contact: m.contact, start: units(m.start), end: units(m.end) })
