@@ -151,6 +151,8 @@ This is security-critical, so the gate stays as it is and lets only contacts in.
 | 3. Alice accepts the request | "hi" arrives, and the note in Bob's chat goes away |
 | 4. Both remove each other. Bob adds a new code of Alice's and waits until she has his request. Before she accepts, he removes her and adds the same code again | The chat says that her code no longer works, and offers to send his |
 | 5. Bob sends his code from there. Alice pastes it | Both can write |
+| 6. Alice leaves her code on the screen while a third person, or Bob after removing her, adds it | A few seconds later she shows another code |
+| 7. Bob turns **Use Tor when needed** off, removes Alice and adds a new code of hers | He reads that the request may not get there without Tor, with a way to Settings. Once Tor is on, she gets it |
 
 Write down how long 2 and 3 take. Both phones have to be on the new version.
 

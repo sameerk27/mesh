@@ -10,6 +10,7 @@ import org.mesh.android.core.connected
 import org.mesh.android.core.stateLine
 import org.mesh.android.core.stripLine
 import org.mesh.ffi.ConnectionInfo
+import org.mesh.ffi.InviteStatus
 import org.mesh.ffi.HelperState
 import org.mesh.ffi.Reachability
 import org.mesh.ffi.TorState
@@ -145,9 +146,13 @@ class ReachLineTest {
 
     @Test
     fun waitingMessagesSayWhatTheyWaitFor() {
-        assertEquals("Waiting for Bob to come online · 1 message", waitingLine(NetKind.WIFI, true, "Bob", 1))
-        assertEquals("Not connected yet · 2 messages waiting to send", waitingLine(NetKind.MOBILE, false, "Bob", 2))
-        assertEquals("You're offline · 1 message waiting to send", waitingLine(NetKind.NONE, false, "Bob", 1))
+        assertEquals("Waiting for Bob to come online · 1 message", waitingLine(NetKind.WIFI, true, "Bob", 1, null))
+        assertEquals("Not connected yet · 2 messages waiting to send", waitingLine(NetKind.MOBILE, false, "Bob", 2, InviteStatus.DELIVERED))
+        assertEquals("You're offline · 1 message waiting to send", waitingLine(NetKind.NONE, false, "Bob", 1, InviteStatus.REFUSED))
+        // Bob may well be online: it isn't that.
+        assertEquals("Waiting for Bob to accept your request · 1 message", waitingLine(NetKind.WIFI, true, "Bob", 1, InviteStatus.DELIVERED))
+        assertEquals("Your request hasn\u2019t reached Bob yet · 1 message", waitingLine(NetKind.WIFI, true, "Bob", 1, InviteStatus.ON_ITS_WAY))
+        assertEquals("Bob\u2019s code no longer works · 3 messages", waitingLine(NetKind.WIFI, true, "Bob", 3, InviteStatus.REFUSED))
     }
 
     @Test
