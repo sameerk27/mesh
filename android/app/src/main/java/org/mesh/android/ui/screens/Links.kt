@@ -15,8 +15,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.sp
+import org.mesh.ffi.MentionItem
 
 /** A web address in a message: characters [start] until [end], opened as [url]. */
 internal data class Link(val start: Int, val end: Int, val url: String)
@@ -56,38 +58,55 @@ internal fun findLinks(text: String): List<Link> = LINK.findAll(text).mapNotNull
 }.toList()
 
 /**
- * Message text with [links] underlined. A tap on one opens it; a tap anywhere
- * else and a long press do what they do on the rest of the bubble. (Compose's
- * own link annotations would swallow the long press.)
+ * Message text with [links] underlined and [mentions] in [nameColor], the
+ * ones that mean us on [ourMark]. A tap on a link or on somebody else's name
+ * opens it; a tap anywhere else and a long press do what they do on the rest
+ * of the bubble. (Compose's own link annotations would swallow the long press.)
  */
 @Composable
 internal fun LinkedText(
     text: String,
     links: List<Link>,
+    mentions: List<MentionItem>,
     color: Color,
+    nameColor: Color,
+    ourMark: Color,
     onOpen: (Link) -> Unit,
+    onMention: ((MentionItem) -> Unit)?,
     onTap: (() -> Unit)?,
     onLongPress: (() -> Unit)?,
 ) {
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val openLink by rememberUpdatedState(onOpen)
+    val openName by rememberUpdatedState(onMention)
     val tap by rememberUpdatedState(onTap)
     val longPress by rememberUpdatedState(onLongPress)
-    val styled = remember(text, links) {
+    val styled = remember(text, links, mentions, nameColor, ourMark) {
         buildAnnotatedString {
             append(text)
             links.forEach { addStyle(SpanStyle(textDecoration = TextDecoration.Underline), it.start, it.end) }
+            mentions.forEach {
+                val mark = if (it.contact == 0L) ourMark else Color.Unspecified
+                addStyle(SpanStyle(color = nameColor, fontWeight = FontWeight.SemiBold, background = mark), it.start.toInt(), it.end.toInt())
+            }
         }
     }
     Text(
         styled, color = color, fontSize = 15.sp, lineHeight = 21.sp,
         onTextLayout = { layout = it },
-        modifier = Modifier.pointerInput(links) {
+        modifier = Modifier.pointerInput(links, mentions) {
             detectTapGestures(
                 onLongPress = { longPress?.invoke() },
                 onTap = { at ->
-                    val link = layout?.characterAt(at)?.let { c -> links.firstOrNull { c >= it.start && c < it.end } }
-                    if (link != null) openLink(link) else tap?.invoke()
+                    val c = layout?.characterAt(at)
+                    val name = mentions.firstOrNull { c != null && it.contact != 0L && c >= it.start.toInt() && c < it.end.toInt() }
+                    val link = links.firstOrNull { c != null && c >= it.start && c < it.end }
+                    val seeName = openName
+                    when {
+                        name != null && seeName != null -> seeName(name)
+                        link != null -> openLink(link)
+                        else -> tap?.invoke()
+                    }
                 },
             )
         },

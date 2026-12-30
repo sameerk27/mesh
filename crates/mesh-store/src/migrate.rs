@@ -429,6 +429,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE contacts ADD COLUMN has_us INTEGER NOT NULL DEFAULT 0;
     UPDATE contacts SET has_us = 1 WHERE state = 0;
     "#,
+    // v15: whom a group message means with "@" (§5.5.13).
+    r#"
+    -- Serialized Mentions; empty if nobody.
+    ALTER TABLE messages ADD COLUMN mentions BLOB NOT NULL DEFAULT x'';
+    -- Whether to say so when a message means us, though the group is muted.
+    ALTER TABLE groups ADD COLUMN tell_mentions INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

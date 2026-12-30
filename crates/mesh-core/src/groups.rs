@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 use crate::changes;
 use crate::core::{Me, State, card_of, check_direct, enqueue_via, id16, now_ms, payload, random};
 use crate::event::{Event, MessageView};
+use crate::mentions::{self, NewMention};
 use crate::pass_on;
 use crate::{CoreError, Inbound, MeshCore, Result};
 
@@ -89,6 +90,8 @@ pub struct GroupView {
     pub role: Option<GroupRole>,
     pub member_count: u32,
     pub muted: bool,
+    /// Messages that mean us (§5.5.13) are told though the group is muted.
+    pub tell_mentions: bool,
     /// A member's view disagreed with ours after a sync (§5.5.3).
     pub out_of_sync: bool,
     /// The contact who invited us.
@@ -502,6 +505,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             group: Some(g),
             edited_at_ms: None,
             expires_at_ms: None,
+            mentions: Vec::new(),
         })?;
         Ok(())
     }
@@ -1359,11 +1363,15 @@ impl<'a, 'c> Cx<'a, 'c> {
         }
         let id = id16(&p.message_id, "message_id")?;
         let reply_to = p.reply_to.as_deref().map(|x| id16(x, "reply_to")).transpose()?;
-        let (kind, body, chunks) = match p.body {
-            Some(Body::Text(t)) => (MessageKind::Text, t.body.into_bytes(), None),
+        let (kind, body, mentions, chunks) = match p.body {
+            Some(Body::Text(t)) => {
+                let who = mentions::checked(p.mentions.as_ref(), &t.body);
+                (MessageKind::Text, t.body.into_bytes(), who, None)
+            }
             Some(Body::Media(m)) => {
                 let ids = crate::media::check_manifest(&m)?;
-                (MessageKind::Media, m.encode_to_vec(), Some(ids))
+                let who = mentions::checked(p.mentions.as_ref(), &m.caption);
+                (MessageKind::Media, m.encode_to_vec(), who, Some(ids))
             }
             // Control traffic is pairwise, never Megolm (§5.5.6).
             _ => return Ok(()),
@@ -1381,6 +1389,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             group: Some(g.id),
             edited_at_ms: None,
             expires_at_ms,
+            mentions: mentions.encode_to_vec(),
         };
         if !self.db.insert_message(&row)? {
             return Ok(()); // a duplicate (§5.3)
@@ -1434,6 +1443,7 @@ impl<'a, 'c> Cx<'a, 'c> {
         let id = id16(&p.message_id, "message_id")?;
         let reply_to = p.reply_to.as_deref().map(|x| id16(x, "reply_to")).transpose()?;
         let sent_at_ms = p.sent_at_ms;
+        let mentions = mentions::stored(p.mentions.as_ref());
         p.expire_after_s = changes::lasting(self.db, -g)?;
         let expires_at_ms = changes::expiry(p.expire_after_s, sent_at_ms);
         let gct = self.megolm_encrypt(&row, &targets, p)?;
@@ -1450,6 +1460,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             group: Some(g),
             edited_at_ms: None,
             expires_at_ms,
+            mentions,
         })?;
         let recipients = self.seal_to(g, Some(&id), &targets, &gct)?;
         self.db.init_group_status(&id, &recipients)?;
@@ -1478,6 +1489,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             return Err(CoreError::CannotRetry("the members it failed for have left the group"));
         }
         let expire_after_s = changes::lasted(&m);
+        let mentions = mentions::sent_with(&m)?;
         let body = match m.kind {
             MessageKind::Text => {
                 Body::Text(Text { body: String::from_utf8(m.body).map_err(|_| CoreError::Rejected("message text"))? })
@@ -1492,6 +1504,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             reply_to: m.reply_to.map(|r| r.to_vec()),
             group: None,
             expire_after_s,
+            mentions,
             body: Some(body),
             padding: Vec::new(),
         };
@@ -1741,6 +1754,7 @@ fn group_view(db: &Db<'_>, me: &[u8; 32], g: GroupRow) -> Result<GroupView> {
         role,
         member_count: members.len() as u32,
         muted: g.muted,
+        tell_mentions: g.tell_mentions,
         out_of_sync: g.out_of_sync,
         invited_by: g.invited_by,
         unread: db.group_unread_count(g.id)?,
@@ -1844,17 +1858,41 @@ impl MeshCore {
         Ok(db.set_group_muted(group, muted)?)
     }
 
+    /// Whether a message that means us (§5.5.13) is told though the group is
+    /// muted. Local, like muting.
+    pub fn set_group_tell_mentions(&self, group: GroupRef, tell: bool) -> Result<()> {
+        let st = self.inner.lock();
+        let db = st.store.db();
+        db.group(group)?.ok_or(CoreError::NoSuchGroup)?;
+        Ok(db.set_group_tell_mentions(group, tell)?)
+    }
+
     /// Send a text to a group. Status starts at `Queued` and shows the lowest
     /// over the members (§5.5.7).
     pub fn send_group_text(&self, group: GroupRef, text: &str, reply_to: Option<MessageId>) -> Result<MessageId> {
-        let p = payload(Body::Text(Text { body: text.to_owned() }), reply_to);
+        self.send_group_text_with(group, text, reply_to, &[])
+    }
+
+    /// [`Self::send_group_text`], with pieces of the text that mean members
+    /// (§5.5.13). One that doesn't fit the text or the group is only text.
+    pub fn send_group_text_with(
+        &self,
+        group: GroupRef,
+        text: &str,
+        reply_to: Option<MessageId>,
+        mentions: &[NewMention],
+    ) -> Result<MessageId> {
+        let mut p = payload(Body::Text(Text { body: text.to_owned() }), reply_to);
         let body = text.as_bytes().to_vec();
         let mut events = Vec::new();
         let id = {
             let mut st = self.inner.lock();
             let State { store, me, groups } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
-            let id = store.write(|db| Cx::new(db, me, groups, &mut events).send_message(group, p, MessageKind::Text, body))?;
+            let id = store.write(|db| {
+                p.mentions = mentions::ours(db, &me.ik.public(), group, text, mentions)?;
+                Cx::new(db, me, groups, &mut events).send_message(group, p, MessageKind::Text, body)
+            })?;
             // Under the lock, before the outbox worker can move it on.
             self.emit(Event::Status { id, contact: 0, status: DeliveryStatus::Queued });
             (id, self.emit_all(events))

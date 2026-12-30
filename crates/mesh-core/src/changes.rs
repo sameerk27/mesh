@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use mesh_proto::{
-    ChatTimer, Delete, Edit, MediaManifest, Message, Payload, ProfileUpdate, Reaction, card_features, payload::Body,
+    ChatTimer, Delete, Edit, MediaManifest, Mentions, Message, Payload, ProfileUpdate, Reaction, card_features, payload::Body,
 };
 use mesh_store::{
     ContactId, ContactRow, ContactState, Db, DeliveryStatus, GroupRef, HeldChange, MessageId, MessageKind, MessageRow, US,
@@ -19,6 +19,7 @@ use mesh_store::{
 use crate::core::{Inner, Me, State, card_of, check_direct, enqueue, id16, now_ms, payload, random};
 use crate::event::{Event, MessageView};
 use crate::groups::Cx;
+use crate::mentions::{self, NewMention};
 use crate::{CoreError, MeshCore, Result};
 
 /// How long after sending a message its author may still change it.
@@ -45,7 +46,8 @@ const PHOTO_VERSION: &str = "photo_version";
 enum Change {
     /// An emoji, or empty to take the last one back.
     React(String),
-    Edit(String),
+    /// What it says now, and whom it means.
+    Edit(String, Option<Mentions>),
     Delete,
 }
 
@@ -54,7 +56,7 @@ enum Change {
 fn change_in(p: &Payload) -> Result<Option<(MessageId, Change)>> {
     let (id, change) = match &p.body {
         Some(Body::Reaction(r)) => (&r.message_id, Change::React(checked_emoji(&r.emoji)?)),
-        Some(Body::Edit(e)) => (&e.message_id, Change::Edit(e.text.clone())),
+        Some(Body::Edit(e)) => (&e.message_id, Change::Edit(e.text.clone(), p.mentions.clone())),
         Some(Body::Delete(d)) => (&d.message_id, Change::Delete),
         _ => return Ok(None),
     };
@@ -65,7 +67,7 @@ fn change_in(p: &Payload) -> Result<Option<(MessageId, Change)>> {
 fn kind_of(c: &Change) -> u32 {
     match c {
         Change::React(_) => 25,
-        Change::Edit(_) => 26,
+        Change::Edit(..) => 26,
         Change::Delete => 27,
     }
 }
@@ -122,12 +124,15 @@ fn apply(db: &Db<'_>, who: ContactId, group: Option<GroupRef>, m: &MessageRow, c
     let theirs = !m.outgoing && m.contact_id == Some(who) && in_time(m, at_ms);
     Ok(match change {
         Change::React(emoji) => db.set_reaction(&m.id, who, emoji, at_ms)?,
-        Change::Edit(text) if theirs => match with_text(m, text)? {
-            Some(body) => db.edit_message(&m.id, &body, at_ms)?,
+        Change::Edit(text, who) if theirs => match with_text(m, text)? {
+            Some(body) => {
+                let who = who.as_ref().filter(|_| group.is_some()).map(|w| mentions::checked(Some(w), text));
+                db.edit_message(&m.id, &body, &mentions::stored(who.as_ref()), at_ms)?
+            }
             None => false,
         },
         Change::Delete if theirs => db.mark_deleted(&m.id)?,
-        Change::Edit(_) | Change::Delete => false,
+        Change::Edit(..) | Change::Delete => false,
     })
 }
 
@@ -270,6 +275,7 @@ fn line(db: &Db<'_>, contact: ContactId, text: String, now: u64) -> Result<()> {
         group: None,
         edited_at_ms: None,
         expires_at_ms: None,
+        mentions: Vec::new(),
     })?;
     Ok(())
 }
@@ -429,9 +435,8 @@ impl Inner {
 }
 
 impl MeshCore {
-    /// Change message `id` here with `mine`, and tell the others with `body`.
-    fn change(&self, id: &MessageId, body: Body, mine: impl FnOnce(&Db<'_>, &MessageRow, u64) -> Result<bool>) -> Result<()> {
-        let p = payload(body, None);
+    /// Change message `id` here with `mine`, and tell the others with `p`.
+    fn change(&self, id: &MessageId, p: Payload, mine: impl FnOnce(&Db<'_>, &MessageRow, u64) -> Result<bool>) -> Result<()> {
         let at_ms = p.sent_at_ms;
         let mut events = Vec::new();
         {
@@ -469,17 +474,33 @@ impl MeshCore {
     pub fn react(&self, id: &MessageId, emoji: &str) -> Result<()> {
         let emoji = checked_emoji(emoji)?;
         let body = Body::Reaction(Reaction { message_id: id.to_vec(), emoji: emoji.clone() });
-        self.change(id, body, |db, m, at| Ok(db.set_reaction(&m.id, US, &emoji, at)?))
+        self.change(id, payload(body, None), |db, m, at| Ok(db.set_reaction(&m.id, US, &emoji, at)?))
     }
 
     /// Change what our message says; for media, its caption. Everyone sees
     /// that it was edited.
     pub fn edit(&self, id: &MessageId, text: &str) -> Result<()> {
+        self.edit_with(id, text, &[])
+    }
+
+    /// [`Self::edit`], with pieces of the text that mean members (§5.5.13).
+    /// They replace the ones the message had.
+    pub fn edit_with(&self, id: &MessageId, text: &str, mentions: &[NewMention]) -> Result<()> {
+        let who = {
+            let st = self.inner.lock();
+            let me = st.me.as_ref().ok_or(CoreError::NoIdentity)?.ik.public();
+            let db = st.store.db();
+            match db.message(id)?.and_then(|m| m.group) {
+                Some(g) => mentions::ours(&db, &me, g, text, mentions)?,
+                None => None,
+            }
+        };
+        let stored = mentions::stored(who.as_ref());
         let body = Body::Edit(Edit { message_id: id.to_vec(), text: text.to_owned() });
-        self.change(id, body, |db, m, at| {
+        self.change(id, Payload { mentions: who, ..payload(body, None) }, |db, m, at| {
             check_ours(m, at)?;
             let now = with_text(m, text)?.ok_or(CoreError::CannotChange("a message can't be empty"))?;
-            Ok(now != m.body && db.edit_message(&m.id, &now, at)?)
+            Ok(now != m.body && db.edit_message(&m.id, &now, &stored, at)?)
         })
     }
 
@@ -487,7 +508,7 @@ impl MeshCore {
     /// "This message was deleted" stays in its place.
     pub fn delete_for_everyone(&self, id: &MessageId) -> Result<()> {
         let body = Body::Delete(Delete { message_id: id.to_vec() });
-        self.change(id, body, |db, m, at| {
+        self.change(id, payload(body, None), |db, m, at| {
             check_ours(m, at)?;
             Ok(db.mark_deleted(&m.id)?)
         })

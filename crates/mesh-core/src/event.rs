@@ -4,6 +4,7 @@
 use mesh_proto::{MediaManifest, Message};
 use mesh_store::{ContactId, DeliveryStatus, GroupRef, MessageId, MessageKind, MessageRow, TransferState};
 
+use crate::mentions::MentionView;
 use crate::{CoreError, Result};
 
 /// Content of a displayable message.
@@ -69,6 +70,8 @@ pub struct MessageView {
     pub reactions: Vec<ReactionView>,
     /// When it disappears from this phone (§5.6).
     pub expires_at_ms: Option<u64>,
+    /// Whom a group message means (§5.5.13), in the order of its text.
+    pub mentions: Vec<MentionView>,
 }
 
 impl TryFrom<MessageRow> for MessageView {
@@ -100,6 +103,7 @@ impl TryFrom<MessageRow> for MessageView {
             edited: m.edited_at_ms.is_some(),
             reactions: Vec::new(),
             expires_at_ms: m.expires_at_ms,
+            mentions: Vec::new(),
         })
     }
 }

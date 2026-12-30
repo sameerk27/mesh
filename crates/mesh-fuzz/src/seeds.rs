@@ -20,7 +20,8 @@ fn payload() -> Payload {
         reply_to: None,
         group: None,
         expire_after_s: 0,
-        body: Some(payload::Body::Text(Text { body: "hello, fuzzer".into() })),
+        mentions: Some(Mentions { members: vec![Mention { identity_key: vec![2; 32], start: 7, length: 7 }] }),
+        body: Some(payload::Body::Text(Text { body: "hello, @fuzzer".into() })),
         padding: vec![],
     }
 }

@@ -77,6 +77,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -95,6 +96,7 @@ import kotlinx.coroutines.withContext
 import org.mesh.android.core.MAX_SHARED_FILES
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MediaPrep
+import org.mesh.android.core.Mentionable
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.VOICE_MIME
@@ -399,12 +401,18 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
     return preview
 }
 
-/** Screen 10: confirm photos, videos or files before they are prepared and sent. */
+/** Screen 10: confirm photos, videos or files before they are prepared and sent. In a group, the caption can mean somebody of [who]. */
 @Composable
-fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean, caption: String?) -> Unit, onDismiss: () -> Unit) {
+fun SendMediaDialog(
+    pending: List<PendingMedia>,
+    name: String,
+    onSend: (original: Boolean, caption: String?) -> Unit,
+    onDismiss: () -> Unit,
+    who: List<Mentionable> = emptyList(),
+) {
     val context = LocalContext.current
     var original by rememberSaveable { mutableStateOf(false) }
-    var caption by rememberSaveable { mutableStateOf("") }
+    var caption by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     val kinds = pending.map { it.kind }
     val seen = pending.filter { it.kind != MediaKind.FILE }
     val files by androidx.compose.runtime.produceState("", pending) {
@@ -447,8 +455,10 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                 }
                 OutlinedTextField(
                     caption, { caption = it }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = rememberMentionMarks(who),
                     shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 )
+                MentionPicker(caption, who) { caption = it }
                 if (files.isNotEmpty()) Text(files, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(
                     kinds.distinct().sorted().joinToString(" ") { kind ->
@@ -469,7 +479,7 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onSend(original, caption.trim().ifEmpty { null }) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
+        confirmButton = { TextButton(onClick = { onSend(original, caption.text.trim().ifEmpty { null }) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
         dismissButton = { TextButton(onClick = ::drop) { Text("Cancel", color = Mesh.Muted) } },
     )
 }

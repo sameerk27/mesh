@@ -1327,11 +1327,12 @@ impl MeshClient {
         self.core(|c| c.react(&id, &emoji))
     }
 
-    /// Change our message's text, or a photo's caption, for everyone. Within
-    /// two days of sending it.
-    pub fn edit_message(&self, message_id: String, text: String) -> Result<()> {
+    /// Change our message's text, or a photo's caption, for everyone, and in
+    /// a group whom it means. Within two days of sending it.
+    pub fn edit_message(&self, message_id: String, text: String, mentions: Vec<Mention>) -> Result<()> {
         let id = parse_message_id(&message_id)?;
-        self.core(|c| c.edit(&id, text.trim()))
+        let mentions = mentions_in(&text, &mentions)?;
+        self.core(|c| c.edit_with(&id, text.trim(), &mentions))
     }
 
     /// Delete our message for everyone, within two days of sending it.
@@ -1635,6 +1636,11 @@ impl MeshClient {
         self.core(|c| c.set_group_muted(group, muted))
     }
 
+    /// Whether a message that means us is told though the group is muted.
+    pub fn set_group_tell_mentions(&self, group: i64, tell: bool) -> Result<()> {
+        self.core(|c| c.set_group_tell_mentions(group, tell))
+    }
+
     pub fn group_messages(&self, group: i64) -> Result<Vec<MessageItem>> {
         self.core(|c| c.group_messages(group)).map(|v| v.iter().map(MessageItem::from).collect())
     }
@@ -1653,14 +1659,21 @@ impl MeshClient {
             .map(|v| v.iter().map(MessageItem::from).collect())
     }
 
-    pub fn send_group_text(&self, group: i64, text: String, reply_to: Option<String>) -> Result<MessageItem> {
+    pub fn send_group_text(
+        &self,
+        group: i64,
+        text: String,
+        reply_to: Option<String>,
+        mentions: Vec<Mention>,
+    ) -> Result<MessageItem> {
         let reply_to = reply_to.as_deref().map(parse_message_id).transpose()?;
+        let mentions = mentions_in(&text, &mentions)?;
         let text = text.trim();
         if text.is_empty() {
             return Err(MeshError::invalid("message is empty"));
         }
         self.core(|c| {
-            let id = c.send_group_text(group, text, reply_to)?;
+            let id = c.send_group_text_with(group, text, reply_to, &mentions)?;
             c.message(&id)?.ok_or(CoreError::Rejected("message vanished")).map(|m| MessageItem::from(&m))
         })
     }
@@ -1724,6 +1737,7 @@ mod tests {
             file_name: None,
             reply_to: None,
             caption: None,
+            mentions: Vec::new(),
         }
     }
     use std::sync::Mutex as StdMutex;
@@ -2017,12 +2031,12 @@ mod tests {
         assert!(a.search("alps".into(), Some(bob.id + 1), 10).unwrap().is_empty());
         assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [alps.id.as_str()]);
         let typo = a.send_text(bob.id, "helo".into(), None).unwrap();
-        a.edit_message(typo.id.clone(), "hello".into()).unwrap();
+        a.edit_message(typo.id.clone(), "hello".into(), Vec::new()).unwrap();
         a.react(typo.id.clone(), "👋".into()).unwrap();
         let m2 = a.message(typo.id.clone()).unwrap();
         assert_eq!((m2.text.as_deref(), m2.edited, m2.reactions.len()), (Some("hello"), true, 1));
         assert_eq!((m2.reactions[0].contact, m2.reactions[0].emoji.as_str()), (0, "👋"));
-        assert!(matches!(a.edit_message(typo.id.clone(), "  ".into()), Err(MeshError::InvalidInput { .. })));
+        assert!(matches!(a.edit_message(typo.id.clone(), "  ".into(), Vec::new()), Err(MeshError::InvalidInput { .. })));
         a.delete_for_everyone(typo.id.clone()).unwrap();
         let gone = a.message(typo.id).unwrap();
         assert!(gone.is_deleted && gone.text.is_none() && gone.reactions.is_empty());
@@ -2121,8 +2135,8 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert!(members[0].is_me && members[0].role == MemberRole::Admin);
         // Nobody else is in it yet, so there is no one to send to.
-        assert!(a.send_group_text(g, "hi".into(), None).is_err());
-        assert!(a.send_group_text(g, "  ".into(), None).is_err());
+        assert!(a.send_group_text(g, "hi".into(), None, Vec::new()).is_err());
+        assert!(a.send_group_text(g, "  ".into(), None, Vec::new()).is_err());
         assert!(matches!(a.group(9999), Err(MeshError::NotFound { .. })));
         assert!(matches!(a.remove_group_member(g, "zz".into()), Err(MeshError::InvalidInput { .. })));
         assert!(a.contacts().unwrap().iter().all(|c| c.status != ContactStatus::GroupPeer));
@@ -2131,7 +2145,9 @@ mod tests {
         a.delete_group_chat(g).unwrap();
         assert!(a.drafts().unwrap().is_empty());
         a.set_group_muted(g, true).unwrap();
-        assert!(a.group(g).unwrap().muted);
+        assert!(a.group(g).unwrap().muted && !a.group(g).unwrap().tell_mentions);
+        a.set_group_tell_mentions(g, true).unwrap();
+        assert!(a.group(g).unwrap().tell_mentions);
         a.mark_group_read(g).unwrap();
     }
 }

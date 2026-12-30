@@ -468,6 +468,7 @@ async fn media_manifest_and_transfer_state() {
         duration_ms: 0,
         thumbnail: vec![1; 100],
         file_name: "/sdcard/Beach.webp".into(),
+        mentions: Vec::new(),
         reply_to: Some(before),
         caption: "The beach".into(),
     };

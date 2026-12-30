@@ -16,6 +16,7 @@ mod event;
 pub mod fake;
 mod groups;
 mod media;
+mod mentions;
 mod outbox;
 mod pass_on;
 mod transfer;
@@ -30,6 +31,7 @@ pub use error::{CoreError, Result};
 pub use event::{Event, MediaStatus, MessageBody, MessageView, ReactionView};
 pub use groups::{GroupMemberView, GroupView, Reach};
 pub use media::{MAX_MEDIA_BYTES, MAX_THUMBNAIL, MediaMeta, clean_file_name};
+pub use mentions::{MentionView, NewMention};
 pub use mesh_proto::GroupRole;
 pub use mesh_store::{
     ContactId, ContactRow, ContactState, DeliveryStatus, GroupId, GroupRef, GroupState, InviteState, MessageId, NodeKind, NodeRow,

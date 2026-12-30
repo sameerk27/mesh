@@ -78,6 +78,7 @@ pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64
             group: r.get(9)?,
             edited_at_ms: r.get(10)?,
             expires_at_ms: r.get(11)?,
+            mentions: r.get(12)?,
         },
         r.get(3)?,
         r.get(8)?,
@@ -98,7 +99,7 @@ enum Conversation {
 }
 
 pub(crate) const MESSAGE_COLS: &str = "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, \
-     status, group_ref, edited_at_ms, expires_at_ms";
+     status, group_ref, edited_at_ms, expires_at_ms, mentions";
 
 fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -532,7 +533,7 @@ impl<'c> Db<'c> {
     /// Insert a message; returns `false` (and changes nothing) if its ID exists.
     pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
         let n = self.conn.execute(
-            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
             params![
                 m.id,
                 m.contact_id,
@@ -545,7 +546,8 @@ impl<'c> Db<'c> {
                 m.status.code(),
                 m.group,
                 m.edited_at_ms,
-                m.expires_at_ms
+                m.expires_at_ms,
+                m.mentions
             ],
         )?;
         Ok(n == 1)
@@ -1701,6 +1703,7 @@ mod tests {
             group: None,
             edited_at_ms: None,
             expires_at_ms: None,
+            mentions: Vec::new(),
         }
     }
 

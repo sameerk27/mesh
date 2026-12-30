@@ -20,6 +20,7 @@ use crate::core::{State, card_of, check_direct, enqueue, id16, now_ms, payload};
 use crate::groups::Cx;
 use crate::changes;
 use crate::event::{Event, MediaStatus, MessageView, ReactionView};
+use crate::mentions::{self, NewMention};
 use crate::{CoreError, MeshCore, Result};
 
 /// Largest file the core sends or accepts. §8.1 caps video at 50 MB; the
@@ -42,6 +43,8 @@ pub struct MediaMeta {
     /// What the user wrote under it. Goes as a message of its own to an app
     /// that doesn't know captions (§5.6).
     pub caption: String,
+    /// Whom the caption means, in a group (§5.5.13).
+    pub mentions: Vec<NewMention>,
     /// The message this one answers.
     pub reply_to: Option<MessageId>,
 }
@@ -105,8 +108,10 @@ fn bytes_of(n: u32, total: u32, size: u64) -> u64 {
 /// author's name for incoming group messages.
 pub(crate) fn view(db: &Db<'_>, row: MessageRow) -> Result<MessageView> {
     let id = row.id;
+    let mentions = mentions::view(db, &row.mentions)?;
     let author = if row.group.is_some() && !row.outgoing { row.contact_id } else { None };
     let mut v = MessageView::try_from(row)?;
+    v.mentions = mentions;
     if let Some(c) = author {
         v.sender_name = db.contact(c)?.map(|c| c.display_name);
     }
@@ -198,6 +203,7 @@ impl MeshCore {
                     group: None,
                     edited_at_ms: None,
                     expires_at_ms: changes::expiry(p.expire_after_s, p.sent_at_ms),
+                    mentions: Vec::new(),
                 })?;
                 db.put_chunks(&id, &chunks)?;
                 db.insert_media(&id, TransferState::Done)?;
@@ -262,13 +268,14 @@ impl MeshCore {
             manifest.caption.clone_from(&meta.caption);
         }
 
-        let p = payload(Body::Media(manifest.clone()), meta.reply_to);
+        let mut p = payload(Body::Media(manifest.clone()), meta.reply_to);
         let mut events = Vec::new();
         let id = {
             let mut st = self.inner.lock();
             let State { store, me, groups } = &mut *st;
             let me = me.as_mut().ok_or(CoreError::NoIdentity)?;
             let id = store.write(|db| {
+                p.mentions = mentions::ours(db, &me.ik.public(), group, &manifest.caption, &meta.mentions)?;
                 let id = Cx::new(db, me, groups, &mut events).send_message(
                     group,
                     p,
@@ -286,7 +293,7 @@ impl MeshCore {
         let (id, media) = id;
         self.wake_after(media);
         if !captions && !meta.caption.is_empty() {
-            self.send_group_text(group, &meta.caption, None)?;
+            self.send_group_text_with(group, &meta.caption, None, &meta.mentions)?;
         }
         Ok(id)
     }

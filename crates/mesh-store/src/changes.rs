@@ -49,12 +49,12 @@ impl Db<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Replace what a message says, unless a later edit already did.
-    pub fn edit_message(&self, id: &MessageId, body: &[u8], at_ms: u64) -> Result<bool> {
+    /// Replace what a message says and whom it means, unless a later edit already did.
+    pub fn edit_message(&self, id: &MessageId, body: &[u8], mentions: &[u8], at_ms: u64) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE messages SET body = ?2, edited_at_ms = ?3
+            "UPDATE messages SET body = ?2, edited_at_ms = ?3, mentions = ?6
              WHERE id = ?1 AND ifnull(edited_at_ms, 0) <= ?3 AND kind IN (?4, ?5)",
-            params![id, body, at_ms, MessageKind::Text.code(), MessageKind::Media.code()],
+            params![id, body, at_ms, MessageKind::Text.code(), MessageKind::Media.code(), mentions],
         )? == 1)
     }
 
@@ -65,7 +65,7 @@ impl Db<'_> {
         // One of ours that never left has nothing to wait for any more: as
         // queued or failed it would show as unsent, and never disappear.
         let gone = self.conn.execute(
-            "UPDATE messages SET kind = ?2, body = x'', reply_to = NULL, edited_at_ms = NULL,
+            "UPDATE messages SET kind = ?2, body = x'', reply_to = NULL, edited_at_ms = NULL, mentions = x'',
                  status = CASE WHEN status IN (?5, ?6) THEN ?7 ELSE status END
              WHERE id = ?1 AND kind IN (?3, ?4)",
             params![
@@ -351,6 +351,7 @@ mod tests {
             group: None,
             edited_at_ms: None,
             expires_at_ms: None,
+            mentions: Vec::new(),
         }
     }
 
@@ -384,10 +385,13 @@ mod tests {
         let db = s.db();
         let c = contact(&db, 1);
         db.insert_message(&msg(1, c, false, 10)).unwrap();
-        assert!(db.edit_message(&[1; 16], b"second", 30).unwrap());
-        assert!(!db.edit_message(&[1; 16], b"first", 20).unwrap());
+        assert!(db.edit_message(&[1; 16], b"second", b"who", 30).unwrap());
+        assert!(!db.edit_message(&[1; 16], b"first", b"", 20).unwrap());
         let m = db.message(&[1; 16]).unwrap().unwrap();
         assert_eq!((m.body.as_slice(), m.edited_at_ms, m.sent_at_ms), (b"second".as_slice(), Some(30), 10));
+        assert_eq!(m.mentions, b"who");
+        assert!(db.mark_deleted(&m.id).unwrap());
+        assert_eq!(db.message(&m.id).unwrap().unwrap().mentions, b"", "nor whom it meant");
     }
 
     #[test]
@@ -407,7 +411,7 @@ mod tests {
         assert_eq!((m.kind, m.body.len(), m.reply_to), (MessageKind::Deleted, 0, None));
         assert_eq!(db.outbox_len().unwrap(), 0);
         assert!(db.media(&id).unwrap().is_none() && db.reactions(&id).unwrap().is_empty());
-        assert!(!db.edit_message(&id, b"back", 99).unwrap());
+        assert!(!db.edit_message(&id, b"back", b"", 99).unwrap());
         assert!(!db.insert_message(&msg(1, c, true, 10)).unwrap(), "a late copy doesn't bring it back");
         assert_eq!(m.status, DeliveryStatus::Sent, "it never left, and isn't waiting to");
 

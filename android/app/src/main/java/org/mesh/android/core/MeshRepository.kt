@@ -33,6 +33,7 @@ import org.mesh.ffi.ConnectionInfo
 import org.mesh.ffi.EventListener
 import org.mesh.ffi.LocalNode
 import org.mesh.ffi.NodeMode
+import org.mesh.ffi.Mention
 import org.mesh.ffi.MeshClient
 import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
@@ -190,7 +191,7 @@ class MeshRepository(context: Context) : EventListener {
             items.forEachIndexed { i, (uri, kind) ->
                 // Only the first answers the message, or each would quote it.
                 // The caption goes under the last, so that it stands below them all.
-                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }, caption.takeIf { i == items.lastIndex }) {
+                sendMediaTo(listOf(chat), kind, replyTo.takeIf { i == 0 }, caption.takeIf { i == items.lastIndex }, written = true) {
                     try {
                         MediaPrep.prepare(app, uri, kind, original)
                     } finally {
@@ -203,13 +204,15 @@ class MeshRepository(context: Context) : EventListener {
 
     /**
      * Prepare one photo, video or file, and send it to each of [chats]; one
-     * that can't get it says so, and has the [caption] as its draft.
+     * that can't get it says so, and has the [caption] as its draft. Only one
+     * [written] for the chat means somebody in it with "@".
      */
     private suspend fun sendMediaTo(
         chats: List<Long>,
         kind: MediaKind,
         replyTo: String?,
         caption: String?,
+        written: Boolean = false,
         prepare: suspend () -> PreparedMedia,
     ) {
         fun failed(chat: Long, e: Exception) {
@@ -223,7 +226,7 @@ class MeshRepository(context: Context) : EventListener {
             try {
                 for (chat in chats) {
                     try {
-                        sendPrepared(chat, p, replyTo, caption)
+                        sendPrepared(chat, p, replyTo, caption, written)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -257,7 +260,7 @@ class MeshRepository(context: Context) : EventListener {
     /** Send [item] to each of [chats] (contacts, or [groupKey] for groups), in the app's scope. */
     fun sendToChats(item: ToSend, chats: List<Long>) {
         _sendErrors.update { it - chats.toSet() }
-        fun text(text: String) = chats.forEach { sendTextInBackground(it, text, null) {} }
+        fun text(text: String) = chats.forEach { sendTextInBackground(it, text, null, written = false) {} }
         when (item) {
             is ToSend.Forward -> {
                 val media = item.message.media
@@ -314,15 +317,17 @@ class MeshRepository(context: Context) : EventListener {
      * Send a text, also in the app's scope: while the core restarts this waits
      * for it, and leaving the chat meanwhile must not lose the message.
      * If it fails the text is the chat's draft again, and [onFailed] gives it
-     * to the screen, if still there.
+     * to the screen, if still there. What wasn't [written] for this chat, but
+     * forwarded or shared, means nobody in it.
      */
-    fun sendTextInBackground(chat: Long, text: String, replyTo: String?, onFailed: (String) -> Unit) {
+    fun sendTextInBackground(chat: Long, text: String, replyTo: String?, written: Boolean = true, onFailed: (String) -> Unit) {
         _sendErrors.update { it - chat }
         typingTold = null // the message says so, and what follows is new
         scope.launch {
             try {
                 io {
-                    if (chat < 0) sendGroupText(-chat, text, replyTo) else sendText(chat, text, replyTo)
+                    if (chat < 0) sendGroupText(-chat, text, replyTo, if (written) meant(chat, text) else emptyList())
+                    else sendText(chat, text, replyTo)
                     Unit
                 }
                 refresh()
@@ -371,7 +376,7 @@ class MeshRepository(context: Context) : EventListener {
                 // It may have been turned on since the notification was shown.
                 check(!lock.enabled.value) { "Open Mesh to answer: the app lock is on" }
                 if (reply != null) {
-                    io { if (chat < 0) sendGroupText(-chat, reply, null) else sendText(chat, reply, null) }
+                    io { if (chat < 0) sendGroupText(-chat, reply, null, meant(chat, reply)) else sendText(chat, reply, null) }
                     notifier.replied(chat, name, reply)
                 } else {
                     notifier.clear(chat)
@@ -488,7 +493,7 @@ class MeshRepository(context: Context) : EventListener {
         _mutedContacts.update { if (muted) it + contact else it - contact }
     }
 
-    private fun PreparedMedia.outgoing(replyTo: String?, caption: String?) = OutgoingMedia(
+    private fun PreparedMedia.outgoing(replyTo: String?, caption: String?, mentions: List<Mention>) = OutgoingMedia(
         path = file.absolutePath,
         mime = mime,
         width = width.toUInt(),
@@ -498,6 +503,7 @@ class MeshRepository(context: Context) : EventListener {
         fileName = name,
         replyTo = replyTo,
         caption = caption,
+        mentions = mentions,
     )
 
     private val _typing = MutableStateFlow<Set<Long>>(emptySet())
@@ -554,9 +560,11 @@ class MeshRepository(context: Context) : EventListener {
     fun sendErrorShown(chat: Long) = _sendErrors.update { it - chat }
 
     /** Returns once the core has encrypted [p] into its store; its file can go then. */
-    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?, caption: String?) {
-        val media = p.outgoing(replyTo, caption)
-        io { if (chat < 0) sendGroupMedia(-chat, media) else sendMedia(chat, media) }
+    private suspend fun sendPrepared(chat: Long, p: PreparedMedia, replyTo: String?, caption: String?, written: Boolean = false) {
+        io {
+            val media = p.outgoing(replyTo, caption, if (written && caption != null) meant(chat, caption) else emptyList())
+            if (chat < 0) sendGroupMedia(-chat, media) else sendMedia(chat, media)
+        }
         refresh()
     }
 
@@ -953,7 +961,7 @@ class MeshRepository(context: Context) : EventListener {
         val news = !message.outgoing && !message.isSystem && !message.isDeleted
         if (news && (chat in _archived.value || !(uiVisible && openChat == chat))) {
             val g = group?.let { runCatching { client.group(it) }.getOrNull() }
-            val muted = if (group != null) g?.muted ?: true else message.contact in _mutedContacts.value
+            val muted = if (group != null) g == null || !tells(message, g.muted, g.tellMentions) else message.contact in _mutedContacts.value
             bringBack(chat, muted)
             if (!muted && !(uiVisible && openChat == chat)) {
                 val name = g?.name ?: runCatching { client.contact(message.contact).displayName }.getOrDefault("Mesh")
@@ -964,7 +972,8 @@ class MeshRepository(context: Context) : EventListener {
     }
 
     private fun notificationLine(m: MessageItem): String =
-        if (m.group == null) messagePreview(m) else "${m.senderName ?: "Someone"}: ${messagePreview(m)}"
+        if (m.group == null) messagePreview(m)
+        else "${m.senderName ?: "Someone"}${if (m.meansUs) " mentioned you" else ""}: ${messagePreview(m)}"
 
     override fun onGroupInvite(group: Long, name: String, invitedBy: Long) = guard("onGroupInvite") {
         val who = runCatching { client.contact(invitedBy).displayName }.getOrDefault("A contact")

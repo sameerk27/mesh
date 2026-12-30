@@ -815,6 +815,95 @@ async fn changes_reach_the_whole_group() {
     }
 }
 
+/// Whom `text` means at `piece`, as the app would say it.
+fn mention(who: &Peer, text: &str, piece: &str) -> NewMention {
+    let start = text.find(piece).expect("in the text");
+    NewMention { identity_key: who.ik, start, end: start + piece.len() }
+}
+
+/// §5.5.13: everyone learns which member a message means, also from a caption,
+/// an edit and a copy that is sent again; a contact's chat knows no mentions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_says_whom_it_means() {
+    let net = FakeNet::new(35, Faults::default());
+    let alice = Peer::with(&net, "Alice", Config { max_age: Duration::from_millis(500), ..fast() }, true);
+    let bob = Peer::new(&net, "Bob");
+    let carol = Peer::with(&net, "Carol", fast(), false);
+    let stranger = Peer::new(&net, "Mallory");
+    let (gid, refs) = form_group(&alice, &[&bob, &carol], "trip").await;
+    until("settled", 30, || settled(&net, &[&alice, &bob, &carol], &gid, 3)).await;
+    // Who `p` sees meant, and in which words.
+    let meant = |p: &Peer, id: &MessageId| -> Vec<([u8; 32], bool, String)> {
+        let m = p.core.message(id).unwrap().unwrap();
+        let text = match &m.body {
+            MessageBody::Text(t) => t.clone(),
+            MessageBody::Media(x) => x.caption.clone(),
+            _ => String::new(),
+        };
+        m.mentions.iter().map(|x| (x.identity_key, x.contact == 0, text[x.start..x.end].to_string())).collect()
+    };
+
+    // Carol's copy fails and goes again. She and Bob aren't contacts.
+    net.set_online(&carol.ik, false);
+    let text = "Zoë? @Carol, ask @Bob. Not @Mallory or @Alice";
+    let who = [
+        mention(&bob, text, "@Bob"),
+        mention(&carol, text, "@Carol"),
+        mention(&stranger, text, "@Mallory"),
+        mention(&alice, text, "@Alice"),
+    ];
+    let id = alice.core.send_group_text_with(refs[0], text, None, &who).unwrap();
+    let (at_carol, at_bob) = ((carol.ik, "@Carol".to_string()), (bob.ik, "@Bob".to_string()));
+    let seen_by = |me: &Peer| vec![(at_carol.0, me.ik == carol.ik, at_carol.1.clone()), (at_bob.0, me.ik == bob.ik, at_bob.1.clone())];
+    assert_eq!(meant(&alice, &id), seen_by(&alice), "in the order of the text, and only members");
+    until("Bob has it", 10, || bob.core.message(&id).unwrap().is_some()).await;
+    assert_eq!(meant(&bob, &id), seen_by(&bob));
+    until("failed for Carol", 10, || {
+        alice.core.message_receipts(&id).unwrap().iter().any(|(_, s)| *s == DeliveryStatus::Failed)
+    })
+    .await;
+    net.set_online(&carol.ik, true);
+    alice.core.resend(&id).unwrap();
+    until("Carol has it", 10, || carol.core.message(&id).unwrap().is_some()).await;
+    assert_eq!(meant(&carol, &id), seen_by(&carol));
+
+    // An edit says it anew; the same words again change nothing.
+    alice.core.edit(&id, text).unwrap();
+    assert_eq!(meant(&alice, &id).len(), 2);
+    alice.core.edit_with(&id, "@Bob only", &[mention(&bob, "@Bob only", "@Bob")]).unwrap();
+    for p in [&alice, &bob, &carol] {
+        until("edited", 10, || meant(p, &id) == [(bob.ik, p.ik == bob.ik, "@Bob".to_string())]).await;
+    }
+    alice.core.delete_for_everyone(&id).unwrap();
+    until("deleted", 10, || meant(&bob, &id).is_empty()).await;
+
+    // A photo's caption.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.webp");
+    std::fs::write(&file, vec![7u8; 5000]).unwrap();
+    let caption = "you, @Carol!";
+    let meta = MediaMeta { caption: caption.into(), mentions: vec![mention(&carol, caption, "@Carol")], ..MediaMeta::default() };
+    let photo = bob.core.send_group_media(refs[1], &file, "image/webp", meta).unwrap();
+    until("the photo's message is there", 10, || carol.core.message(&photo).unwrap().is_some()).await;
+    assert_eq!(meant(&carol, &photo), [(carol.ik, true, "@Carol".to_string())]);
+
+    // In a chat of two there is nobody to tell apart.
+    let bob_at_alice = alice.core.contacts().unwrap().into_iter().find(|c| c.identity_key == bob.ik).unwrap().id;
+    let direct = alice.core.send_text(bob_at_alice, "@Bob", None).unwrap();
+    alice.core.edit_with(&direct, "@Bob!", &[mention(&bob, "@Bob!", "@Bob")]).unwrap();
+    until("the edit is there", 10, || bob.core.message(&direct).unwrap().is_some_and(|m| m.edited)).await;
+    assert!(meant(&alice, &direct).is_empty() && meant(&bob, &direct).is_empty());
+
+    let muted = |p: &Peer| p.group(&gid).map(|g| (g.muted, g.tell_mentions));
+    bob.core.set_group_muted(refs[1], true).unwrap();
+    assert_eq!(muted(&bob), Some((true, false)), "muted means muted, until they say otherwise");
+    bob.core.set_group_tell_mentions(refs[1], true).unwrap();
+    assert_eq!(muted(&bob), Some((true, true)));
+    for p in [alice, bob, carol, stranger] {
+        p.stop().await;
+    }
+}
+
 /// `admin` adds one more contact of theirs. Returns the newcomer's group.
 async fn add_member(admin: &Peer, who: &Peer, gid: &GroupId) -> GroupRef {
     let (id, _) = pair(admin, who);

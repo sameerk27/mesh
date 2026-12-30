@@ -7,7 +7,7 @@ use crate::db::Db;
 use crate::types::*;
 use crate::{Result, StoreError};
 
-const GROUP_COLS: &str = "id, group_id, name, epoch, state_hash, state, invited_by, muted, out_of_sync, created_at";
+const GROUP_COLS: &str = "id, group_id, name, epoch, state_hash, state, invited_by, muted, out_of_sync, created_at, tell_mentions";
 
 fn group_row(r: &Row<'_>) -> rusqlite::Result<(GroupRow, i64)> {
     Ok((
@@ -20,6 +20,7 @@ fn group_row(r: &Row<'_>) -> rusqlite::Result<(GroupRow, i64)> {
             state: GroupState::Invited, // fixed up by `finish_group`
             invited_by: r.get(6)?,
             muted: r.get(7)?,
+            tell_mentions: r.get(10)?,
             out_of_sync: r.get(8)?,
             created_at: r.get(9)?,
         },
@@ -98,6 +99,12 @@ impl Db<'_> {
 
     pub fn set_group_muted(&self, id: GroupRef, muted: bool) -> Result<()> {
         self.conn.execute("UPDATE groups SET muted = ?2 WHERE id = ?1", params![id, muted])?;
+        Ok(())
+    }
+
+    /// Whether messages that mean us (§5.5.13) are told though the group is muted.
+    pub fn set_group_tell_mentions(&self, id: GroupRef, tell: bool) -> Result<()> {
+        self.conn.execute("UPDATE groups SET tell_mentions = ?2 WHERE id = ?1", params![id, tell])?;
         Ok(())
     }
 
@@ -672,6 +679,7 @@ mod tests {
             group,
             edited_at_ms: None,
             expires_at_ms: None,
+            mentions: Vec::new(),
         }
     }
 

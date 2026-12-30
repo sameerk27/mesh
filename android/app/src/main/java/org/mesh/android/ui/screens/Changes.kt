@@ -57,9 +57,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.mesh.android.core.Mentionable
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TIMERS
 import org.mesh.android.core.canEdit
+import org.mesh.android.core.meant
 import org.mesh.android.core.ownReaction
 import org.mesh.android.core.timerLabel
 import org.mesh.android.core.words
@@ -119,7 +121,7 @@ internal class ChatActions(
             if (error == null && editing?.id == m.id) stopEditing()
             onError(error)
         }
-        repo.change(chat, done) { editMessage(m.id, text) }
+        repo.change(chat, done) { editMessage(m.id, text, meant(chat, text, before = m)) }
     }
 }
 
@@ -377,7 +379,8 @@ internal fun RoundButton(icon: ImageVector, label: String, enabled: Boolean, onC
 /**
  * The message box. Text that didn't come from typing here (a draft, a
  * message to edit) gets the cursor at its end, where one goes on writing.
- * [onPicture] gets the GIFs, stickers and pictures of the keyboard.
+ * [onPicture] gets the GIFs, stickers and pictures of the keyboard. [box]
+ * keeps what was typed here, with the cursor; names of [who] stand out.
  */
 @Composable
 internal fun MessageField(
@@ -388,10 +391,13 @@ internal fun MessageField(
     focus: FocusRequester,
     onPicture: (InputContentInfo) -> Boolean,
     modifier: Modifier = Modifier,
+    box: MutableState<TextFieldValue> = remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) },
+    who: List<Mentionable> = emptyList(),
 ) = TakesPictures(onPicture) {
-    var typed by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
+    var typed by box
     TextField(
         value = if (typed.text == text) typed else TextFieldValue(text, TextRange(text.length)),
+        visualTransformation = rememberMentionMarks(who),
         onValueChange = {
             typed = it
             if (it.text != text) onChange(it.text)
