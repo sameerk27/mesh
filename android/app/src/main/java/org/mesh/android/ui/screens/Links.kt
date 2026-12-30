@@ -15,79 +15,63 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.sp
-
-/** A web address in a message: characters [start] until [end], opened as [url]. */
-internal data class Link(val start: Int, val end: Int, val url: String)
-
-// No invisible characters: they could make an address read as another one.
-private val LINK = Regex("""\b(?:https?://|www\.)[^\s<>"\p{Cc}\p{Cf}]+""", RegexOption.IGNORE_CASE)
-private const val AFTER_LINK = ".,;:!?'*…’”»"
+import org.mesh.android.core.Link
+import org.mesh.ffi.MentionItem
 
 /**
- * The web addresses in [text]: those written with http(s):// or www., so
- * nothing else in a sentence turns into a link by surprise. Punctuation after
- * an address isn't part of it, nor is a bracket it doesn't open.
- */
-internal fun findLinks(text: String): List<Link> = LINK.findAll(text).mapNotNull { m ->
-    val v = m.value
-    var round = v.count { it == ')' } - v.count { it == '(' }
-    var square = v.count { it == ']' } - v.count { it == '[' }
-    var n = v.length
-    while (n > 0) {
-        when (v[n - 1]) {
-            in AFTER_LINK -> {}
-            ')' -> if (round-- <= 0) break
-            ']' -> if (square-- <= 0) break
-            else -> break
-        }
-        n--
-    }
-    val shown = v.substring(0, n)
-    val scheme = shown.substringBefore("://", "").lowercase()
-    val rest = if (scheme.isEmpty()) shown else shown.substring(scheme.length + 3)
-    val host = rest.takeWhile { it !in "/?#" }
-    when {
-        host.none { it.isLetterOrDigit() } -> null
-        scheme.isEmpty() && host.count { it == '.' } < 2 -> null // "www." and one word
-        else -> Link(m.range.first, m.range.first + n, "${scheme.ifEmpty { "https" }}://$rest")
-    }
-}.toList()
-
-/**
- * Message text with [links] underlined. A tap on one opens it; a tap anywhere
- * else and a long press do what they do on the rest of the bubble. (Compose's
- * own link annotations would swallow the long press.)
+ * Message text with [links] underlined and [mentions] in [nameColor], the
+ * ones that mean us on [ourMark]. A tap on a link or on somebody else's name
+ * opens it; a tap anywhere else and a long press do what they do on the rest
+ * of the bubble. (Compose's own link annotations would swallow the long press.)
  */
 @Composable
 internal fun LinkedText(
     text: String,
     links: List<Link>,
+    mentions: List<MentionItem>,
     color: Color,
+    nameColor: Color,
+    ourMark: Color,
     onOpen: (Link) -> Unit,
+    onMention: ((MentionItem) -> Unit)?,
     onTap: (() -> Unit)?,
     onLongPress: (() -> Unit)?,
 ) {
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val openLink by rememberUpdatedState(onOpen)
+    val openName by rememberUpdatedState(onMention)
     val tap by rememberUpdatedState(onTap)
     val longPress by rememberUpdatedState(onLongPress)
-    val styled = remember(text, links) {
+    val styled = remember(text, links, mentions, nameColor, ourMark) {
         buildAnnotatedString {
             append(text)
             links.forEach { addStyle(SpanStyle(textDecoration = TextDecoration.Underline), it.start, it.end) }
+            mentions.forEach {
+                val mark = if (it.contact == 0L) ourMark else Color.Unspecified
+                addStyle(SpanStyle(color = nameColor, fontWeight = FontWeight.SemiBold, background = mark), it.start.toInt(), it.end.toInt())
+            }
         }
     }
     Text(
         styled, color = color, fontSize = 15.sp, lineHeight = 21.sp,
         onTextLayout = { layout = it },
-        modifier = Modifier.pointerInput(links) {
+        modifier = Modifier.pointerInput(links, mentions) {
             detectTapGestures(
                 onLongPress = { longPress?.invoke() },
                 onTap = { at ->
-                    val link = layout?.characterAt(at)?.let { c -> links.firstOrNull { c >= it.start && c < it.end } }
-                    if (link != null) openLink(link) else tap?.invoke()
+                    val c = layout?.characterAt(at)
+                    val name = mentions.firstOrNull { c != null && it.contact != 0L && c >= it.start.toInt() && c < it.end.toInt() }
+                    val link = links.firstOrNull { c != null && c >= it.start && c < it.end }
+                    val seeName = openName
+                    when {
+                        // A name inside an address is part of that address.
+                        link != null && (name == null || link.start < name.start.toInt()) -> openLink(link)
+                        name != null && seeName != null -> seeName(name)
+                        else -> tap?.invoke()
+                    }
                 },
             )
         },

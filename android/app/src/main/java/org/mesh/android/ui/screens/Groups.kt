@@ -71,8 +71,11 @@ import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
 import org.mesh.android.core.groupKey
 import org.mesh.android.core.messagePreview
+import org.mesh.android.core.picks
 import org.mesh.android.core.reachNote
+import org.mesh.android.core.trimmed
 import org.mesh.android.core.userMessage
+import org.mesh.android.core.words
 import org.mesh.android.ui.Routes
 import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.BackButton
@@ -92,6 +95,8 @@ import org.mesh.ffi.GroupMemberItem
 import org.mesh.ffi.GroupStatus
 import org.mesh.ffi.MemberReceipt
 import org.mesh.ffi.MemberRole
+import org.mesh.ffi.Mention
+import org.mesh.ffi.MentionItem
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 
@@ -339,10 +344,14 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
     val actions = rememberChatActions(repo, groupKey(groupId)) { error = it }
+    // A draft waits with its cursor and names while a message is changed.
+    val drafted = remember(groupId) { Writing() }
+    val changed = remember(actions.editing?.id) { actions.editing?.let { Writing(it.words.orEmpty(), it.picks()) } }
     val player = rememberVoicePlayer(repo, groupKey(groupId)) { error = it }
     val note = repo.voice.notes.collectAsState().value[groupKey(groupId)]
     var menu by remember { mutableStateOf(false) }
     var pending by rememberPendingMedia()
+    var stranger by remember { mutableStateOf<ContactItem?>(null) }
     // Owned by the repository: a send carries on after leaving the chat.
     val preparing = repo.preparing.collectAsState().value[groupKey(groupId)]
     val sendError = repo.sendErrors.collectAsState().value[groupKey(groupId)]
@@ -386,9 +395,10 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         val text = draft.trim()
         if (text.isEmpty()) return
         val answered = answering
+        val picked = drafted.pickedIn(draft).trimmed(draft)
         edit("")
         answering = null
-        repo.sendTextInBackground(groupKey(groupId), text, answered?.id) {
+        repo.sendTextInBackground(groupKey(groupId), text, answered?.id, picked) {
             draft = it
             if (answering == null) answering = answered
         }
@@ -418,9 +428,22 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
     }
     BackHandler(enabled = actions.editing != null) { actions.stopEditing() }
 
-    fun sendMedia(p: List<PendingMedia>, original: Boolean, caption: String?) {
+    /** The user tapped somebody's name in a message. */
+    fun see(m: MentionItem) {
+        scope.launch {
+            runCatching { repo.io { contact(m.contact) } }.onSuccess {
+                when (it.status) {
+                    ContactStatus.GROUP_PEER -> stranger = it
+                    ContactStatus.REQUEST -> nav.navigate(Routes.request(it.id))
+                    else -> nav.navigate(Routes.contact(it.id))
+                }
+            }.onFailure { error = it.userMessage() }
+        }
+    }
+
+    fun sendMedia(p: List<PendingMedia>, original: Boolean, caption: String?, picked: List<Mention>) {
         pending = null
-        repo.sendMediaInBackground(groupKey(groupId), p.map { it.uri to it.kind }, original, answering?.id, caption)
+        repo.sendMediaInBackground(groupKey(groupId), p.map { it.uri to it.kind }, original, answering?.id, caption, picked)
         answering = null
     }
 
@@ -494,6 +517,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                             onReact = if (canSend && !m.isDeleted) ({ actions.react(m, it) }) else null,
                             onReactions = { actions.reactionsOf = m.id },
                             onEdit = if (canSend && note == null && m.canEdit(System.currentTimeMillis())) ({ answering = null; actions.edit(m) }) else null,
+                            onMention = ::see,
                         )
                     }
                 }
@@ -520,8 +544,19 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                 Text("Preparing…", fontSize = 13.sp, color = Mesh.Muted)
             }
         }
+        val editing = actions.editing
+        val text = if (g != null && !canSend) "" else if (editing != null) actions.editText else draft
+        val who = rememberMentionables(repo, groupId, wanted = '@' in text || pending != null, editing)
         pending?.let { p ->
-            SendMediaDialog(p, g?.name ?: "", onSend = { original, caption -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
+            SendMediaDialog(p, g?.name ?: "", onSend = { original, caption, picked -> sendMedia(p, original, caption, picked) }, onDismiss = { pending = null }, who)
+        }
+        stranger?.let { c ->
+            AlertDialog(
+                onDismissRequest = { stranger = null },
+                title = { Text(c.displayName) },
+                text = { Text("They aren't one of your contacts. You only share a group.\n\nID ${c.shortId}") },
+                confirmButton = { TextButton(onClick = { stranger = null }) { Text("Close") } },
+            )
         }
         deleting?.let { m ->
             fun letGo() {
@@ -545,8 +580,18 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
         info?.let { id -> ReceiptsDialog(repo, id) { info = null } }
 
         HorizontalDivider(color = Mesh.Line)
+        fun type(text: String) {
+            if (editing != null) actions.editText = text else edit(text)
+            error = null
+        }
+        // Not for what stands in the box but wasn't typed there: it has no cursor yet.
+        val box = changed ?: drafted
+        val found = if (note == null && box.value.text == text) box.suggested(who) else null
+        if (found != null) MentionPicker(found) {
+            box.pick(found, it)
+            type(box.value.text)
+        }
         answering?.let { m -> ReplyBar(quoteOf(m, "")) { answering = null } }
-        val editing = actions.editing
         if (editing != null) ReplyBar(Quote(null, "Editing", messagePreview(editing)), cancel = "Stop editing") { actions.stopEditing() }
         if (note != null) VoiceBar(note, onDiscard = { repo.voice.discard(groupKey(groupId)) }, onSend = ::sendVoice)
         else Row(
@@ -561,11 +606,8 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                 onError = { error = it },
             ) { pending = it; error = null }
             MessageField(
-                if (g != null && !canSend) "" else if (editing != null) actions.editText else draft,
-                onChange = {
-                    if (editing != null) actions.editText = it else edit(it)
-                    error = null
-                },
+                text,
+                onChange = ::type,
                 enabled = canSend,
                 placeholder = when (g?.status) {
                     GroupStatus.JOINED -> if (editing != null) "Edit message" else "Message"
@@ -574,10 +616,10 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     GroupStatus.LEFT -> "You left this group"
                     else -> ""
                 },
-                focus, picture, Modifier.weight(1f),
+                focus, picture, Modifier.weight(1f), box, who,
             )
             when {
-                editing != null -> RoundButton(Icons.Filled.Check, "Save", enabled = actions.canSave && canSend, onClick = actions::save)
+                editing != null -> RoundButton(Icons.Filled.Check, "Save", enabled = actions.canSave && canSend) { actions.save(box.pickedIn(text)) }
                 draft.isBlank() && canSend -> MicButton(repo, groupKey(groupId), player) { error = it }
                 else -> RoundButton(Icons.AutoMirrored.Filled.Send, "Send", enabled = draft.isNotBlank() && canSend, onClick = ::send)
             }
@@ -698,6 +740,13 @@ fun GroupInfoScreen(repo: MeshRepository, nav: NavHostController, groupId: Long)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Mute notifications", fontSize = 16.sp, modifier = Modifier.weight(1f))
                 Switch(checked = g.muted, onCheckedChange = { on -> act { repo.io { setGroupMuted(groupId, on) } } })
+            }
+            if (g.muted) Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Except when I'm mentioned", fontSize = 16.sp)
+                    Text("Messages with @ and your name still notify you.", fontSize = 13.sp, color = Mesh.Muted, lineHeight = 18.sp)
+                }
+                Switch(checked = g.tellMentions, onCheckedChange = { on -> act { repo.io { setGroupTellMentions(groupId, on) } } })
             }
             if (joined) TimerSetting(repo, groupKey(groupId), note = if (admin) null else "Only an admin can change this.")
             HorizontalDivider(color = Mesh.Line)

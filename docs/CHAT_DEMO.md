@@ -35,6 +35,9 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 8. Tap a GIF and a sticker in the keyboard (Gboard: the smiley, then GIF or stickers), and a copied picture in its clipboard: Mesh asks before sending and shows all of it. The GIF then plays in the chat and full screen. Typing goes on as before, also with word suggestions and by swiping.
 9. The same while editing a message: Mesh says to finish editing first, and sends nothing.
 10. Turn off animations in Android's settings and open the chat again: the GIF stands still, with "GIF" on it. Full screen, it plays.
+11. In a group with somebody else in it, type **@**: the members are listed above the message box, and typing on narrows the list. Pick one: the name turns green, and writing goes on behind it. The same in a photo's caption, and in the middle of a text.
+12. Tap the name in the sent message: a contact's info opens; for somebody who isn't a contact, their name and ID. A long press offers the same as "Who is …?".
+13. Edit the message: the name still stands out, and works after saving.
 
 ## 4. Two phones
 
@@ -55,6 +58,8 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 | Settings, Privacy: read receipts off | The other side sees "delivered", not "read"; you don't see theirs either |
 | Mute a contact | Messages arrive without a notification |
 | The same in a group of three | Only the author can edit or delete; only an admin sets the timer |
+| In the group, A mentions B with **@** | B's notification says "A mentioned you", and B's name stands out on a coloured ground; C's is an ordinary one. With an older Mesh, both see the name as text |
+| B mutes the group; A mentions B again. Then with **Except when I'm mentioned** on, in B's group info | Silent the first time. The second time B is notified, but not of A's other messages |
 | Three phones without a node, where A has B and C as contacts but B and C don't have each other: A makes a group with both | Both can join. Group info on B says that C gets the messages through A |
 | B and C write there, also a photo, with all three online | Each message arrives once and ends as "Delivered". The photo loads on C once A has loaded it |
 | The same with A offline | It waits, and arrives after A is back |

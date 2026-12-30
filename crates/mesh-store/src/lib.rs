@@ -286,6 +286,7 @@ mod tests {
                 group: None,
                 edited_at_ms: None,
                 expires_at_ms: None,
+                mentions: Vec::new(),
             })
             .unwrap();
             db.put_chunks(&id, &[([id[0]; 32], vec![7; 100_000])]).unwrap();
@@ -404,6 +405,32 @@ mod tests {
         let known: Vec<_> = s.db().contacts().unwrap().into_iter().map(|c| (c.state, c.has_us, c.invite)).collect();
         assert_eq!(known.iter().filter(|c| c.1).collect::<Vec<_>>(), [&(ContactState::Request, true, None)]);
         assert_eq!(known.len(), 3);
+    }
+
+    /// v15: what was there before means nobody, and muted stays muted.
+    #[test]
+    fn v15_adds_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.db");
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, &migrate::MIGRATIONS[..14]).unwrap();
+        s.db()
+            .conn()
+            .execute_batch(
+                "INSERT INTO groups (id, group_id, name, epoch, state_hash, state, muted, created_at)
+                     VALUES (1, zeroblob(16), 'Hike', 0, zeroblob(32), 2, 1, 1);
+                 INSERT INTO messages (id, contact_id, outgoing, kind, body, sent_at_ms, status, group_ref)
+                     VALUES (zeroblob(16), NULL, 1, 1, x'6869', 5, 1, 1);",
+            )
+            .unwrap();
+        drop(s);
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, migrate::MIGRATIONS).unwrap();
+        let db = s.db();
+        let m = db.message(&[0; 16]).unwrap().unwrap();
+        assert_eq!((m.body.as_slice(), m.mentions.as_slice()), (b"hi".as_slice(), b"".as_slice()));
+        let muted = |db: &Db<'_>| db.group(1).unwrap().map(|g| (g.muted, g.tell_mentions));
+        assert_eq!(muted(&db), Some((true, false)));
+        db.set_group_tell_mentions(1, true).unwrap();
+        assert_eq!(muted(&db), Some((true, true)));
     }
 
     #[test]

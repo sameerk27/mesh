@@ -1111,6 +1111,7 @@ pub(crate) fn payload(body: Body, reply_to: Option<MessageId>) -> Payload {
         reply_to: reply_to.map(|r| r.to_vec()),
         group: None,
         expire_after_s: 0,
+        mentions: None,
         body: Some(body),
         padding: Vec::new(),
     }
@@ -1179,6 +1180,7 @@ fn payload_again(m: MessageRow) -> Result<Payload> {
         reply_to: m.reply_to.map(|r| r.to_vec()),
         group: None,
         expire_after_s,
+        mentions: None,
         body: Some(body),
         padding: Vec::new(),
     })
@@ -2095,6 +2097,7 @@ impl MeshCore {
                     group: None,
                     edited_at_ms: None,
                     expires_at_ms: changes::expiry(p.expire_after_s, p.sent_at_ms),
+                    mentions: Vec::new(),
                 })?;
                 enqueue(db, me, &c, p, Some(&id))
             })?;
@@ -2977,6 +2980,7 @@ fn incoming(
         group: None,
         edited_at_ms: None,
         expires_at_ms: None,
+        mentions: Vec::new(),
     }
 }
 

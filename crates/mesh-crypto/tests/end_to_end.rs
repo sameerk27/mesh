@@ -45,7 +45,7 @@ impl User {
 }
 
 fn payload(body: Body) -> Payload {
-    Payload { message_id: vec![9; 16], sent_at_ms: 1, reply_to: None, group: None, expire_after_s: 0, body: Some(body), padding: vec![] }
+    Payload { message_id: vec![9; 16], sent_at_ms: 1, body: Some(body), ..Default::default() }
 }
 
 fn send(from: &User, session: &mut OlmSession, to_curve: &[u8], body: Body) -> Vec<u8> {

@@ -73,6 +73,7 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.material3.CircularProgressIndicator
+import org.mesh.android.core.Link
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.NetKind
@@ -82,6 +83,7 @@ import org.mesh.android.core.canChange
 import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
 import org.mesh.android.core.connected
+import org.mesh.android.core.findLinks
 import org.mesh.android.core.TorUse
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.messagePreview
@@ -106,6 +108,7 @@ import org.mesh.ffi.ContactItem
 import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.DeliveryPath
 import org.mesh.ffi.InviteStatus
+import org.mesh.ffi.MentionItem
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.MessageStatus
 
@@ -451,7 +454,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             }
         }
         pending?.let { p ->
-            SendMediaDialog(p, c?.displayName ?: "", onSend = { original, caption -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
+            SendMediaDialog(p, c?.displayName ?: "", onSend = { original, caption, _ -> sendMedia(p, original, caption) }, onDismiss = { pending = null })
         }
         deleting?.let { m ->
             fun letGo() {
@@ -567,6 +570,7 @@ internal fun Bubble(
     onReact: ((String) -> Unit)? = null,
     onReactions: () -> Unit = {},
     onEdit: (() -> Unit)? = null,
+    onMention: ((MentionItem) -> Unit)? = null,
 ) {
     val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
@@ -580,6 +584,7 @@ internal fun Bubble(
     val hasMenu = !m.isSystem && (text != null || onRetry != null || onDelete != null || onReply != null || onForward != null || onReact != null)
     val openMenu = if (hasMenu) ({ menu = true }) else null
     val links = remember(text) { text?.let(::findLinks).orEmpty() }
+    val names = remember(text, m.mentions) { m.mentions.filter { text != null && it.start < it.end && it.end.toInt() <= text.length } }
     val uris = LocalUriHandler.current
     val haptics = LocalHapticFeedback.current
     val context = LocalContext.current
@@ -634,9 +639,10 @@ internal fun Bubble(
             }
             // A photo's caption is as wide as the photo.
             if (text != null) Box(if (m.media != null) Modifier.width(240.dp).padding(top = 6.dp) else Modifier) {
-                if (links.isNotEmpty()) {
+                if (links.isNotEmpty() || names.isNotEmpty()) {
+                    val onTeal = m.outgoing && !queued
                     LinkedText(
-                        text, links, fg, ::openLink, onTap = onInfo,
+                        text, links, names, fg, if (onTeal) Color.White else Mesh.TealDark, Mesh.TealTint, ::openLink, onMention, onTap = onInfo,
                         onLongPress = if (hasMenu) ({ haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }) else null,
                     )
                 } else {
@@ -686,11 +692,17 @@ internal fun Bubble(
         if (onForward != null) {
             DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; onForward() })
         }
-        // Also the way to a link with a screen reader, which sees the bubble as one.
+        // Also the way to a link or a person with a screen reader, which sees the bubble as one.
         links.distinctBy { it.url }.take(3).forEach { link ->
             DropdownMenuItem(
                 text = { Text("Open ${link.url.substringAfter("://")}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 onClick = { menu = false; openLink(link) },
+            )
+        }
+        if (onMention != null && text != null) names.filter { it.contact != 0L }.distinctBy { it.identityKey }.take(3).forEach { who ->
+            DropdownMenuItem(
+                text = { Text("Who is ${text.substring(who.start.toInt(), who.end.toInt())}?", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                onClick = { menu = false; onMention(who) },
             )
         }
         if (text != null) {

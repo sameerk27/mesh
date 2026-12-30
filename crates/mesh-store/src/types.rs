@@ -260,6 +260,8 @@ pub struct MessageRow {
     pub edited_at_ms: Option<u64>,
     /// When it disappears from this phone (§5.6).
     pub expires_at_ms: Option<u64>,
+    /// Whom a group message means (§5.5.13): serialized `Mentions`, empty if nobody.
+    pub mentions: Vec<u8>,
 }
 
 /// One person's reaction to a message; `contact` is [`crate::US`] for ours.
@@ -538,6 +540,8 @@ pub struct GroupRow {
     /// The contact whose invite this was.
     pub invited_by: Option<ContactId>,
     pub muted: bool,
+    /// Muted, but messages that mean us (§5.5.13) are told all the same.
+    pub tell_mentions: bool,
     /// A member's view of the group disagreed with ours after syncing (§5.5.3).
     pub out_of_sync: bool,
     pub created_at: u64,

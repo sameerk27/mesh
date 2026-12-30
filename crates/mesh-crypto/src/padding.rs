@@ -73,6 +73,7 @@ mod tests {
             reply_to: None,
             group: None,
             expire_after_s: 0,
+            mentions: None,
             body: Some(Body::Text(Text { body: "a".repeat(len) })),
             padding: vec![],
         }

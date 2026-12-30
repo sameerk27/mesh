@@ -2,7 +2,7 @@
 
 use mesh_core::{
     ContactRow, ContactState, CoreError, DeliveryStatus, GroupMemberView, GroupRole, GroupState, GroupView, InviteState, MediaMeta, MediaStatus,
-    MessageBody, MessageId, MessageView, Path, Reach, TransferState,
+    MentionView, MessageBody, MessageId, MessageView, NewMention, Path, Reach, TransferState,
 };
 use mesh_proto::{ContactCard, Message, SignedContactCard, card_features};
 
@@ -255,20 +255,82 @@ pub struct OutgoingMedia {
     /// What the user wrote under it.
     #[uniffi(default = None)]
     pub caption: Option<String>,
+    /// Whom the caption means, in a group.
+    #[uniffi(default = [])]
+    pub mentions: Vec<Mention>,
 }
 
 impl OutgoingMedia {
     pub(crate) fn meta(&self) -> Result<MediaMeta> {
+        let caption = self.caption.as_deref().unwrap_or_default();
         Ok(MediaMeta {
             width: self.width,
             height: self.height,
             duration_ms: self.duration_ms,
             thumbnail: self.thumbnail.clone(),
             file_name: self.file_name.clone().unwrap_or_default(),
-            caption: self.caption.as_deref().unwrap_or_default().trim().to_owned(),
+            caption: caption.trim().to_owned(),
+            mentions: mentions_in(caption, &self.mentions)?,
             reply_to: self.reply_to.as_deref().map(parse_message_id).transpose()?,
         })
     }
+}
+
+/// A member our group message means with "@" (§5.5.13): where its text or
+/// caption says so, "@" included, counted as Kotlin counts (UTF-16).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Mention {
+    /// As in `GroupMemberItem`.
+    pub identity_key: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Whom `text` means once it is trimmed, in bytes. One that lies outside of
+/// it is left out here or by the core.
+pub(crate) fn mentions_in(text: &str, mentions: &[Mention]) -> Result<Vec<NewMention>> {
+    let cut = text.len() - text.trim_start().len();
+    let byte = |at: u32| {
+        let mut units = 0;
+        let starts = text.char_indices().map(|(i, c)| {
+            units += c.len_utf16();
+            (i + c.len_utf8(), units)
+        });
+        std::iter::once((0, 0)).chain(starts).find(|(_, u)| *u == at as usize)?.0.checked_sub(cut)
+    };
+    let mut out = Vec::new();
+    for m in mentions {
+        let identity_key = parse_identity_key(&m.identity_key)?;
+        if let (Some(start), Some(end)) = (byte(m.start), byte(m.end)) {
+            out.push(NewMention { identity_key, start, end });
+        }
+    }
+    Ok(out)
+}
+
+/// Somebody a group message means, and where its text or caption says so,
+/// counted as in [`Mention`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MentionItem {
+    pub identity_key: String,
+    /// 0 for us.
+    pub contact: i64,
+    pub start: u32,
+    pub end: u32,
+}
+
+fn mention_items(text: &str, mentions: &[MentionView]) -> Vec<MentionItem> {
+    // Once through the text: they are in its order and don't overlap.
+    let (mut at, mut units) = (0, 0);
+    let mut units = |to: usize| {
+        units += text.get(at..to).map_or(0, |s| s.encode_utf16().count()) as u32;
+        at = to;
+        units
+    };
+    mentions
+        .iter()
+        .map(|m| MentionItem { identity_key: hex(&m.identity_key), contact: m.contact, start: units(m.start), end: units(m.end) })
+        .collect()
 }
 
 /// A photo, video or file message (screens 3, 10).
@@ -343,6 +405,9 @@ pub struct MessageItem {
     /// When it disappears from this phone.
     #[uniffi(default = None)]
     pub expires_at_ms: Option<u64>,
+    /// Whom a group message means, in the order of its text or caption.
+    #[uniffi(default = [])]
+    pub mentions: Vec<MentionItem>,
 }
 
 impl From<&MessageView> for MessageItem {
@@ -375,6 +440,8 @@ impl From<&MessageView> for MessageItem {
                 (None, Some(item))
             }
         };
+        let words = text.as_deref().or(media.as_ref().and_then(|x| x.caption.as_deref()));
+        let mentions = mention_items(words.unwrap_or_default(), &m.mentions);
         Self {
             id: hex(&m.id),
             contact: m.contact,
@@ -397,6 +464,7 @@ impl From<&MessageView> for MessageItem {
                 .map(|r| ReactionItem { contact: r.contact, name: r.name.clone(), emoji: r.emoji.clone() })
                 .collect(),
             expires_at_ms: m.expires_at_ms,
+            mentions,
         }
     }
 }
@@ -458,6 +526,9 @@ pub struct GroupItem {
     pub my_role: Option<MemberRole>,
     pub member_count: u32,
     pub muted: bool,
+    /// Say so when a message means us, though the group is muted.
+    #[uniffi(default = false)]
+    pub tell_mentions: bool,
     /// Members disagree about who is in the group (§5.5.3).
     pub out_of_sync: bool,
     pub invited_by: Option<i64>,
@@ -478,6 +549,7 @@ impl From<&GroupView> for GroupItem {
             my_role: g.role.map(Into::into),
             member_count: g.member_count,
             muted: g.muted,
+            tell_mentions: g.tell_mentions,
             out_of_sync: g.out_of_sync,
             invited_by: g.invited_by,
             unread: g.unread,
@@ -886,6 +958,35 @@ mod tests {
         assert_eq!(parse_message_id(&s).unwrap(), id);
         assert!(parse_message_id("00").is_err());
         assert!(parse_message_id(&"zz".repeat(16)).is_err());
+    }
+
+    /// Kotlin counts an emoji as two and "ë" as one; the core counts bytes,
+    /// in the trimmed text.
+    #[test]
+    fn mentions_go_there_and_back() {
+        let text = "  🎉 @Zoë 🎉 @Bob  ";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let place = |s: &str| {
+            let s: Vec<u16> = s.encode_utf16().collect();
+            let at = units.windows(s.len()).position(|w| w == s).unwrap();
+            (at as u32, (at + s.len()) as u32)
+        };
+        let of = |key: u8, (start, end)| Mention { identity_key: hex(&[key; 32]), start, end };
+        let ours = [of(1, place("@Zoë")), of(2, place("@Bob"))];
+        let core = mentions_in(text, &ours).unwrap();
+        let trimmed = text.trim();
+        assert_eq!(core.iter().map(|m| &trimmed[m.start..m.end]).collect::<Vec<_>>(), ["@Zoë", "@Bob"]);
+        let views: Vec<_> = core
+            .iter()
+            .map(|m| MentionView { identity_key: m.identity_key, contact: 5, start: m.start, end: m.end })
+            .collect();
+        let shown: Vec<_> = mention_items(trimmed, &views).iter().map(|m| (m.start + 2, m.end + 2)).collect();
+        assert_eq!(shown, [place("@Zoë"), place("@Bob")], "two spaces were trimmed");
+        // Inside an emoji, past the end, or in what was trimmed.
+        for (start, end) in [(3, 5), (5, 99), (0, 4)] {
+            assert_eq!(mentions_in(text, &[of(1, (start, end))]).unwrap(), [], "{start} {end}");
+        }
+        assert!(mentions_in(text, &[Mention { identity_key: "zz".into(), start: 0, end: 1 }]).is_err());
     }
 
     #[test]

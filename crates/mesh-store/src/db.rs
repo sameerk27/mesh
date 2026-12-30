@@ -78,6 +78,7 @@ pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64
             group: r.get(9)?,
             edited_at_ms: r.get(10)?,
             expires_at_ms: r.get(11)?,
+            mentions: r.get(12)?,
         },
         r.get(3)?,
         r.get(8)?,
@@ -98,7 +99,7 @@ enum Conversation {
 }
 
 pub(crate) const MESSAGE_COLS: &str = "id, contact_id, outgoing, kind, body, reply_to, sent_at_ms, received_at_ms, \
-     status, group_ref, edited_at_ms, expires_at_ms";
+     status, group_ref, edited_at_ms, expires_at_ms, mentions";
 
 fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -293,6 +294,13 @@ impl<'c> Db<'c> {
             .optional()?
             .map(finish_contact)
             .transpose()
+    }
+
+    /// The row of whoever has this identity key. Cheap: showing a chat may ask
+    /// for thousands (§5.5.13).
+    pub fn contact_id_by_identity(&self, identity_key: &[u8; 32]) -> Result<Option<ContactId>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM contacts WHERE identity_key = ?1")?;
+        Ok(stmt.query_row([identity_key], |r| r.get(0)).optional()?)
     }
 
     pub fn contacts(&self) -> Result<Vec<ContactRow>> {
@@ -532,7 +540,7 @@ impl<'c> Db<'c> {
     /// Insert a message; returns `false` (and changes nothing) if its ID exists.
     pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
         let n = self.conn.execute(
-            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
             params![
                 m.id,
                 m.contact_id,
@@ -545,7 +553,8 @@ impl<'c> Db<'c> {
                 m.status.code(),
                 m.group,
                 m.edited_at_ms,
-                m.expires_at_ms
+                m.expires_at_ms,
+                m.mentions
             ],
         )?;
         Ok(n == 1)
@@ -1701,6 +1710,7 @@ mod tests {
             group: None,
             edited_at_ms: None,
             expires_at_ms: None,
+            mentions: Vec::new(),
         }
     }
 
@@ -1735,6 +1745,7 @@ mod tests {
             .is_err());
         assert_eq!(db.contact_by_identity(&[2; 32]).unwrap().unwrap().id, b);
         assert!(db.contact_by_identity(&[9; 32]).unwrap().is_none());
+        assert_eq!([2, 9].map(|k| db.contact_id_by_identity(&[k; 32]).unwrap()), [Some(b), None]);
         db.set_contact_state(a, ContactState::Blocked).unwrap();
         db.set_contact_verified(a, true).unwrap();
         db.update_contact_card(a, &[8; 4], 50, "Alice").unwrap();

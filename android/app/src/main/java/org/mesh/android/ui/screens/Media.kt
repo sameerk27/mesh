@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -95,9 +96,11 @@ import kotlinx.coroutines.withContext
 import org.mesh.android.core.MAX_SHARED_FILES
 import org.mesh.android.core.MediaKind
 import org.mesh.android.core.MediaPrep
+import org.mesh.android.core.Mentionable
 import org.mesh.android.core.MeshRepository
 import org.mesh.android.core.TransferProgress
 import org.mesh.android.core.VOICE_MIME
+import org.mesh.android.core.trimmed
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.DarkSystemBars
@@ -106,6 +109,7 @@ import org.mesh.android.ui.components.topBarPadding
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.MediaItem
+import org.mesh.ffi.Mention
 import org.mesh.ffi.MeshException
 import org.mesh.ffi.MessageItem
 import org.mesh.ffi.TransferStatus
@@ -399,12 +403,19 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
     return preview
 }
 
-/** Screen 10: confirm photos, videos or files before they are prepared and sent. */
+/** Screen 10: confirm photos, videos or files before they are prepared and sent. In a group, the caption can mean somebody of [who]. */
 @Composable
-fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original: Boolean, caption: String?) -> Unit, onDismiss: () -> Unit) {
+fun SendMediaDialog(
+    pending: List<PendingMedia>,
+    name: String,
+    onSend: (original: Boolean, caption: String?, picked: List<Mention>) -> Unit,
+    onDismiss: () -> Unit,
+    who: List<Mentionable> = emptyList(),
+) {
     val context = LocalContext.current
     var original by rememberSaveable { mutableStateOf(false) }
-    var caption by rememberSaveable { mutableStateOf("") }
+    val caption = rememberSaveable(saver = Writing.Saver) { Writing() }
+    val found = caption.suggested(who)
     val kinds = pending.map { it.kind }
     val seen = pending.filter { it.kind != MediaKind.FILE }
     val files by androidx.compose.runtime.produceState("", pending) {
@@ -426,7 +437,8 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                     val moving = if (one.kind != MediaKind.GIF) null else rememberPicture(one.uri, remember { mayPlay() }) {
                         MediaPrep.readSmall(context, one.uri)?.let { decodePicture(it, SMALL_SIDE) }
                     }
-                    if (still != null) {
+                    // With the keyboard open there is only room for this or the names.
+                    if (still != null && found == null) {
                         // All of a sticker or GIF, but as much of a photo as fits.
                         val small = one.kind == MediaKind.GIF || maxOf(still.width, still.height) <= SMALL_SIDE
                         Image(
@@ -434,7 +446,7 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                             modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)),
                         )
                     }
-                } else if (seen.isNotEmpty()) {
+                } else if (seen.isNotEmpty() && found == null) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(seen) { p ->
                             Box(Modifier.size(96.dp).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)), contentAlignment = Alignment.Center) {
@@ -445,8 +457,10 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                         }
                     }
                 }
+                if (found != null) MentionPicker(found, Modifier.heightIn(max = 168.dp)) { caption.pick(found, it) }
                 OutlinedTextField(
-                    caption, { caption = it }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
+                    caption.value, { caption.type(it) }, label = { Text("Add a caption") }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = rememberMentionMarks(who, caption.pickedIn(caption.value.text)),
                     shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 )
                 if (files.isNotEmpty()) Text(files, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -469,7 +483,7 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onSend(original, caption.trim().ifEmpty { null }) }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
+        confirmButton = { TextButton(onClick = { caption.value.text.let { onSend(original, it.trim().ifEmpty { null }, caption.pickedIn(it).trimmed(it)) } }) { Text("Send", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold) } },
         dismissButton = { TextButton(onClick = ::drop) { Text("Cancel", color = Mesh.Muted) } },
     )
 }

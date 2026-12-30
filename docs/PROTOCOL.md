@@ -168,6 +168,7 @@ message Payload {
   uint64 sent_at_ms = 2;           // sender clock, used for display only
   optional bytes reply_to = 3;
   uint32 expire_after_s = 5;       // §5.6: disappears after this long; 0 = never
+  Mentions mentions = 6;           // §5.5.13: whom a group message means
   oneof body {
     Text          text = 10;
     MediaManifest media = 11;      // §8
@@ -485,6 +486,7 @@ v6 comes after P8's v5, so P9 starts only once P8 is committed.
 | `outbox.member`, `outbox.passed_from`, `outbox.copy_of` (nullable), v12 | Whom an envelope is for in the end, who gave it to us to pass on, and the entry it is a copy of |
 | `outbox.hops`, `contacts.missed`, v12 | How many more members may take it on, and whether we couldn't reach this contact lately (§5.5.7) |
 | `outbox.unsure`, v12 | Whether only somebody has taken a copy who may have no way to the member (§5.5.7) |
+| `messages.mentions`, `groups.tell_mentions`, v15 | Whom a message means, as serialized `Mentions`, and whether that is told though the group is muted (§5.5.13) |
 | `messages.group_id`, `messages.sender_ik`, `outbox.group_id` (nullable) | Group conversations; for an outgoing group message `contact_id` is the first other member at send time and `sender_ik` is NULL |
 
 Keeping `messages.contact_id` NOT NULL avoids rebuilding the `messages` table, which SQLite can't change in place without switching foreign keys off (and `chunks`/`media` cascade from it).
@@ -531,6 +533,28 @@ New events: `GroupInvite(GroupView)`, `GroupChanged(GroupId)` (roster, name, rol
 - Without a node, a message waits until the sender's phone, one in between and the receiver's have been online in turn. If the only member in between leaves, the others have to add each other.
 - An envelope that its receiver can't open, for example after a restore, isn't reported back through a member in between. The receiver asks for the key or the missing commits instead.
 - Mailbox operators who host several members of one group see deposits land in their inboxes within seconds of each other and can guess that those inboxes belong to one group.
+
+#### 5.5.13 Mentions
+
+```protobuf
+message Mentions { repeated Mention members = 1; }   // ≤ 50, in order, not overlapping
+message Mention {
+  bytes  identity_key = 1;   // the member's IK
+  uint32 start = 2;          // of the "@", in bytes of UTF-8
+  uint32 length = 3;         // with the "@", ≤ 128 bytes
+}
+```
+
+A text, a photo's caption or an edit in a group can mean members: "@" and their name. The name is part of the text, so an app that doesn't know this field shows the same words. `Payload.mentions` says which pieces of the text stand for whom.
+
+- **It goes inside the Megolm payload,** like the text. Only members can read who is meant, and they know every member's IK from the roster already.
+- **Who counts.** The sender's app names only members of the group, and never the sender. A receiver leaves out a mention that doesn't fit the text (not starting with "@", cutting a letter in half, overlapping the one before, with a line break) and keeps the message. The words are the sender's choice: a modified app can write "@Bob" and mean Carol. So a tap on a name shows who is behind the IK, by the name the receiver knows them by.
+- **While writing,** whoever was picked from the list stays meant, whatever is written behind the name: otherwise somebody called "Bob can you" would catch "@Bob can you help?". A name that was typed by hand, or that stands in a draft opened again, goes by the words, and the longest name counts. An "@" in an e-mail or web address means nobody.
+- **An edit** replaces the mentions with its own, also when the words stay the same. Nobody is notified of an edit.
+- **Two members of the same name** have the start of their ID behind it, "@Sam (7KQ2)", so the words alone tell them apart; all of it if the start is the same too. So does a name that already looks like that.
+- **Forwarded and shared texts** mean nobody in the chat they go to.
+- **Muted groups** stay silent, also for whoever is meant. A switch in the group's info lets those messages through. It is local, like muting.
+- In a 1:1 chat the field is ignored.
 
 ### 5.6 After a message was sent
 
