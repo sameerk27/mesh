@@ -1,5 +1,6 @@
 package org.mesh.android.ui.screens
 
+import android.view.inputmethod.InputContentInfo
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -376,6 +377,7 @@ internal fun RoundButton(icon: ImageVector, label: String, enabled: Boolean, onC
 /**
  * The message box. Text that didn't come from typing here (a draft, a
  * message to edit) gets the cursor at its end, where one goes on writing.
+ * [onPicture] gets the GIFs, stickers and pictures of the keyboard.
  */
 @Composable
 internal fun MessageField(
@@ -384,8 +386,9 @@ internal fun MessageField(
     enabled: Boolean,
     placeholder: String,
     focus: FocusRequester,
+    onPicture: (InputContentInfo) -> Boolean,
     modifier: Modifier = Modifier,
-) {
+) = TakesPictures(onPicture) {
     var typed by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
     TextField(
         value = if (typed.text == text) typed else TextFieldValue(text, TextRange(text.length)),

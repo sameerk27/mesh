@@ -32,6 +32,9 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 5. Press and hold on a photo, a file, a voice message's button and a quote: the message's menu opens.
 6. Scroll up in a long chat, open a photo and go back: the chat is where it was. The same after turning the phone, also in the middle of a reply or an edit.
 7. **+**, **Send my code in a message**, to a notes app or to yourself: a few words, then a code of letters and digits. Copy the whole message and paste it with **Paste a code I was sent**: "That is your own card" means that Mesh found the code in it.
+8. Tap a GIF and a sticker in the keyboard (Gboard: the smiley, then GIF or stickers), and a copied picture in its clipboard: Mesh asks before sending and shows all of it. The GIF then plays in the chat and full screen. Typing goes on as before, also with word suggestions and by swiping.
+9. The same while editing a message: Mesh says to finish editing first, and sends nothing.
+10. Turn off animations in Android's settings and open the chat again: the GIF stands still, with "GIF" on it. Full screen, it plays.
 
 ## 4. Two phones
 
@@ -40,6 +43,7 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 | Add each other from afar: one sends their code through another app, the other pastes the whole message and taps **Send my code** | Both are added, unverified, and can chat |
 | Write to someone who hasn't added you | Under the waiting message: **Send … my code**. It goes away once they answer |
 | Reply, also to a photo or a voice message | The quote shows on both; tapping it jumps there |
+| Send a GIF, a moving sticker and one that stands still | They look the same on the other phone, and the first two move there. An older Mesh shows their first picture |
 | React, change it, take it back | The pill under the message follows on both; no notification |
 | **Edit** within 2 days | "Edited" on both, in the quote of a reply and in a notification that is still there |
 | **Delete for everyone** within 2 days | "This message was deleted" on both; the photo is gone from the other phone too |

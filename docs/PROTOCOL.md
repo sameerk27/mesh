@@ -880,11 +880,14 @@ Many networks let no connection in, so contacts can't reach a helper there direc
 | Type | Pipeline | Caps (v1 defaults) |
 |---|---|---|
 | Image | Decode → strip EXIF and all metadata → longest side 2048 px → WebP (quality 80) | ~1 MB typical, 10 MB hard cap |
+| GIF, moving WebP | As is, or it would stand still, but only the parts that are needed to show it: no comments, XMP, EXIF or colour profile, and nothing behind its end. One that stands still, or is broken, is an image. | 25 MB |
 | Video | Media3 Transformer → H.264/AAC, 720p, about 1.5 Mbps, metadata stripped | 3 minutes / 50 MB direct; 25 MB if it has to go through a mailbox |
 | Voice message | Recorded in the app: AAC, mono, 44.1 kHz, about 32 kbps, as a bare ADTS stream, which has no room for metadata | 10 minutes, about 2.5 MB |
 | File/other | As is | 25 MB |
 
 A voice message is `mime` `audio/aac` with `duration_ms` and no `file_name` (§8.2); a sound file sent as a file has a name. An app without voice messages shows it as a file.
+
+A GIF is `mime` `image/gif` and a moving WebP `image/webp`, both with `width`, `height` and a thumbnail of the first picture, and without `file_name`. An app that can't play them shows that picture.
 
 A "send original" option skips recompression but keeps the metadata stripping and the caps.
 

@@ -443,6 +443,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     when (kind) {
                         MediaKind.VIDEO -> "Converting video…"
                         MediaKind.IMAGE -> "Preparing photo…"
+                        MediaKind.GIF -> "Preparing GIF…"
                         MediaKind.FILE -> "Encrypting file…"
                     },
                     fontSize = 13.sp, color = Mesh.Muted,
@@ -482,6 +483,11 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
         ) {
             val blocked = c?.status == org.mesh.ffi.ContactStatus.BLOCKED
             AttachButton(enabled = !blocked && preparing == null && editing == null) { pending = it; error = null }
+            val picture = rememberKeyboardPictures(
+                refusal = noPicture(editing != null, preparing != null),
+                asking = { pending != null },
+                onError = { error = it },
+            ) { pending = it; error = null }
             MessageField(
                 if (blocked) "" else if (editing != null) actions.editText else draft,
                 onChange = {
@@ -500,7 +506,7 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
                     offline -> "Message (sends when online)"
                     else -> "Message"
                 },
-                focus, Modifier.weight(1f),
+                focus, picture, Modifier.weight(1f),
             )
             when {
                 editing != null -> RoundButton(Icons.Filled.Check, "Save", enabled = actions.canSave && !blocked, onClick = actions::save)
