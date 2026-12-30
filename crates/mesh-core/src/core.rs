@@ -151,7 +151,7 @@ fn send_card_on_accept(db: &Db<'_>, me: &mut Me, contact: ContactId) -> Result<(
     if !has_address(db)? {
         return Ok(());
     }
-    enqueue_card(db, me, &c)
+    send_new_card(db, me, &c)
 }
 
 /// How many of the invite passes we gave out we keep (§6.7).
@@ -801,6 +801,9 @@ impl Inner {
             Ok(())
         });
         self.expire_invites(now);
+        if last == 0 {
+            self.send_owed_requests();
+        }
         self.tidy_changes(now);
         if let Err(e) = self.settle_after_restore() {
             tracing::warn!(error = %e, "could not tell people about the restored backup; will retry");
@@ -819,6 +822,31 @@ impl Inner {
                 let _ = self.events.send(Event::ContactChanged { contact });
             }),
             Err(e) => tracing::warn!(error = %e, "could not end the invites that are over"),
+        }
+    }
+
+    /// The app may have been closed after somebody was added, and before our
+    /// request to them was in the queue. Nothing else would send it.
+    fn send_owed_requests(&self) {
+        let mut st = self.lock();
+        let State { store, me, .. } = &mut *st;
+        let Some(me) = me.as_mut() else { return };
+        let sent = store.write(|db| {
+            if !has_address(db)? {
+                return Ok(()); // it follows once we have one
+            }
+            for c in db.contacts()? {
+                if c.state == ContactState::Accepted
+                    && db.owes_request(c.id)?
+                    && let Err(e) = db.savepoint(|db| send_new_card(db, me, &c))
+                {
+                    tracing::info!(error = %e, contact = c.id, "could not queue a contact request");
+                }
+            }
+            Ok::<_, CoreError>(())
+        });
+        if let Err(e) = sent {
+            tracing::warn!(error = %e, "could not look for contact requests to queue");
         }
     }
 
@@ -967,6 +995,10 @@ fn queue_card(db: &Db<'_>, contact: ContactId, envelope: &[u8]) -> Result<()> {
 /// however often our address changes, one card at most waits for a contact
 /// who is offline.
 pub(crate) fn send_new_card(db: &Db<'_>, me: &mut Me, c: &ContactRow) -> Result<()> {
+    if db.owes_request(c.id)? {
+        // Their phone takes a contact request only on a new session (§6.7).
+        db.retire_contact_sessions(c.id)?;
+    }
     if db.sending_session(c.id)?.is_none() {
         // A new session opens with exactly that card.
         open_outbound(db, me, c, None, &card_of(c)?, None)?;
@@ -1583,8 +1615,10 @@ impl MeshCore {
                 break;
             }
             let Some(c) = db.contact(id)? else { continue };
-            if c.invite.is_some() {
-                continue; // they don't let us in yet
+            // They don't let us in yet, and what brings that about is in the
+            // queue. Whoever has our request may have accepted it meanwhile.
+            if c.invite == Some(InviteState::OnItsWay) {
+                continue;
             }
             out.extend(route_of(&c).ok().filter(|r| !r.device_addrs.is_empty()));
         }
@@ -1712,6 +1746,16 @@ impl MeshCore {
         Ok(encode_qr(&signed))
     }
 
+    /// Whether `code`, one of ours, is still good to show to the next person:
+    /// nobody has used its pass, and most of its time is left (§6.7).
+    pub fn code_is_fresh(&self, code: &str) -> Result<bool> {
+        let (_, card) = decode_text(code)?;
+        let Ok(pass) = <Pass>::try_from(card.invite_pass.as_slice()) else { return Ok(true) };
+        let most = self.inner.config.invite_ttl.as_millis() as u64 / 7 * 6;
+        let pass = self.inner.lock().store.db().invite_pass(&pass_id(&pass), now_ms() + most)?;
+        Ok(pass.is_some_and(|p| p.used_by.is_none()))
+    }
+
     // ───────────── contacts ─────────────
 
     /// Add (or refresh) a contact from a scanned `MESH1:` QR, or from a
@@ -1746,9 +1790,10 @@ impl MeshCore {
         // Whether it is over we only know by our own clock. It can't be older
         // than the moment we got it, so that is late enough.
         let ends_ms = now_ms() + self.inner.config.invite_ttl.as_millis() as u64;
-        let keep_pass = |db: &Db<'_>, contact: ContactId| match <Pass>::try_from(card.invite_pass.as_slice()) {
-            Ok(pass) => db.set_invite(contact, &pass, ends_ms),
-            Err(_) => db.forget_invite(contact).map(drop),
+        let pass = <Pass>::try_from(card.invite_pass.as_slice()).ok();
+        let keep_pass = |db: &Db<'_>, contact: ContactId| match &pass {
+            Some(pass) => db.set_invite(contact, pass, ends_ms),
+            None => db.forget_invite(contact).map(drop),
         };
         store.write(|db| {
             if let Some(c) = db.contact_by_identity(&ik)? {
@@ -1758,16 +1803,32 @@ impl MeshCore {
                 // A group peer we now meet in person becomes a contact in
                 // place (§5.5.2); its stored group card has no locator secret.
                 take_nodes(db, c.id)?;
-                if card.issued_at > c.card_issued_at || c.state == ContactState::GroupPeer {
+                let newer = card.issued_at > c.card_issued_at || c.state == ContactState::GroupPeer;
+                if newer {
                     db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                     follow_nodes(db, me, c.id, &card)?;
-                    // One of us may have removed the other, who then lacks our
-                    // card or our session. What we send next opens a new
-                    // session with our card, which shows them that we want to
-                    // talk. Unless we have no address to put in a card.
-                    if c.state != ContactState::Request && has_address(db)? {
+                }
+                // An older code may still let us in where a newer one didn't.
+                let untried = pass.is_some_and(|pass| {
+                    c.invite == Some(InviteState::Refused)
+                        && matches!(db.invite(c.id), Ok(Some(tried)) if tried.pass != pass)
+                });
+                // One of us may have removed the other, who then lacks our
+                // card or our session. What we send next opens a new session
+                // with our card, which shows them that we want to talk. That
+                // needs an address to put in the card: without one, the pass
+                // waits until we have one (`send_new_card`).
+                //
+                // Whoever asked us still has us, as far as we know. But they
+                // may have removed us since, and then only the pass gets us in.
+                let asked_us = c.state == ContactState::Request;
+                if (newer && (!asked_us || pass.is_some())) || untried {
+                    if has_address(db)? {
                         db.retire_contact_sessions(c.id)?;
-                        keep_pass(db, c.id)?;
+                    }
+                    keep_pass(db, c.id)?;
+                    if !asked_us {
+                        db.set_has_us(c.id, false)?;
                     }
                 }
                 // Scanning someone whose request is waiting accepts it: owe
@@ -1959,7 +2020,7 @@ impl MeshCore {
                 }
                 db.set_contact_state(id, ContactState::Accepted)?;
                 let c = db.contact(id)?.ok_or(CoreError::NoSuchContact)?;
-                enqueue_card(db, me, &c)
+                send_new_card(db, me, &c)
             })?;
         }
         self.wake();
@@ -2382,7 +2443,7 @@ impl MeshCore {
                 if db.sending_session(contact)?.is_some() {
                     // Group traffic may have opened one meanwhile. But their
                     // phone only takes a contact request on a new one (§6.7).
-                    if !db.invite(contact)?.is_some_and(|i| i.state == InviteState::OnItsWay && i.request.is_none()) {
+                    if !db.owes_request(contact)? {
                         return Ok(false);
                     }
                     db.retire_contact_sessions(contact)?;
@@ -2533,25 +2594,24 @@ impl MeshCore {
                 return Ok(LetterAnswer::No);
             }
         };
-        let blocked = store.db().contact_by_identity(&sender_ik)?.is_some_and(|c| c.state == ContactState::Blocked);
         let auto = self.inner.config.auto_download;
         let received = store.write(|db| {
             db.use_invite_pass(pass, &hash)?;
             receive_in_tx(db, me, groups, &hash, sender_ik, kind, &ct, auto, &mut events)
         });
+        // From here on they always get the same answer, whatever we do with
+        // the letter: whoever we blocked would learn that from another one.
         match received {
-            Ok(Inbound::Accepted) => {}
-            // Nobody learns that they are blocked.
-            Ok(Inbound::Dropped) if blocked => return Ok(LetterAnswer::Taken),
+            Ok(_) => {}
             Err(e) if e.is_local() => {
                 me.reload_olm(&store.db())?;
                 return Err(e);
             }
-            other => {
-                tracing::info!(?other, "could not use a contact request");
+            Err(e) => {
+                tracing::info!(error = %e, "could not use a contact request");
+                events.clear();
                 me.reload_olm(&store.db())?;
-                store.db().end_invite_pass(pass)?;
-                return Ok(LetterAnswer::No);
+                store.db().use_invite_pass(pass, &hash)?;
             }
         }
         let media = self.emit_all(events);
@@ -2705,6 +2765,7 @@ fn receive_in_tx(
                 state: ContactState::Request,
                 added_at: now / 1000,
             })?;
+            db.set_has_us(id, true)?;
             events.push(Event::ContactRequest { contact: id, display_name: card.display_name });
             // Their messages that overtook this intro are held: try them again.
             mem.roster_changed = true;
@@ -2812,13 +2873,16 @@ fn handle_payload(
                 // A group peer added us from our QR: now a contact request (§4.2).
                 db.update_contact_card(c.id, &signed.encode_to_vec(), card.issued_at, &card.display_name)?;
                 db.set_contact_state(c.id, ContactState::Request)?;
+                db.set_has_us(c.id, true)?;
                 events.push(Event::ContactRequest { contact: c.id, display_name: card.display_name });
                 return Ok(());
             }
-            // Only our contacts get our card, so they have added us: we no
-            // longer wait for that (§6.7). Unless it is one from before the
-            // code we have added them by.
-            let mut changed = card.issued_at >= c.card_issued_at && db.forget_invite(c.id)?;
+            // People send their card only to their contacts, or to ask us: so
+            // they have us, and we no longer wait for that (§6.7). Unless our
+            // request is still on its way, and this is one from before the
+            // code we added them by: they may have removed us since.
+            let has_us = c.invite != Some(InviteState::OnItsWay) || card.issued_at >= c.card_issued_at;
+            let mut changed = has_us && db.they_have_us(c.id)?;
             if card.issued_at > c.card_issued_at
                 || (card.issued_at == c.card_issued_at && signed.encode_to_vec() != c.card)
             {
@@ -2837,11 +2901,12 @@ fn handle_payload(
             }
             // Perhaps they have added us again, and wait to hear that we have
             // them. On the session they opened, so they don't answer in turn.
+            // If a card of ours waits already, this one follows it: that may
+            // be on a session from before they removed us, and lost on them.
             if new_session
                 && c.state == ContactState::Accepted
                 && has_address(db)?
-                && !db.card_waits(c.id)?
-                && let Err(e) = db.savepoint(|db| enqueue_card(db, me, c))
+                && let Err(e) = db.savepoint(|db| send_new_card(db, me, c))
             {
                 tracing::info!(error = %e, contact = c.id, "could not answer with our card");
             }
@@ -2954,6 +3019,29 @@ mod tests {
 
     fn ls_of(core: &MeshCore) -> [u8; 32] {
         *core.inner.lock().me.as_ref().unwrap().locator_secret
+    }
+
+    /// Whoever has our request may have accepted it while we were away: their
+    /// answer comes sooner if we connect to them. The rest is up to the queue.
+    #[tokio::test]
+    async fn greets_those_who_may_let_us_in() {
+        let phone = |c: char| {
+            let store = Store::open_in_memory(&[1; 32]).unwrap();
+            let core = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
+            core.create_identity("Phone").unwrap();
+            core.set_device_onion(Some(&format!("/onion3/{}:4001", c.to_string().repeat(56)))).unwrap();
+            core
+        };
+        let (alice, bob) = (phone('a'), phone('b'));
+        let id = bob.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        let greeted = || bob.contacts_to_greet(5).unwrap().len();
+        assert_eq!((bob.contact(id).unwrap().invite, greeted()), (Some(InviteState::OnItsWay), 0));
+        for state in [InviteState::Delivered, InviteState::Refused] {
+            bob.inner.lock().store.db().set_invite_state(id, state).unwrap();
+            assert_eq!(greeted(), 1, "{state:?}");
+        }
+        bob.inner.lock().store.db().they_have_us(id).unwrap();
+        assert_eq!(greeted(), 1);
     }
 
     /// §6.3 / R5: blocking a contact rotates our locator secret. The other

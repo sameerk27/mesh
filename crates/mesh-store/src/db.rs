@@ -48,6 +48,7 @@ fn contact_row(r: &Row<'_>) -> rusqlite::Result<(ContactRow, i64)> {
             verified: r.get(6)?,
             added_at: r.get(7)?,
             invite: r.get::<_, Option<i64>>(8)?.and_then(InviteState::from_code),
+            has_us: r.get(9)?,
         },
         r.get(5)?,
     ))
@@ -60,7 +61,7 @@ fn finish_contact((mut c, state): (ContactRow, i64)) -> Result<ContactRow> {
 
 const CONTACT_COLS: &str =
     "id, identity_key, display_name, card, card_issued_at, state, verified, added_at,
-     (SELECT state FROM invites WHERE contact_id = contacts.id)";
+     (SELECT state FROM invites WHERE contact_id = contacts.id), has_us";
 
 pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
     Ok((
@@ -363,6 +364,7 @@ impl<'c> Db<'c> {
         }
         self.set_contact_verified(id, false)?;
         self.forget_invite(id)?;
+        self.set_has_us(id, false)?;
         self.set_contact_state(id, ContactState::GroupPeer)
     }
 
@@ -807,11 +809,6 @@ impl<'c> Db<'c> {
     /// never came.
     pub fn card_changed(&self, contact: ContactId) -> Result<bool> {
         Ok(self.conn.execute("UPDATE outbox SET card = 2 WHERE contact_id = ?1 AND card > 0 AND held = 0", [contact])? > 0)
-    }
-
-    /// Whether a card of ours waits for `contact`.
-    pub fn card_waits(&self, contact: ContactId) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE contact_id = ?1 AND card > 0)", [contact], |r| r.get(0))?)
     }
 
     /// Queue an envelope with our card. Older ones that a mailbox has already

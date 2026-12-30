@@ -49,12 +49,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NextStep
 import org.mesh.android.core.PASTE_CODE
+import org.mesh.android.core.TorUse
+import org.mesh.android.core.afterAdding
 import org.mesh.android.core.contactCodeInPicture
+import org.mesh.android.core.nextStep
 import org.mesh.android.core.sendCode
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
@@ -64,12 +71,9 @@ import org.mesh.android.ui.components.Notice
 import org.mesh.android.ui.components.PrimaryButton
 import org.mesh.android.ui.components.QrCode
 import org.mesh.android.ui.components.SecondaryButton
-import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.theme.Mesh
 import org.mesh.ffi.ContactItem
-import org.mesh.ffi.ContactStatus
 import org.mesh.ffi.MeshException
-import org.mesh.ffi.torSupported
 
 /** Screen 4: my code, with a way into the scanner (screen 7). */
 @Composable
@@ -82,37 +86,48 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
     var problem by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     // Just added from a code that was sent to us: their number and name, and
-    // whether that code let us ask them.
-    var added by rememberSaveable { mutableStateOf<Triple<Long, String, Boolean>?>(null) }
+    // what is left to do.
+    var added by rememberSaveable { mutableStateOf<Triple<Long, String, NextStep>?>(null) }
+    fun show(c: ContactItem) {
+        repo.refresh()
+        problem = null // that was about something before
+        added = Triple(c.id, c.displayName, c.nextStep())
+    }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             reading = true
             scope.launch {
                 // Unverified, like a pasted code: a picture can come from anyone.
                 attempt { contactCodeInPicture(context, uri).let { code -> repo.io { addContact(code, false) } } }
-                    .onSuccess { repo.refresh(); added = it.shown() }
+                    .onSuccess { show(it) }
                     .onFailure { problem = it.userMessage() }
                 reading = false
             }
         }
     }
     val torDialing by repo.settings.torDialing.collectAsState()
-    val hasTor = remember { torSupported() }
-    val hosting = hasTor && torDialing
-    // The card is made once per visit: each one carries fresh inbox IDs. And
-    // again when a request came, as the code may let in no one else then.
-    val waiting by rememberLoad(repo) { contacts().count { it.status == ContactStatus.REQUEST } }
-    val requests = waiting?.getOrDefault(0)
-    val card by produceState<Result<String>?>(null, hosting, requests) {
-        if (requests == null) return@produceState
-        var tries = 0
-        while (true) {
-            val r = runCatching { repo.io { myCard() } }
-            // A new phone has its own address, and so a code, once Tor has started.
-            val soon = hosting && r.exceptionOrNull() is MeshException.NoNode
-            if (!soon || ++tries >= CARD_TRIES) value = r
-            if (!soon) break
-            delay(2_000)
+    val tor = remember(torDialing) { TorUse.of(torDialing) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // The code stays while it is good: each carries inboxes of its own. It may
+    // let in one person only, and not for long, so look now and then whether
+    // this one still does, and when the app comes back.
+    val card by produceState<Result<String>?>(null, tor) {
+        var made = false // with Tor just switched on or off, there are other addresses to put in it
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var tries = 0
+            while (true) {
+                val shown = value?.getOrNull()?.takeIf { made }
+                if (shown == null || !attempt { repo.io { myCardIsFresh(shown) } }.getOrDefault(true)) {
+                    val r = attempt { repo.io { myCard() } }
+                    // A new phone has its own address, and so a code, once Tor has started.
+                    val soon = tor == TorUse.ON && r.exceptionOrNull() is MeshException.NoNode
+                    if (!soon || ++tries >= CARD_TRIES) {
+                        value = r
+                        made = true
+                    }
+                }
+                delay(CARD_LOOK_MS)
+            }
         }
     }
     fun send(back: Boolean, then: () -> Unit = {}) {
@@ -145,7 +160,7 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
                         r == null -> CircularProgressIndicator(color = Mesh.Teal)
                         r.isSuccess -> QrCode(r.getOrThrow(), Modifier.size(232.dp), "Your contact QR code")
                         else -> NoCard(
-                            r.exceptionOrNull()!!, hasTor = hasTor, torOff = hasTor && !torDialing,
+                            r.exceptionOrNull()!!, tor,
                             onScan = { nav.navigate(Routes.scan(ScanMode.CONTACT)) },
                             onSettings = { nav.navigate(Routes.SETTINGS) },
                         )
@@ -190,72 +205,100 @@ fun AddContactScreen(repo: MeshRepository, nav: NavHostController) {
         PasteDialog(onDismiss = { paste = false }) { code, setError ->
             scope.launch {
                 runCatching { repo.io { addContact(code, false) } }
-                    .onSuccess { paste = false; repo.refresh(); added = it.shown() }
+                    .onSuccess { paste = false; show(it) }
                     .onFailure { setError(it.userMessage()) }
             }
         }
     }
 
-    added?.let { (id, name, asked) ->
+    added?.let { (id, name, next) ->
         fun openChat() {
             added = null
             nav.navigate(Routes.chat(id)) { popUpTo(Routes.CHATS) }
         }
-        if (asked) AskedDialog(name, ::openChat)
-        else SendBackDialog(name, ready = card?.isSuccess == true && !sending, onSend = { send(back = true, ::openChat) }, onSkip = ::openChat)
+        val words = next.afterAdding(name, tor)
+        if (next != NextStep.CODE_IS_OVER && next != NextStep.THEY_NEED_OUR_CODE) {
+            val settings = next == NextStep.THEY_GET_IT && tor == TorUse.OFF
+            DoneDialog(name, words, onDone = ::openChat, onSettings = if (settings) ({ added = null; nav.navigate(Routes.SETTINGS) }) else null)
+        } else {
+            SendBackDialog(
+                name, words, skip = if (next == NextStep.CODE_IS_OVER) "Not now" else "They have it",
+                ready = card?.isSuccess == true, tor, sending, problem,
+                onSend = { send(back = true, ::openChat) }, onSkip = ::openChat,
+            )
+        }
     }
 }
 
-private fun ContactItem.shown() = Triple(id, displayName, invite != null)
-
-/** Their code let us in with a request, so all that is left is theirs to do. */
+/** All that is left is theirs to do. Unless our request can't leave: then [onSettings] leads to where that can be changed. */
 @Composable
-private fun AskedDialog(name: String, onDone: () -> Unit) {
+private fun DoneDialog(name: String, words: String, onDone: () -> Unit, onSettings: (() -> Unit)?) {
     AlertDialog(
         onDismissRequest = onDone,
         title = { Text("$name is added") },
-        text = { Text("$name gets a request from you. You can chat once they accept it, and they don't need your code.") },
+        text = { Text(words) },
         confirmButton = { TextButton(onClick = onDone) { Text("Start chatting") } },
+        dismissButton = if (onSettings == null) null else ({ TextButton(onClick = onSettings) { Text("Open Settings") } }),
     )
 }
 
 /** Their code can't let us in, so adding them is half of it: without our code they can't be reached, and nothing would say so. */
 @Composable
-private fun SendBackDialog(name: String, ready: Boolean, onSend: () -> Unit, onSkip: () -> Unit) {
+private fun SendBackDialog(
+    name: String,
+    words: String,
+    skip: String,
+    ready: Boolean,
+    tor: TorUse,
+    sending: Boolean,
+    problem: String?,
+    onSend: () -> Unit,
+    onSkip: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = onSkip,
         title = { Text("$name is added") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("You can chat once $name has added you too. If they don't have your code yet, send it now.")
+                Text(words)
                 if (!ready) {
-                    Text("Your code isn't ready yet. Wait a moment, or send it later with + on the Chats screen.", color = Mesh.Muted, fontSize = 13.sp)
+                    Text(
+                        if (tor == TorUse.OFF) CODE_NEEDS_TOR
+                        else "Your code isn't ready yet. Wait a moment, or send it later with + on the Chats screen.",
+                        color = Mesh.Muted, fontSize = 13.sp,
+                    )
                 }
+                problem?.let { Text(it, color = Mesh.Red, fontSize = 13.sp) }
             }
         },
-        confirmButton = { TextButton(onClick = onSend, enabled = ready) { Text("Send my code") } },
-        dismissButton = { TextButton(onClick = onSkip) { Text("They have it") } },
+        confirmButton = { TextButton(onClick = onSend, enabled = ready && !sending) { Text("Send my code") } },
+        dismissButton = { TextButton(onClick = onSkip) { Text(skip) } },
     )
 }
+
+private const val CODE_NEEDS_TOR = "Your code needs a way to reach this phone. Turn on \u201cUse Tor when needed\u201d in Settings."
 
 /** How often to ask for a code before saying that there is none yet; it is still asked for after that. */
 private const val CARD_TRIES = 6
 
+/** How long until we ask again, or look whether the code on the screen is still good. */
+private const val CARD_LOOK_MS = 2_000L
+
 @Composable
-private fun NoCard(e: Throwable, hasTor: Boolean, torOff: Boolean, onScan: () -> Unit, onSettings: () -> Unit) {
+private fun NoCard(e: Throwable, tor: TorUse, onScan: () -> Unit, onSettings: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (e is MeshException.NoNode) {
             // P12-e: no dead end. The code appears by itself once Tor has
             // started; a friend's code can be scanned meanwhile.
             Text(
-                when {
-                    torOff -> "Your code needs a way to reach this phone. Turn on \u201cUse Tor when needed\u201d in Settings."
-                    hasTor -> "Your code isn't ready: Tor hasn't started on this phone yet. You can scan a friend's code meanwhile."
-                    else -> "Your code isn't ready yet. Scan a friend's code first."
+                when (tor) {
+                    TorUse.OFF -> CODE_NEEDS_TOR
+                    TorUse.ON -> "Your code isn't ready: Tor hasn't started on this phone yet. You can scan a friend's code meanwhile."
+                    TorUse.NOT_IN_APP -> "Your code isn't ready yet. Scan a friend's code first."
                 },
                 textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp, lineHeight = 20.sp,
             )
-            if (torOff) PrimaryButton("Open Settings", onSettings, height = 44.dp)
+            if (tor == TorUse.OFF) PrimaryButton("Open Settings", onSettings, height = 44.dp)
             else PrimaryButton("Scan a friend's code", onScan, height = 44.dp)
         } else {
             Text(e.userMessage(), textAlign = TextAlign.Center, color = Mesh.Ink2, fontSize = 14.sp)

@@ -16,9 +16,13 @@ pub fn open_request(copy: &mut OlmAccount, letter: &[u8]) -> Result<(SignedConta
     }
     let from = prekey_info(&ciphertext)?.sender_curve25519;
     let (_, plaintext) = copy.create_inbound(&from, &ciphertext)?;
-    let Some(Body::Intro(ContactIntro { card: Some(signed) })) = unpad_payload(&plaintext)?.body else {
+    let payload = unpad_payload(&plaintext)?;
+    let Some(Body::Intro(ContactIntro { card: Some(signed) })) = payload.body else {
         return Err(CryptoError::Malformed("not a contact request"));
     };
+    if payload.reply_to.is_some() {
+        return Err(CryptoError::Malformed("a contact request answers nothing"));
+    }
     let card = verify_card(&signed)?;
     if card.identity_key != sender || card.olm_curve25519 != from {
         return Err(CryptoError::Malformed("the card is not the sender's"));
@@ -67,7 +71,11 @@ mod tests {
     }
 
     fn seal(session: &mut OlmSession, ik: &IdentityKey, to: &Person, body: Body) -> Vec<u8> {
-        let p = Payload { message_id: vec![1; 16], sent_at_ms: 1, body: Some(body), ..Default::default() };
+        seal_payload(session, ik, to, Payload { body: Some(body), ..Default::default() })
+    }
+
+    fn seal_payload(session: &mut OlmSession, ik: &IdentityKey, to: &Person, p: Payload) -> Vec<u8> {
+        let p = Payload { message_id: vec![1; 16], sent_at_ms: 1, ..p };
         let (kind, ct) = session.encrypt(&pad_payload(p).unwrap()).unwrap();
         seal_envelope(&to.olm.curve25519(), &ik.public(), kind, &ct).unwrap().encode_to_vec()
     }
@@ -82,12 +90,14 @@ mod tests {
         assert_eq!((signed, opened.identity_key.as_slice()), (card(&bob), bob.ik.public().as_slice()));
 
         let text = Body::Text(Text { body: "hi".into() });
+        let answer = Payload { reply_to: Some(vec![2; 16]), body: Some(intro(card(&bob))), ..Default::default() };
         let not_requests = [
             ("junk", vec![7; 300]),
             ("nothing", Vec::new()),
             ("for somebody else", seal(&mut session(&bob, &carol), &bob.ik, &carol, intro(card(&bob)))),
             ("a message", seal(&mut session(&bob, &alice), &bob.ik, &alice, text)),
             ("no card", seal(&mut session(&bob, &alice), &bob.ik, &alice, Body::Intro(ContactIntro { card: None }))),
+            ("an answer", seal_payload(&mut session(&bob, &alice), &bob.ik, &alice, answer)),
             // Bob names Carol as the sender, or sends her card as his.
             ("another sender", seal(&mut session(&bob, &alice), &carol.ik, &alice, intro(card(&carol)))),
             ("another's card", seal(&mut session(&bob, &alice), &bob.ik, &alice, intro(card(&carol)))),

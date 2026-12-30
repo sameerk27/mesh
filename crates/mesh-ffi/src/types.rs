@@ -185,6 +185,10 @@ pub struct ContactItem {
     /// us as a contact too, and for a code that can't ask.
     #[uniffi(default = None)]
     pub invite: Option<InviteStatus>,
+    /// They have us as a contact, or asked to. `false` can also mean that we
+    /// just haven't heard.
+    #[uniffi(default = false)]
+    pub has_us: bool,
 }
 
 fn supports(card: &[u8], feature: u32) -> bool {
@@ -206,6 +210,7 @@ impl From<&ContactRow> for ContactItem {
             supports_groups: supports(&c.card, card_features::GROUPS),
             supports_changes: supports(&c.card, card_features::CHANGES),
             invite: c.invite.map(Into::into),
+            has_us: c.has_us,
         }
     }
 }

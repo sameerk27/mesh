@@ -422,6 +422,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         request         INTEGER REFERENCES outbox(seq) ON DELETE SET NULL
     );
     "#,
+    // v14: who has us (§6.7).
+    r#"
+    -- Whether their card came to us on a session of ours: then they have us
+    -- as a contact, or asked to. 0 also for the contacts from before v14.
+    ALTER TABLE contacts ADD COLUMN has_us INTEGER NOT NULL DEFAULT 0;
+    UPDATE contacts SET has_us = 1 WHERE state = 0;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

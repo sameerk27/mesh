@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,7 +67,12 @@ import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import kotlinx.coroutines.launch
 import org.mesh.android.core.MeshRepository
+import org.mesh.android.core.NextStep
+import org.mesh.android.core.TorUse
+import org.mesh.android.core.afterAdding
+import org.mesh.android.core.afterVerifying
 import org.mesh.android.core.contactCodeInPicture
+import org.mesh.android.core.nextStep
 import org.mesh.android.core.sendCode
 import org.mesh.android.core.userMessage
 import org.mesh.android.ui.Routes
@@ -125,6 +131,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
     var torch by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<ScanResult?>(null) }
+    val torDialing by repo.settings.torDialing.collectAsState()
 
     DarkSystemBars()
 
@@ -225,7 +232,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
             }
             result?.let { r ->
                 ResultSheet(
-                    r, mode, nav,
+                    r, mode, TorUse.of(torDialing), nav,
                     onRetry = { result = null },
                     onInPerson = { c ->
                         scope.launch {
@@ -276,6 +283,7 @@ fun ScanScreen(repo: MeshRepository, nav: NavHostController, mode: ScanMode, con
 private fun ResultSheet(
     r: ScanResult,
     mode: ScanMode,
+    tor: TorUse,
     nav: NavHostController,
     onRetry: () -> Unit,
     onInPerson: (ContactItem) -> Unit,
@@ -292,8 +300,8 @@ private fun ResultSheet(
             is ScanResult.Added, is ScanResult.Verified -> {
                 val c = if (r is ScanResult.Added) r.contact else (r as ScanResult.Verified).contact
                 val fromAfar = r is ScanResult.Added && r.fromAfar
-                // Their code let us ask them, so they needn't have ours.
-                val asked = c.invite != null
+                val next = c.nextStep()
+                val theyNeedOurs = next == NextStep.THEY_NEED_OUR_CODE || next == NextStep.CODE_IS_OVER
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Avatar(c.id, c.displayName)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -308,11 +316,8 @@ private fun ResultSheet(
                 Text(
                     when {
                         r is ScanResult.Verified -> "Codes match. ${c.displayName} is now marked as verified."
-                        c.verified && asked -> "${c.displayName} is marked as verified and gets a request from you. You can chat once " +
-                            "they accept it. If they scan your code too, you are verified on their phone as well."
-                        c.verified -> "${c.displayName} is marked as verified. Show them your code next so they can add you too."
-                        fromAfar -> (if (asked) "${c.displayName} gets a request from you. You can chat once they accept it.\n\n"
-                        else "You can chat once ${c.displayName} has added you too. If they don't have your code yet, send it now.\n\n") +
+                        c.verified -> next.afterVerifying(c.displayName, tor)
+                        fromAfar -> "${next.afterAdding(c.displayName, tor)}\n\n" +
                             "They aren't verified: a code that was sent on doesn't prove who made it. " +
                             "When you meet, open Safety number in their contact info and scan the code on their phone."
                         else -> "Did you scan this from ${c.displayName}'s phone, in person? A code someone sent you as a photo " +
@@ -338,10 +343,10 @@ private fun ResultSheet(
                         PrimaryButton("Done", { nav.popBackStack() }, Modifier.weight(1f), height = 52.dp)
                     } else {
                         val chat = { nav.navigate(Routes.chat(c.id)) { popUpTo(Routes.CHATS) } }
-                        if (fromAfar && asked) PrimaryButton("Start chatting", chat, Modifier.weight(1f), height = 52.dp)
+                        if (fromAfar && !theyNeedOurs) PrimaryButton("Start chatting", chat, Modifier.weight(1f), height = 52.dp)
                         // They need our code as well, so that comes first.
                         else SecondaryButton("Start chatting", chat, Modifier.weight(1f))
-                        if (fromAfar && asked) Unit
+                        if (fromAfar && !theyNeedOurs) Unit
                         else if (fromAfar) PrimaryButton("Send my code", { onSendCode(c) }, Modifier.weight(1f), height = 52.dp)
                         else PrimaryButton("Show my code", { nav.navigate(Routes.ADD) { popUpTo(Routes.CHATS) } }, Modifier.weight(1f), height = 52.dp)
                     }

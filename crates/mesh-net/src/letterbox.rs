@@ -105,7 +105,7 @@ mod host {
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
-    use tokio::sync::oneshot;
+    use tokio::sync::{Semaphore, oneshot};
     use tokio::task::{AbortHandle, JoinSet, spawn_blocking};
     use tokio::time::timeout;
 
@@ -126,6 +126,9 @@ mod host {
         /// Oldest first.
         places: VecDeque<Place>,
         reading: Reading,
+        /// Whoever is cut off while we look up their pass leaves that behind:
+        /// it can't be stopped. So these are counted by themselves.
+        lookups: Arc<Semaphore>,
     }
 
     /// The passes whose letter we are reading now. Dropping the sender ends that.
@@ -139,7 +142,13 @@ mod host {
 
     impl Host {
         pub(crate) fn new(letterbox: Letterbox) -> Self {
-            Self { letterbox, callers: JoinSet::new(), places: VecDeque::new(), reading: Arc::default() }
+            Self {
+                letterbox,
+                callers: JoinSet::new(),
+                places: VecDeque::new(),
+                reading: Arc::default(),
+                lookups: Arc::new(Semaphore::new(MAX_CALLERS)),
+            }
         }
 
         /// Serve a caller. With every place taken, they get that of the one
@@ -160,10 +169,11 @@ mod host {
             }
             let passed = Arc::new(AtomicBool::new(false));
             let (letterbox, reading, shown) = (self.letterbox.clone(), self.reading.clone(), passed.clone());
+            let lookups = self.lookups.clone();
             let caller = self.callers.spawn(async move {
                 let served = async {
                     let mut io = timeout(PASS_TIME, accept).await?.map_err(|e| io::Error::other(e.to_string()))?;
-                    let answer = answer(&letterbox, &reading, &shown, &mut io).await?;
+                    let answer = answer(&letterbox, &reading, &lookups, &shown, &mut io).await?;
                     timeout(ANSWER_TIME, async {
                         io.write_all(&[answer as u8]).await?;
                         io.close().await
@@ -191,6 +201,7 @@ mod host {
     async fn answer<S: AsyncRead + Unpin>(
         letterbox: &Letterbox,
         reading: &Reading,
+        lookups: &Arc<Semaphore>,
         passed: &AtomicBool,
         io: &mut S,
     ) -> io::Result<LetterAnswer> {
@@ -200,8 +211,13 @@ mod host {
         if version != VERSION {
             return Ok(LetterAnswer::No);
         }
+        let Ok(place) = lookups.clone().try_acquire_owned() else { return Ok(LetterAnswer::Later) };
         let knows = letterbox.knows.clone();
-        match spawn_blocking(move || knows(&pass)).await? {
+        let known = spawn_blocking(move || {
+            let _place = place;
+            knows(&pass)
+        });
+        match known.await? {
             Some(true) => passed.store(true, Ordering::Relaxed),
             Some(false) => return Ok(LetterAnswer::No),
             None => return Ok(LetterAnswer::Later),
@@ -387,6 +403,48 @@ mod tests {
         slow.write_all(&[&show[..], &[2, b'h']].concat()).await.unwrap();
         sleep(LETTER_TIME + Duration::from_secs(1)).await;
         assert_eq!(end(slow).await, NOTHING);
+    }
+
+    /// While the phone is slow to look passes up, callers can't pile up such
+    /// work by taking each other's places.
+    #[tokio::test]
+    async fn only_so_many_lookups_at_once() {
+        let (busy, most) = (Arc::new(Mutex::new((0, 0))), MAX_CALLERS);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (seen, wait) = (busy.clone(), Mutex::new(wait));
+        let mut host = Host::new(Letterbox::new(
+            move |_| {
+                {
+                    let mut seen = seen.lock().unwrap();
+                    seen.0 += 1;
+                    seen.1 = seen.1.max(seen.0);
+                }
+                let _ = wait.lock().unwrap().recv(); // until the test lets it go
+                seen.lock().unwrap().0 -= 1;
+                Some(false)
+            },
+            |_, _| LetterAnswer::Taken,
+        ));
+        let mut calls = Vec::new();
+        for _ in 0..most * 3 {
+            let mut caller = call(&mut host);
+            caller.write_all(&[&[VERSION][..], &GOOD].concat()).await.unwrap();
+            calls.push(caller);
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(end(calls.pop().unwrap()).await, [LetterAnswer::Later as u8], "no room for the last one");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while busy.lock().unwrap().0 < most {
+            assert!(tokio::time::Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*busy.lock().unwrap(), (most, most));
+        drop(go); // all of them go on
+        while busy.lock().unwrap().0 > 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(post(&mut call(&mut host), &GOOD, b"hello").await.unwrap(), LetterAnswer::No, "there is room again");
     }
 
     /// Callers are cut off with the network.

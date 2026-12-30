@@ -175,6 +175,9 @@ pub struct ContactRow {
     pub added_at: u64,
     /// The pass in the code we added them by (§6.7), until we hear from them.
     pub invite: Option<InviteState>,
+    /// We have heard from them that they have us as a contact, or that they
+    /// ask to. `false` can also mean that we just don't know.
+    pub has_us: bool,
 }
 
 /// An invite pass we gave out (§6.7).

@@ -82,6 +82,7 @@ import org.mesh.android.core.canChange
 import org.mesh.android.core.canEdit
 import org.mesh.android.core.canForward
 import org.mesh.android.core.connected
+import org.mesh.android.core.TorUse
 import org.mesh.android.core.isVoice
 import org.mesh.android.core.messagePreview
 import org.mesh.android.core.ownReaction
@@ -114,12 +115,15 @@ private const val QUEUED_SLOW_MS = 30_000L
 /** How long the message a tapped quote led to stands out. */
 internal const val FLASH_MS = 1_500L
 
-/** The banner over messages that haven't gone out: what they wait for (P13-b). */
-internal fun waitingLine(net: NetKind, connected: Boolean, name: String, queued: Int): String {
+/** The banner over messages that haven't gone out: what they wait for (P13-b). [invite]: our request to them, if there is one. */
+internal fun waitingLine(net: NetKind, connected: Boolean, name: String, queued: Int, invite: InviteStatus?): String {
     val messages = "$queued message${if (queued == 1) "" else "s"}"
     return when {
         net == NetKind.NONE -> "You're offline · $messages waiting to send"
         !connected -> "Not connected yet · $messages waiting to send"
+        invite == InviteStatus.ON_ITS_WAY -> "Your request hasn\u2019t reached $name yet · $messages"
+        invite == InviteStatus.DELIVERED -> "Waiting for $name to accept your request · $messages"
+        invite == InviteStatus.REFUSED -> "$name\u2019s code no longer works · $messages"
         else -> "Waiting for $name to come online · $messages"
     }
 }
@@ -172,6 +176,10 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
     val rules by repo.mediaRules.rules.collectAsState()
     val list = window.messages
     val c = contact?.getOrNull()
+    // Nothing comes of a request to somebody we blocked. And whoever has us needs none.
+    val invite = c?.invite?.takeIf { c.status == ContactStatus.ACCEPTED && !c.hasUs }
+    val torDialing by repo.settings.torDialing.collectAsState()
+    val tor = remember(torDialing) { TorUse.of(torDialing) }
     val listState = rememberLazyListState()
 
     // Read receipts go out for whatever is on screen.
@@ -183,8 +191,9 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             runCatching { repo.io { markRead(contactId) } }.onSuccess { repo.refresh() }
         }
     }
-    /** The note about queued messages stands below them, if there are any. */
-    fun belowMessages() = if (window.messages.any { it.outgoing && it.status == MessageStatus.QUEUED }) 1 else 0
+    /** A note about our request, or about queued messages, stands below the messages. */
+    val noted = invite != null || list.any { it.outgoing && it.status == MessageStatus.QUEUED }
+    fun belowMessages() = if (noted) 1 else 0
     KeepPlace(window, listState, belowMessages())
     LoadOlderNearTop(window, listState)
     StopWhenGone(player, window)
@@ -327,10 +336,11 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             ) {
                 Icon(if (offline) Icons.Outlined.WifiOff else Icons.Outlined.Schedule, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                 Text(
-                    waitingLine(net, connected = !offline, c?.displayName ?: "your contact", queued),
+                    waitingLine(net, connected = !offline, c?.displayName ?: "your contact", queued, invite),
                     color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { repo.retryNow() }) {
+                // Trying again doesn't make them accept, nor their code good.
+                if (offline || invite == null || invite == InviteStatus.ON_ITS_WAY) TextButton(onClick = { repo.retryNow() }) {
                     Text("Retry", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -347,18 +357,25 @@ fun ConversationScreen(repo: MeshRepository, nav: NavHostController, contactId: 
             reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val invite = c?.invite
-            if (queued > 0 || invite != null) {
+            if (noted) {
+                // Nothing may say yet that they added us: then they may not have our code. Nor do they
+                // need it, unless the one we have from them let nobody in.
+                val theyHaveUs = c?.hasUs == true || window.hasOlder || list.showTheyAddedUs()
+                val name = c?.displayName ?: "your contact"
                 item(key = "queued-note") {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            invite?.note(c.displayName) ?: "Queued messages send by themselves once you and ${c?.displayName ?: "your contact"} have added each other and are both online, or sooner if they use a node.",
+                            invite?.note(name, tor)
+                                ?: "Queued messages send by themselves once you and $name ${if (theyHaveUs) "are" else "have added each other and are"} both online, or sooner if they use a node.",
                             fontSize = 12.sp, color = Mesh.Muted, textAlign = TextAlign.Center, lineHeight = 18.sp,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 8.dp),
                         )
-                        // Nothing says yet that they added us: they may not have our code. Nor do they
-                        // need it, unless the one we have from them let nobody in.
-                        val needed = if (invite == null) !window.hasOlder && !list.showTheyAddedUs() else invite == InviteStatus.REFUSED
+                        if (invite == InviteStatus.ON_ITS_WAY && tor == TorUse.OFF) {
+                            TextButton(onClick = { nav.navigate(Routes.SETTINGS) }) {
+                                Text("Open Settings", color = Mesh.TealDark, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        val needed = if (invite == null) !theyHaveUs else invite == InviteStatus.REFUSED
                         if (c?.status == ContactStatus.ACCEPTED && needed) {
                             TextButton(enabled = !sendingCode, onClick = {
                                 sendingCode = true
