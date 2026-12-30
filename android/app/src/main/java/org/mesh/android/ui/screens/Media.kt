@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import android.util.LruCache
@@ -199,6 +200,11 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onHold:
         TransferStatus.PENDING -> ({})
     }
     val thumb = rememberThumbnail(m.id, media.hasThumbnail)
+    val context = LocalContext.current
+    val plays = remember { mayPlay() }
+    val whole = if (state != TransferStatus.DONE || !media.shownWhole) null else rememberPicture(m.id, plays) {
+        (context.applicationContext as org.mesh.android.MeshApp).readyRepo()?.mediaBytes(m.id)?.let { decodePicture(it, SMALL_SIDE) }
+    }
 
     if (!media.isImage && !media.isVideo) {
         Row(
@@ -231,8 +237,11 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onHold:
             Modifier.width(240.dp).aspectRatio(ratio).clip(RoundedCornerShape(12.dp)).background(Mesh.Ink.copy(alpha = 0.08f)).tapOrHold(onHold, onClick = click),
             contentAlignment = Alignment.Center,
         ) {
-            if (thumb != null) {
-                Image(thumb, contentDescription = if (media.isVideo) "Video" else "Photo", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            val what = if (media.isVideo) "Video" else if (media.isGif) "GIF" else "Photo"
+            if (whole != null) {
+                Image(whole, contentDescription = what, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else if (thumb != null) {
+                Image(thumb, contentDescription = what, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
                 Icon(if (media.isVideo) Icons.Outlined.Movie else Icons.Outlined.Image, contentDescription = null, tint = Mesh.Muted, modifier = Modifier.size(40.dp))
             }
@@ -254,9 +263,15 @@ fun MediaContent(m: MessageItem, progress: TransferProgress?, fg: Color, onHold:
                     Icon(Icons.Filled.PlayArrow, contentDescription = "Play video", tint = Color.White, modifier = Modifier.size(32.dp))
                 }
             }
-            if (media.isVideo && media.durationMs > 0u) {
+            // Of a GIF, only while it stands still.
+            val label = when {
+                media.isVideo && media.durationMs > 0u -> durationLabel(media.durationMs.toLong())
+                media.isGif && (whole?.moves != true || !plays) -> "GIF"
+                else -> null
+            }
+            if (label != null) {
                 Text(
-                    durationLabel(media.durationMs.toLong()), color = Color.White, fontSize = 11.sp,
+                    label, color = Color.White, fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.BottomStart).padding(6.dp).clip(RoundedCornerShape(6.dp))
                         .background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 5.dp, vertical = 1.dp),
                 )
@@ -352,6 +367,7 @@ fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
 internal fun mediaCount(kinds: List<MediaKind>): String {
     val one = when (kinds.distinct().singleOrNull()) {
         MediaKind.IMAGE -> "photo"
+        MediaKind.GIF -> "GIF"
         MediaKind.VIDEO -> "video"
         MediaKind.FILE -> "file"
         null -> "item"
@@ -366,7 +382,7 @@ private fun rememberPreview(pending: PendingMedia): ImageBitmap? {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 when (pending.kind) {
-                    MediaKind.IMAGE -> MediaPrep.preview(context, pending.uri)
+                    MediaKind.IMAGE, MediaKind.GIF -> MediaPrep.preview(context, pending.uri)
                     MediaKind.VIDEO -> android.media.MediaMetadataRetriever().let { r ->
                         try {
                             r.setDataSource(context, pending.uri)
@@ -405,9 +421,18 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (seen.size == 1) {
-                    rememberPreview(seen.single())?.let {
-                        Image(it, contentDescription = "Preview", contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)))
+                    val one = seen.single()
+                    val still = rememberPreview(one)
+                    val moving = if (one.kind != MediaKind.GIF) null else rememberPicture(one.uri, remember { mayPlay() }) {
+                        MediaPrep.readSmall(context, one.uri)?.let { decodePicture(it, SMALL_SIDE) }
+                    }
+                    if (still != null) {
+                        // All of a sticker or GIF, but as much of a photo as fits.
+                        val small = one.kind == MediaKind.GIF || maxOf(still.width, still.height) <= SMALL_SIDE
+                        Image(
+                            moving ?: BitmapPainter(still), contentDescription = "Preview", contentScale = if (small) ContentScale.Fit else ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(12.dp)),
+                        )
                     }
                 } else if (seen.isNotEmpty()) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -429,6 +454,7 @@ fun SendMediaDialog(pending: List<PendingMedia>, name: String, onSend: (original
                     kinds.distinct().sorted().joinToString(" ") { kind ->
                         when (kind) {
                             MediaKind.IMAGE -> "Location and camera details are removed. Photos are resized to 2048 px, or 4096 px at original size."
+                            MediaKind.GIF -> "GIFs that move are sent as they are, without hidden details, up to 25 MB. Others are sent like a photo."
                             MediaKind.VIDEO -> "Videos are converted to 720p (up to 3 minutes, 50 MB)."
                             MediaKind.FILE -> "Files are sent as they are, with their name, up to 25 MB."
                         }
@@ -503,7 +529,7 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
                     Text(error ?: "Downloading…", color = Color.White, fontSize = 14.sp)
                 }
             }
-            media?.mime?.startsWith("image/") == true -> ZoomableImage(f)
+            media?.mime?.startsWith("image/") == true -> ZoomableImage(f, if (media.isGif) "GIF" else "Photo")
             media?.mime?.startsWith("video/") == true -> VideoPlayer(f, paused = locked)
             else -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Description, contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
@@ -542,19 +568,17 @@ fun MediaViewerScreen(repo: MeshRepository, nav: NavHostController, contactId: L
 }
 
 @Composable
-private fun ZoomableImage(file: File) {
-    val bitmap by androidx.compose.runtime.produceState<ImageBitmap?>(null, file) {
-        value = withContext(Dispatchers.IO) { runCatching { decodeUntrusted(VIEWER_MAX_SIDE) { BitmapFactory.decodeFile(file.absolutePath, it) }?.asImageBitmap() }.getOrNull() }
-    }
+private fun ZoomableImage(file: File, what: String) {
+    val picture = rememberPicture(file) { decodePicture(file, VIEWER_MAX_SIDE) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     val state = rememberTransformableState { zoom, pan, _ ->
         scale = (scale * zoom).coerceIn(1f, 6f)
         offset = if (scale == 1f) androidx.compose.ui.geometry.Offset.Zero else offset + pan
     }
-    bitmap?.let {
+    picture?.let {
         Image(
-            it, contentDescription = "Photo", contentScale = ContentScale.Fit,
+            it, contentDescription = what, contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize().transformable(state).graphicsLayer {
                 scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y
             },

@@ -555,6 +555,11 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             AttachButton(enabled = canSend && preparing == null && editing == null) { pending = it; error = null }
+            val picture = rememberKeyboardPictures(
+                refusal = noPicture(editing != null, preparing != null),
+                asking = { pending != null },
+                onError = { error = it },
+            ) { pending = it; error = null }
             MessageField(
                 if (g != null && !canSend) "" else if (editing != null) actions.editText else draft,
                 onChange = {
@@ -569,7 +574,7 @@ fun GroupConversationScreen(repo: MeshRepository, nav: NavHostController, groupI
                     GroupStatus.LEFT -> "You left this group"
                     else -> ""
                 },
-                focus, Modifier.weight(1f),
+                focus, picture, Modifier.weight(1f),
             )
             when {
                 editing != null -> RoundButton(Icons.Filled.Check, "Save", enabled = actions.canSave && canSend, onClick = actions::save)

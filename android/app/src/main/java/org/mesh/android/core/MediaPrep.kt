@@ -39,7 +39,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /** What the user picked. */
-enum class MediaKind { IMAGE, VIDEO, FILE }
+enum class MediaKind { IMAGE, GIF, VIDEO, FILE }
 
 /** A file ready for [org.mesh.ffi.MeshClient.sendMedia]; delete [file] once sent. */
 class PreparedMedia(
@@ -60,6 +60,8 @@ class MediaTooLargeException(msg: String) : Exception(msg)
  *
  * - Image: decode (EXIF rotation applied) → longest side 2048 px → WebP 80.
  *   Re-encoding from pixels drops EXIF and every other metadata block.
+ * - GIF or moving WebP: as is, or it would stand still, but without
+ *   metadata ([movingPicture]).
  * - Video: Media3 Transformer → H.264/AAC, 720p, about 1.5 Mbps.
  * - File: as is.
  *
@@ -85,6 +87,7 @@ object MediaPrep {
     private const val THUMB_SIDE = 160
     private const val THUMB_CAP = 8 * 1024
     private const val PREVIEW_SIDE = 1024
+    private const val PREVIEW_CAP = 8 * 1024 * 1024
     private const val PHOTO_SIDE = 384
     /** What the core takes (`MAX_PHOTO`). */
     private const val PHOTO_CAP = 32 * 1024
@@ -92,17 +95,17 @@ object MediaPrep {
     internal fun outDir(context: Context) = File(context.cacheDir, "outgoing").apply { mkdirs() }
 
     /** Guess the kind from the content type the picker reports. */
-    fun kindOf(context: Context, uri: Uri): MediaKind {
-        val type = context.contentResolver.getType(uri).orEmpty()
-        return when {
-            type.startsWith("image/") && type != "image/gif" -> MediaKind.IMAGE
-            type.startsWith("video/") -> MediaKind.VIDEO
-            else -> MediaKind.FILE
-        }
+    fun kindOf(context: Context, uri: Uri): MediaKind = kindOf(context.contentResolver.getType(uri).orEmpty())
+
+    fun kindOf(mime: String): MediaKind = when {
+        mime == "image/gif" -> MediaKind.GIF
+        mime.startsWith("image/") -> MediaKind.IMAGE
+        mime.startsWith("video/") -> MediaKind.VIDEO
+        else -> MediaKind.FILE
     }
 
     suspend fun prepare(context: Context, uri: Uri, kind: MediaKind, original: Boolean): PreparedMedia = when (kind) {
-        MediaKind.IMAGE -> withContext(Dispatchers.Default) { image(context, uri, original) }
+        MediaKind.IMAGE, MediaKind.GIF -> withContext(Dispatchers.Default) { moving(context, uri) ?: image(context, uri, original) }
         MediaKind.VIDEO -> video(context, uri, original)
         MediaKind.FILE -> withContext(Dispatchers.IO) { file(context, uri) }
     }
@@ -121,6 +124,26 @@ object MediaPrep {
             return PreparedMedia(out, "image/webp", bitmap.width, bitmap.height, 0, thumbnail(bitmap))
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    /** A picture that moves, or null if this one doesn't. */
+    private fun moving(context: Context, uri: Uri): PreparedMedia? {
+        val head = context.contentResolver.openInputStream(uri).use { it?.start(PICTURE_HEAD) }
+        if (head == null || !mayMove(head)) return null
+        val out = File(outDir(context), UUID.randomUUID().toString())
+        var ready = false
+        try {
+            copy(context, uri, out, "GIFs can be up to 25 MB.")
+            val bytes = out.readBytes()
+            val picture = movingPicture(bytes) ?: return null
+            val still = decodeImage(context, Uri.fromFile(out), THUMB_SIDE)
+            val thumb = try { thumbnail(still) } finally { still.recycle() }
+            out.outputStream().use { o -> picture.parts.forEach { o.write(bytes, it.first, it.last - it.first + 1) } }
+            ready = true
+            return PreparedMedia(out, picture.mime, picture.width, picture.height, 0, thumb)
+        } finally {
+            if (!ready) out.delete()
         }
     }
 
@@ -279,7 +302,14 @@ object MediaPrep {
         } ?: -1L
         if (size > FILE_CAP) throw MediaTooLargeException("Files can be up to 25 MB.")
         val out = File(outDir(context), UUID.randomUUID().toString())
-        cr.openInputStream(uri).use { input ->
+        copy(context, uri, out, "Files can be up to 25 MB.")
+        val mime = cr.getType(uri) ?: "application/octet-stream"
+        return PreparedMedia(out, mime, 0, 0, 0, ByteArray(0), fileName(context, uri))
+    }
+
+    /** Copy what [uri] points to, or say [tooLarge] once it is over [FILE_CAP]. */
+    private fun copy(context: Context, uri: Uri, out: File, tooLarge: String) {
+        context.contentResolver.openInputStream(uri).use { input ->
             requireNotNull(input) { "Can't read that file." }
             out.outputStream().use { o ->
                 val buf = ByteArray(64 * 1024)
@@ -290,14 +320,12 @@ object MediaPrep {
                     total += n
                     if (total > FILE_CAP) {
                         out.delete()
-                        throw MediaTooLargeException("Files can be up to 25 MB.")
+                        throw MediaTooLargeException(tooLarge)
                     }
                     o.write(buf, 0, n)
                 }
             }
         }
-        val mime = cr.getType(uri) ?: "application/octet-stream"
-        return PreparedMedia(out, mime, 0, 0, 0, ByteArray(0), fileName(context, uri))
     }
 
     /** What the picked file is called, if its app says so. */
@@ -310,11 +338,25 @@ object MediaPrep {
     /** Where the camera in Mesh puts a photo until it is prepared; nothing goes to the gallery. */
     fun cameraFile(context: Context) = File(outDir(context), "camera-${UUID.randomUUID()}.jpg")
 
-    /** Done with [uri]: if it is a [cameraFile], delete it. Anything else belongs to the user. */
+    /** The same for a picture from the keyboard. */
+    fun keyboardFile(context: Context) = File(outDir(context), "keyboard-${UUID.randomUUID()}")
+
+    /** Copy a picture from the keyboard into [out], and say what it is. */
+    fun copyPicture(context: Context, uri: Uri, out: File): MediaKind {
+        copy(context, uri, out, "Pictures can be up to 25 MB.")
+        return if (out.inputStream().use { mayMove(it.start(PICTURE_HEAD)) }) MediaKind.GIF else MediaKind.IMAGE
+    }
+
+    /** Done with [uri]: if it is a [cameraFile] or a [keyboardFile], delete it. Anything else belongs to the user. */
     fun discard(context: Context, uri: Uri) {
         val file = uri.takeIf { it.scheme == "file" }?.path?.let(::File) ?: return
-        if (file.parentFile == outDir(context) && file.name.startsWith("camera-")) file.delete()
+        val ours = file.name.startsWith("camera-") || file.name.startsWith("keyboard-")
+        if (file.parentFile == outDir(context) && ours) file.delete()
     }
+
+    /** A GIF the user picked, to see it move before sending. Null if it is large: then its first picture has to do. */
+    fun readSmall(context: Context, uri: Uri): ByteArray? =
+        context.contentResolver.openInputStream(uri).use { it?.start(PREVIEW_CAP + 1) }?.takeIf { it.size <= PREVIEW_CAP }
 
     /** A picture the user picked, small, to look at before sending. */
     fun preview(context: Context, uri: Uri): Bitmap = decodeImage(context, uri, PREVIEW_SIDE)

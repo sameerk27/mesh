@@ -14,6 +14,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -262,12 +263,7 @@ class MeshRepository(context: Context) : EventListener {
                 val media = item.message.media
                 if (media == null) text(item.message.text.orEmpty())
                 else scope.launch {
-                    val kind = when {
-                        media.mime.startsWith("image/") -> MediaKind.IMAGE
-                        media.mime.startsWith("video/") -> MediaKind.VIDEO
-                        else -> MediaKind.FILE
-                    }
-                    sendMediaTo(chats, kind, null, media.caption) { forwarded(item.message.id, media) }
+                    sendMediaTo(chats, MediaPrep.kindOf(media.mime), null, media.caption) { forwarded(item.message.id, media) }
                 }
             }
             is ToSend.Shared -> scope.launch {
@@ -579,6 +575,19 @@ class MeshRepository(context: Context) : EventListener {
         val file = mediaFile(app, id, ext).apply { parentFile?.mkdirs() }
         if (!file.exists()) client.exportMedia(id, file.absolutePath)
         file
+    }
+
+    /** A small picture, decrypted to show it in its chat. The file it takes to get there is gone when this returns. */
+    suspend fun mediaBytes(id: String): ByteArray = io {
+        // Not the viewer's, which may be open on the same picture.
+        val file = mediaFile(app, UUID.randomUUID().toString(), "tmp").apply { parentFile?.mkdirs() }
+        try {
+            // The core would finish it anyway, after we looked for the file to delete.
+            withContext(NonCancellable) { exportMedia(id, file.absolutePath) }
+            file.readBytes()
+        } finally {
+            file.delete()
+        }
     }
 
     /**
@@ -1035,6 +1044,7 @@ fun messagePreview(m: MessageItem): String {
     m.text?.let { return it }
     val mime = m.media?.mime.orEmpty()
     val kind = when {
+        mime == "image/gif" -> "GIF"
         mime.startsWith("image/") -> "Photo"
         mime.startsWith("video/") -> "Video"
         m.media?.isVoice == true -> "Voice message"
