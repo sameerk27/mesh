@@ -4,6 +4,14 @@ Mesh is an Android messenger without accounts and without a central server. Phon
 
 > **Mesh is experimental.** Nobody outside the project has reviewed its security, and it has had little use on real phones. Don't rely on it where a leaked or lost message could hurt someone.
 
+## What it looks like
+
+| Network | Staying reachable | Notifications and appearance |
+|---|---|---|
+| ![Network screen: online, and ready for contacts through Tor](docs/images/network.png) | ![Settings: Always connected and Use Tor when needed, both on](docs/images/staying-reachable.png) | ![Settings: hide message previews, and a light or dark look](docs/images/appearance.png) |
+
+Parts of three screens, from a test build on a phone.
+
 ## What it does
 
 - **No accounts.** You are a key pair made on your phone. There is no phone number, email address or sign-up.
@@ -31,7 +39,22 @@ The [threat model](docs/PROTOCOL.md#11-threat-model) lists who can learn what, a
 | Processors | CI builds and tests for 64-bit ARM (`arm64-v8a`) only |
 | Releases | None yet. You have to build the app yourself |
 
-## How a message travels
+## Architecture
+
+### How a message travels
+
+```mermaid
+flowchart LR
+    A["Alice's phone"]
+    B["Bob's phone"]
+    N["Mailbox on a node<br/>(optional)"]
+    T["Tor's relays"]
+    A -->|"1. directly"| B
+    A -->|"2. sealed mail"| N
+    N -->|"Bob collects it"| B
+    A -->|"3. to Bob's onion service"| T
+    T --> B
+```
 
 Mesh tries these in order:
 
@@ -39,6 +62,40 @@ Mesh tries these in order:
 2. **Into a mailbox** on a node, if the receiver uses one. This is optional, and no node is built in.
 3. **Through Tor**, to an onion service on the receiver's phone. Only accepted contacts get in. Anyone else who has your code can leave one contact request and nothing more.
 4. If none of that works, the message **waits** on the sender's phone, which tries again.
+
+### Inside the app
+
+The screens and Android's side of things are Kotlin. Everything that touches keys, messages or the network is one Rust core, which the desktop client uses too.
+
+```mermaid
+flowchart TB
+    subgraph kotlin["Android app (Kotlin)"]
+        ui["Screens<br/>Jetpack Compose"]
+        bg["In the background<br/>Always connected, wake-ups, notifications"]
+        repo["MeshRepository<br/>opens the core, holds what the screens show"]
+        ks["Android Keystore<br/>protects the database key"]
+    end
+    subgraph rust["Core (Rust)"]
+        ffi["mesh-ffi<br/>Kotlin bindings, made with UniFFI"]
+        core["mesh-core<br/>contacts, groups, sending and receiving"]
+        crypto["mesh-crypto<br/>identity and encryption (vodozemac)"]
+        store["mesh-store<br/>encrypted database (SQLCipher)"]
+        net["mesh-net<br/>libp2p and Tor (Arti)"]
+        node["mesh-node<br/>mailbox and relay"]
+    end
+    ui --> repo
+    bg --> repo
+    ks --> repo
+    repo --> ffi
+    ffi --> core
+    ffi -.->|"only if the phone helps its contacts"| node
+    core --> crypto
+    core --> store
+    core --> net
+    node --> net
+```
+
+`mesh-node` also runs by itself on a server, for people who want a node that is always on.
 
 One-to-one chats use Olm (the Double Ratchet) and groups use Megolm, both from [vodozemac](https://github.com/matrix-org/vodozemac). The connections use [libp2p](https://github.com/libp2p/rust-libp2p) and [Arti](https://gitlab.torproject.org/tpo/core/arti), the Tor Project's Rust implementation.
 
