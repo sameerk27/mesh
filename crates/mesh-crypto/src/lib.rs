@@ -58,6 +58,6 @@ pub use node_admin::{
 };
 pub use olm::{MessageType, OlmAccount, OlmSession, PreKeyInfo, prekey_info};
 pub use padding::{BUCKETS, MAX_PAYLOAD, pad_payload, unpad_payload};
-pub use request::open_request;
+pub use request::{open_request, request_in};
 pub use safety::safety_number;
 pub use seal::{SEAL_CONTEXT, open_envelope, seal_envelope};

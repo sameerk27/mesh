@@ -60,9 +60,12 @@ pub(crate) fn reachable(db: &Db<'_>, g: GroupRef, c: &ContactRow) -> Result<bool
         ContactState::Accepted => true,
         ContactState::Blocked => false,
         ContactState::Request | ContactState::GroupPeer => {
-            let card = match group_card(db, g, &c.identity_key)? {
-                Some(card) => card,
-                None => card_of(c)?, // no longer in the group
+            // The same cards as in `Inner::route`.
+            let last = db.group(g)?.map(|g| crate::groups::last_card(db, &g, &c.identity_key)).transpose()?.flatten();
+            let card = match last {
+                Some(signed) => ContactCard::decode(SignedGroupCard::decode(signed.as_slice())?.card.as_slice())?,
+                None if c.state == ContactState::GroupPeer => card_of(c)?,
+                None => return Ok(false),
             };
             !card.mailboxes.is_empty()
         }
@@ -303,7 +306,7 @@ impl MeshCore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -314,7 +317,7 @@ mod tests {
     use crate::transport::{Delivery, Offline};
 
     /// A phone without a node.
-    fn phone(name: &str, letter: &str) -> MeshCore {
+    pub(crate) fn phone(name: &str, letter: &str) -> MeshCore {
         let store = Store::open_in_memory(&[1; 32]).unwrap();
         let core = MeshCore::open(store, Arc::new(Offline), Config::default()).unwrap();
         core.create_identity(name).unwrap();
@@ -335,7 +338,7 @@ mod tests {
     }
 
     /// Hand over all that waits anywhere, until nothing does.
-    fn deliver(phones: &[&MeshCore]) {
+    pub(crate) fn deliver(phones: &[&MeshCore]) {
         let mut any = true;
         while any {
             any = false;
@@ -350,7 +353,7 @@ mod tests {
     }
 
     /// Alice's group with Bob and Carol, who have only her as a contact.
-    fn group() -> [MeshCore; 3] {
+    pub(crate) fn group() -> [MeshCore; 3] {
         let all = [phone("Alice", "a"), phone("Bob", "b"), phone("Carol", "c")];
         let [a, b, c] = &all;
         let mut ids = Vec::new();
@@ -524,6 +527,71 @@ mod tests {
             db.outbox_entry(seq).unwrap().unwrap()
         };
         assert!(a.inner.route(&head).is_none());
+    }
+
+    /// Whoever asks to be our contact chose the addresses in their card. Until
+    /// we accept them we connect to none of those: that would show them ours.
+    #[tokio::test]
+    async fn we_dont_go_where_a_request_says() {
+        const NODE: &str = "/dns4/node.example/udp/4001/quic-v1/p2p/12D3KooWExample";
+        let [a, b, c] = group();
+        let carol = c.identity_key().unwrap();
+        // Carol gets a mailbox, one inbox in it for the group and others for
+        // her contacts.
+        c.add_node(NODE).unwrap();
+        c.group_tx(|cx| cx.refresh_own_group_cards()).unwrap();
+        deliver(&[&a, &b, &c]);
+        let g = b.groups().unwrap()[0].id;
+        let row = |ik: &[u8; 32]| b.inner.lock().store.db().contact_by_identity(ik).unwrap().unwrap();
+        let of_group = group_card(&b.inner.lock().store.db(), g, &carol).unwrap().unwrap();
+        assert_eq!(of_group.mailboxes.len(), 1);
+        assert_eq!(row(&carol).state, ContactState::GroupPeer);
+
+        // She scans Bob's code, and so does Dave, whom he doesn't know.
+        let d = phone("Dave", "d");
+        d.add_node(NODE).unwrap();
+        for p in [&c, &d] {
+            let id = p.add_contact(&b.my_contact_card_qr().unwrap()).unwrap();
+            p.establish_session(id, None).unwrap();
+        }
+        deliver(&[&a, &b, &c, &d]);
+        for p in [&c, &d] {
+            let c = row(&p.identity_key().unwrap());
+            let card = card_of(&c).unwrap();
+            assert_eq!(c.state, ContactState::Request);
+            assert!(!card.locator_secret.is_empty() && !card.device_addrs.is_empty() && !card.mailboxes.is_empty());
+            let route = b.contact_route(c.id).unwrap();
+            assert_eq!((route.locator_secret, route.device_addrs, route.mailboxes), (None, vec![], vec![]));
+        }
+
+        // What goes to Carol for the group still does, and only to her inbox
+        // for it: also once she is no longer in it, as she has to hear that.
+        let head = |ik: &[u8; 32]| {
+            let c = row(ik);
+            let st = b.inner.lock();
+            let db = st.store.db();
+            let alice = db.contact_by_identity(&a.identity_key().unwrap()).unwrap().unwrap().id;
+            let seq = db.push_passed_on(alice, c.id, g, HOPS, &envelope(100), 1).unwrap();
+            db.outbox_entry(seq).unwrap().unwrap()
+        };
+        let head = head(&carol);
+        for there in [true, false] {
+            if !there {
+                a.remove_group_member(a.groups().unwrap()[0].id, &carol).unwrap();
+                deliver(&[&a, &b, &c, &d]);
+            }
+            assert_eq!(group_card(&b.inner.lock().store.db(), g, &carol).unwrap().is_some(), there);
+            let route = b.inner.route(&head).unwrap();
+            assert_eq!((route.locator_secret, route.device_addrs), (None, vec![]));
+            assert_eq!(route.mailboxes, of_group.mailboxes);
+        }
+
+        // Accepted, he goes to all of it.
+        let id = row(&carol).id;
+        b.accept_contact(id).unwrap();
+        let route = b.contact_route(id).unwrap();
+        assert!(route.locator_secret.is_some() && !route.device_addrs.is_empty());
+        assert!(!route.mailboxes.is_empty() && route.mailboxes != of_group.mailboxes);
     }
 
     /// Alice added Bob and Carol, and Carol somebody else.

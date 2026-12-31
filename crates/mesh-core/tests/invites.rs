@@ -464,6 +464,101 @@ async fn nobody_learns_whom_we_blocked_from_odd_requests() {
     alice.stop().await;
 }
 
+/// Nor does it help to send something through a mailbox first, and then to ask
+/// the letterbox.
+#[tokio::test]
+async fn nobody_learns_whom_we_blocked_by_mail() {
+    let net = FakeNet::new(76, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let mut answers = Vec::new();
+    for state in ["unknown", "a request", "accepted", "removed", "blocked"] {
+        let who = Stranger::new(state);
+        let me = who.ik.public();
+        let to = card_in(&alice.code());
+        if state != "unknown" {
+            assert_eq!(alice.core.receive_letter(&pass_in(&alice.code()), &who.request(&to)), LetterAnswer::Taken);
+            let id = *alice.requests().last().unwrap();
+            if state != "a request" {
+                alice.core.accept_contact(id).unwrap();
+            }
+            if state == "removed" {
+                alice.core.remove_contact(id).unwrap();
+            } else if state == "blocked" {
+                alice.core.block_contact(id).unwrap();
+            }
+        }
+        // Twice, and then a good one with the same pass.
+        let post = |letter: &[u8]| {
+            let pass = pass_in(&alice.code());
+            [letter, letter, &who.request(&to)].map(|l| alice.core.receive_letter(&pass, l))
+        };
+        let by_mail = |letter: &[u8]| {
+            let _ = alice.core.receive(letter);
+        };
+
+        // Junk in their name, which anybody can send.
+        let to_key: [u8; 32] = to.olm_curve25519.as_slice().try_into().unwrap();
+        let kinds = [mesh_crypto::MessageType::PreKey, mesh_crypto::MessageType::Normal, mesh_crypto::MessageType::Group];
+        let junk = kinds.map(|kind| {
+            let junk = seal_envelope(&to_key, &me, kind, &[3; 200]).unwrap().encode_to_vec();
+            by_mail(&junk);
+            post(&junk)
+        });
+        // A message of their own.
+        let text = who.seal(&to, &me, Body::Text(Text { body: "hi".into() }));
+        by_mail(&text);
+        let text = post(&text);
+
+        // Two requests for the same one-time key.
+        let (keys, _) = alice.core.one_time_keys_for_upload(1).unwrap();
+        let key = mesh_crypto::verify_one_time_key(&alice.ik, &keys[0]).unwrap();
+        let on_key = || {
+            let mut session = who.olm.create_outbound(&to.olm_curve25519, &key).unwrap();
+            seal_on(&mut session, &to, &me, Payload { body: Some(who.intro()), ..Default::default() })
+        };
+        let (first, second) = (on_key(), on_key());
+        by_mail(&first);
+        answers.push((state, junk, text, post(&second), post(&first)));
+    }
+    let (taken, no) = (LetterAnswer::Taken, LetterAnswer::No);
+    for (state, junk, text, second, first) in answers {
+        assert_eq!(junk, [[no; 3]; 3], "{state}");
+        assert_eq!(text, [no; 3], "{state}");
+        assert_eq!(second, [no; 3], "{state}: the key is used");
+        assert_eq!(first, [taken, taken, no], "{state}: that was the one");
+    }
+    alice.stop().await;
+}
+
+/// Bob writes to Alice while he is blocked. Once she unblocks him, his next
+/// message gets through, on the session he opened meanwhile.
+#[tokio::test]
+async fn an_unblocked_contact_gets_through() {
+    let net = FakeNet::new(77, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    let bob = Stranger::new("Bob");
+    let to = card_in(&alice.code());
+    assert_eq!(alice.core.receive_letter(&pass_in(&alice.code()), &bob.request(&to)), LetterAnswer::Taken);
+    let id = alice.requests()[0];
+    alice.core.accept_contact(id).unwrap();
+    alice.core.block_contact(id).unwrap();
+    let (keys, _) = alice.core.one_time_keys_for_upload(1).unwrap();
+    let key = mesh_crypto::verify_one_time_key(&alice.ik, &keys[0]).unwrap();
+    let mut session = bob.olm.create_outbound(&to.olm_curve25519, &key).unwrap();
+    let mut write = |n: u8, text: &str| {
+        let p = Payload { message_id: vec![n; 16], sent_at_ms: 1, body: Some(Body::Text(Text { body: text.into() })), ..Default::default() };
+        let (kind, ct) = session.encrypt(&pad_payload(p).unwrap()).unwrap();
+        let to: [u8; 32] = to.olm_curve25519.as_slice().try_into().unwrap();
+        seal_envelope(&to, &bob.ik.public(), kind, &ct).unwrap().encode_to_vec()
+    };
+    alice.core.receive(&write(2, "are you there?")).unwrap();
+    assert!(alice.texts(id).is_empty());
+    alice.core.unblock_contact(id).unwrap();
+    alice.core.receive(&write(3, "hello again")).unwrap();
+    assert_eq!(alice.texts(id), ["hello again"]);
+    alice.stop().await;
+}
+
 /// Alice accepts Bob while he is away. By then he has added her once more, and
 /// perhaps removed her before: he still learns that she has him.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

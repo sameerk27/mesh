@@ -232,7 +232,7 @@ message MailboxAuth {
 }
 
 message MailboxRequest {
-  MailboxAuth auth = 1;               // every op except Deposit
+  MailboxAuth auth = 1;               // about our own mailbox; without it, sent as a stranger (§7.2)
   oneof op {
     MbxRegister register = 10;
     MbxCreateInbox create_inbox = 11;

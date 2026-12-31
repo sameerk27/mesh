@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::behaviour::{Behaviour, BehaviourEvent};
 use crate::caller::{InboundCaps, is_onion};
+use crate::guest::{Errand, Guests};
 use crate::letterbox::{LetterAnswer, Pass};
 use crate::config::{NetConfig, Reachability, RelayGate};
 use crate::{NetError, Result};
@@ -100,7 +101,7 @@ pub struct Addresses {
     pub reachability: Reachability,
 }
 
-enum Outbound {
+pub(crate) enum Outbound {
     Msg(Envelope),
     Chunk(ChunkRequest),
     Mailbox(MailboxRequest),
@@ -108,7 +109,19 @@ enum Outbound {
     Admin(AdminRequest),
 }
 
-enum Inbound {
+impl Outbound {
+    /// Whether this asks something of somebody else's mailbox. What concerns
+    /// our own we sign with its key (§7.3, §7.4).
+    fn as_a_stranger(&self) -> bool {
+        match self {
+            Self::Mailbox(r) => r.auth.is_none(),
+            Self::Keys(r) => r.auth.is_none(),
+            Self::Msg(_) | Self::Chunk(_) | Self::Admin(_) => false,
+        }
+    }
+}
+
+pub(crate) enum Inbound {
     Msg(MsgAck),
     Chunk(ChunkResponse),
     Mailbox(MailboxResponse),
@@ -117,7 +130,7 @@ enum Inbound {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Kind {
+pub(crate) enum Kind {
     Msg,
     Chunk,
     Mailbox,
@@ -182,8 +195,8 @@ impl NetHandle {
 
     typed_request!(send_envelope, Envelope, Msg, MsgAck, "`/mesh/msg`: deliver one envelope.");
     typed_request!(fetch_chunk, ChunkRequest, Chunk, ChunkResponse, "`/mesh/chunk`: fetch one chunk.");
-    typed_request!(mailbox, MailboxRequest, Mailbox, MailboxResponse, "`/mesh/mailbox` request.");
-    typed_request!(keys, KeysRequest, Keys, KeysResponse, "`/mesh/keys` request.");
+    typed_request!(mailbox, MailboxRequest, Mailbox, MailboxResponse, "`/mesh/mailbox` request. Without `auth` the node doesn't learn that it is from us.");
+    typed_request!(keys, KeysRequest, Keys, KeysResponse, "`/mesh/keys` request. Without `auth` the node doesn't learn that it is from us.");
     typed_request!(admin, AdminRequest, Admin, AdminResponse, "`/mesh/admin` request (§7.6.5).");
 
     /// Open a connection to `peer` using exactly `addrs`, or, without any,
@@ -368,6 +381,7 @@ pub fn spawn(device_secret: &[u8; 32], config: NetConfig) -> Result<(NetHandle, 
         inbound: InboundCaps::new(&config.limits),
         onion: None,
         tor: tor.monitor,
+        guests: Guests::new(config.clone(), tor.guests),
         relay_listeners: HashSet::new(),
         reservations: HashMap::new(),
         reachability: Reachability::Unknown,
@@ -443,6 +457,7 @@ struct Driver {
     /// Our onion service's listener and address.
     onion: Option<(ListenerId, Multiaddr)>,
     tor: Option<crate::tor::Monitor>,
+    guests: Guests,
     relay_listeners: HashSet<ListenerId>,
     reservations: HashMap<PeerId, Multiaddr>,
     reachability: Reachability,
@@ -492,6 +507,16 @@ impl Driver {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
+            Command::Request { peer, mut addrs, req, reply } if req.as_a_stranger() => {
+                // The address in a contact's card may not work from here, as
+                // for the node on this phone or in this house.
+                for c in self.conns.get(&peer).into_iter().flat_map(|m| m.values()) {
+                    if !addrs.contains(&c.remote) {
+                        addrs.push(c.remote.clone());
+                    }
+                }
+                self.guests.send(peer, Errand { addrs, req, reply });
+            }
             Command::Request { peer, addrs, req, reply } => {
                 let b = self.swarm.behaviour_mut();
                 let (kind, id) = match req {
