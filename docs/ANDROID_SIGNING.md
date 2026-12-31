@@ -41,10 +41,19 @@ Once the secret is set, every later CI build is signed with the same key and ins
 Release builds need their own key, separate from this debug one and never in the repository or in CI logs. Make it once, and keep it and its password somewhere safe: without it, nobody who installed Mesh can update it.
 
 ```bash
-keytool -genkeypair -v -keystore mesh-release.jks -alias mesh -keyalg RSA -keysize 4096 -validity 10000
+keytool -genkeypair -v -keystore mesh-release.jks -alias mesh -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Mesh"
 ```
 
-`./gradlew assembleRelease` signs with it when these environment variables are set. Without the first one, release builds come out unsigned.
+The name in `-dname` is in every APK, for anyone to read, so it says only "Mesh".
+
+CI builds the release APK without a signature (artifact `mesh-release-unsigned`), and the key stays on its owner's computer. Sign it there; `apksigner` is in the Android SDK's `build-tools` and asks for the password:
+
+```bash
+apksigner sign --ks mesh-release.jks --ks-key-alias mesh --out mesh.apk app-release-unsigned.apk
+apksigner verify --print-certs mesh.apk
+```
+
+On that computer, `./gradlew assembleRelease` can also build and sign in one go, when these environment variables are set. Without the first one, release builds come out unsigned.
 
 | Variable | Value |
 |---|---|

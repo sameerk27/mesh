@@ -60,7 +60,10 @@ jobs:
           echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
       # One ABI keeps CI fast; release builds use all three (gradle.properties).
       # JVM unit tests (android/app/src/test): app logic without a device.
-      - run: ./gradlew assembleDebug testDebugUnitTest -PmeshAbis=arm64-v8a --no-daemon
+      # The release build is shrunk by R8, which can fail where debug builds
+      # don't. It comes out unsigned: the release key never leaves its owner's
+      # computer (docs/ANDROID_SIGNING.md).
+      - run: ./gradlew assembleDebug testDebugUnitTest assembleRelease -PmeshAbis=arm64-v8a --no-daemon
         working-directory: android
       - name: Library size
         run: ls -l android/app/build/rustJniLibs/*/libmesh_ffi.so android/app/build/outputs/apk/debug/*.apk
@@ -78,4 +81,13 @@ jobs:
         with:
           name: mesh-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 7
+      - name: Licences of what is inside the app
+        run: python3 scripts/third-party-licences.py android/app/build/outputs/apk/release/THIRD-PARTY-LICENCES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesh-release-unsigned
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/release/THIRD-PARTY-LICENCES.txt
           retention-days: 7
