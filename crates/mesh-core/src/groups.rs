@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use mesh_crypto::{
-    MAX_GROUP_NAME, MegolmInbound, MegolmOutbound, MessageType, commit_hash, group_id_of, new_group_id,
+    MAX_GROUP_NAME, MAX_PAYLOAD, MegolmInbound, MegolmOutbound, MessageType, commit_hash, group_id_of, new_group_id,
     open_envelope, pad_payload, seal_envelope, sign_commit, state_hash, unpad_payload, verify_commit,
     verify_group_card,
 };
@@ -65,8 +65,11 @@ const ROTATE_MS: u64 = 7 * DAY_MS;
 const SYNC_AGAIN_MS: u64 = 30_000;
 /// A same-epoch hash mismatch that outlives a sync this long is shown (§5.5.3).
 const SPLIT_GRACE_MS: u64 = 60_000;
-/// A `GroupSync` answer carries at most this many commits, else a snapshot.
+/// A `GroupSync` answer carries at most this many commits. If there are more,
+/// an admin adds a snapshot.
 const MAX_SYNC_COMMITS: usize = 32;
+/// And at most this many bytes, which leaves some room in the payload.
+const MAX_SYNC_BYTES: usize = MAX_PAYLOAD - 1024;
 /// Envelopes and payloads held for a roster (or contact) we don't have
 /// yet: kept on disk, at most this many per sender and overall, for as
 /// long as group messages wait for their key (§5.5.5).
@@ -140,6 +143,8 @@ pub(crate) struct GroupMemory {
     syncs: HashMap<(GroupRef, [u8; 32]), (u64, u64)>,
     /// A member whose `GroupRef` disagrees with ours: `(epoch, since)`.
     views: HashMap<(GroupRef, [u8; 32]), (u64, u64)>,
+    /// When we last said that this contact invites us to a group we are in.
+    again: HashMap<(GroupRef, [u8; 32]), u64>,
     /// Our changes that lost a fork, to commit again (§5.5.3).
     reissue: Vec<(GroupRef, Vec<GroupChange>)>,
     /// A roster changed since the held items were last tried.
@@ -158,6 +163,12 @@ fn key32(b: &[u8], what: &'static str) -> Result<[u8; 32]> {
 
 fn find<'s>(s: &'s GroupSnapshot, ik: &[u8]) -> Option<&'s GroupMember> {
     s.members.iter().find(|m| m.identity_key == ik)
+}
+
+/// Whether `m`, from another state of the group, is in `s` too, and was not
+/// out in between.
+fn still_in(s: &GroupSnapshot, m: &GroupMember) -> bool {
+    find(s, &m.identity_key).is_some_and(|now| now.joined_epoch == m.joined_epoch)
 }
 
 fn is_admin(s: &GroupSnapshot, ik: &[u8]) -> bool {
@@ -377,17 +388,22 @@ fn check_versions(cards: impl IntoIterator<Item = ContactCard>) -> Result<()> {
 /// Whether they are in the group, or were in one of the states we keep: who
 /// was just removed is still to hear about it.
 pub(crate) fn was_member(db: &Db<'_>, g: &GroupRow, ik: &[u8; 32]) -> Result<bool> {
-    if db.group_member(g.id, ik)?.is_some() {
-        return Ok(true);
+    Ok(last_card(db, g, ik)?.is_some())
+}
+
+/// Their group card, as signed, from the newest state we keep that has them.
+pub(crate) fn last_card(db: &Db<'_>, g: &GroupRow, ik: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+    if let Some(m) = db.group_member(g.id, ik)? {
+        return Ok(Some(m.card));
     }
     for epoch in (g.epoch.saturating_sub(KEEP_STATES)..=g.epoch).rev() {
         if let Some((_, snap)) = db.group_state_at(g.id, epoch)?
-            && find(&GroupSnapshot::decode(snap.as_slice())?, ik).is_some()
+            && let Some(card) = find(&GroupSnapshot::decode(snap.as_slice())?, ik).and_then(|m| m.card.as_ref())
         {
-            return Ok(true);
+            return Ok(Some(card.encode_to_vec()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn member_cards(s: &GroupSnapshot) -> Result<Vec<ContactCard>> {
@@ -571,6 +587,38 @@ impl<'a, 'c> Cx<'a, 'c> {
         Ok(())
     }
 
+    /// The same for a snapshot: what changed, as we don't know who did it.
+    fn lines_between(&mut self, g: GroupRef, prev: &GroupSnapshot, next: &GroupSnapshot) -> Result<()> {
+        let me = self.my_ik();
+        let (is, was) = (|ik: &[u8]| if ik == me { "are" } else { "is" }, |ik: &[u8]| if ik == me { "were" } else { "was" });
+        let mut lines = Vec::new();
+        for m in prev.members.iter().filter(|m| find(next, &m.identity_key).is_none()) {
+            let ik = &m.identity_key;
+            lines.push(format!("{} {} no longer in the group", self.who(prev, next, ik, true), is(ik)));
+        }
+        for m in &next.members {
+            let ik = &m.identity_key;
+            let who = self.who(prev, next, ik, true);
+            match find(prev, ik) {
+                None => lines.push(format!("{who} {} added", was(ik))),
+                Some(before) if before.role != m.role => {
+                    lines.push(format!("{who} {} now {}", is(ik), if m.role == ADMIN { "an admin" } else { "a member" }));
+                }
+                Some(_) => {}
+            }
+        }
+        if prev.name != next.name {
+            lines.push(format!("The group is now called \u{201c}{}\u{201d}", next.name));
+        }
+        if prev.avatar != next.avatar {
+            lines.push("The group picture changed".into());
+        }
+        for text in lines {
+            self.line(g, text)?;
+        }
+        Ok(())
+    }
+
     // ───────────── commits ─────────────
 
     /// Commit `changes` as the next epoch, apply it here and fan it out to
@@ -729,6 +777,7 @@ impl<'a, 'c> Cx<'a, 'c> {
     /// is never undone (§5.5.3).
     fn rollback(&mut self, g: &GroupRow, parent: &GroupSnapshot) -> Result<()> {
         let me = self.my_ik();
+        let (_, losing) = self.current(g.id)?;
         let mut mine = Vec::new();
         for e in parent.epoch + 1..=g.epoch {
             if let Some((_, body)) = self.db.applied_commit_at(g.id, e)? {
@@ -740,6 +789,13 @@ impl<'a, 'c> Cx<'a, 'c> {
         }
         self.db.unapply_commits_above(g.id, parent.epoch)?;
         self.install(g.id, parent, true)?;
+        // Whoever only the losing branch added has our key: the next message
+        // goes under a new one. What waits for them stays, though. They were
+        // in the group when we wrote it, and mostly that change is made again
+        // right after this, so that they are back.
+        if losing.members.iter().any(|m| !still_in(parent, m)) {
+            self.db.mark_megolm_rotate(g.id)?;
+        }
         match (find(parent, &me).is_some(), g.state) {
             (true, GroupState::Left | GroupState::Removed | GroupState::Joining) => {
                 self.db.set_group_state(g.id, GroupState::Joined)?
@@ -826,21 +882,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             }
         }
         self.db.trim_group_commits(g.id, next.epoch.saturating_sub(KEEP_COMMITS - 1), next.epoch)?;
-        for m in &prev.members {
-            if m.identity_key == me || find(next, &m.identity_key).is_some() {
-                continue;
-            }
-            // §5.5.4 step 7: stop sending to them, forget their sessions,
-            // and rotate ours before the next send.
-            let ik = key32(&m.identity_key, "identity_key")?;
-            if let Some(gone) = self.db.contact_by_identity(&ik)? {
-                // Nor do they pass anything on in this group.
-                self.db.outbox_drop_forwards(gone.id, Some(g.id))?;
-                self.db.outbox_clear_group_member(g.id, gone.id)?;
-            }
-            self.db.delete_megolm_inbound_from(g.id, &ik)?;
-            self.db.mark_megolm_rotate(g.id)?;
-        }
+        self.roster_moved(g.id, prev, next)?;
         match (find(prev, &me), find(next, &me)) {
             (None, Some(_)) => self.db.set_group_state(g.id, GroupState::Joined)?,
             (Some(_), None) => {
@@ -856,12 +898,43 @@ impl<'a, 'c> Cx<'a, 'c> {
                     }
                 }
             }
-            // Our own card changed: rotate (§5.5.5).
-            (Some(a), Some(b)) if a.card != b.card => self.db.mark_megolm_rotate(g.id)?,
             _ => {}
         }
         self.lines(g.id, prev, next, c)?;
         self.changed(g.id);
+        Ok(())
+    }
+
+    /// What a new roster means for our keys and queues, whether it came by a
+    /// commit or in a snapshot.
+    fn roster_moved(&mut self, g: GroupRef, prev: &GroupSnapshot, next: &GroupSnapshot) -> Result<()> {
+        let me = self.my_ik();
+        for m in &prev.members {
+            let now = find(next, &m.identity_key);
+            if m.identity_key == me {
+                // Our own card changed: rotate (§5.5.5).
+                if now.is_some_and(|now| now.card != m.card) {
+                    self.db.mark_megolm_rotate(g)?;
+                }
+                continue;
+            }
+            if still_in(next, m) {
+                continue;
+            }
+            // §5.5.4 step 7: rotate our session before the next send, stop
+            // sending to them, and forget their sessions.
+            self.db.mark_megolm_rotate(g)?;
+            if now.is_some() {
+                continue; // out and in again, all in one snapshot
+            }
+            let ik = key32(&m.identity_key, "identity_key")?;
+            if let Some(gone) = self.db.contact_by_identity(&ik)? {
+                // Nor do they pass anything on in this group.
+                self.db.outbox_drop_forwards(gone.id, Some(g))?;
+                self.db.outbox_clear_group_member(g, gone.id)?;
+            }
+            self.db.delete_megolm_inbound_from(g, &ik)?;
+        }
         Ok(())
     }
 
@@ -982,7 +1055,7 @@ impl<'a, 'c> Cx<'a, 'c> {
                 invited_by: Some(c.id),
                 created_at: self.now / 1000,
             })?,
-            Some(g) if g.state == GroupState::Joined => return Ok(()),
+            Some(g) if g.state == GroupState::Joined => return self.invited_though_in(&g, c, &s),
             Some(g) if g.state == GroupState::Joining => return self.join_again(&g, c, &s, inv.adders),
             Some(g) => {
                 // Invited again after leaving or declining: history stays.
@@ -998,6 +1071,25 @@ impl<'a, 'c> Cx<'a, 'c> {
         self.learn_adders(g, &s, inv.adders)?;
         self.db.trim_group_states(g, s.epoch, s.epoch)?;
         self.events.push(Event::GroupInvite { group: g, name: s.name, invited_by: c.id });
+        Ok(())
+    }
+
+    /// Invited to a group that we are in, as far as we know. Perhaps we were
+    /// taken out of it and can't catch up any more (§5.5.3). But anybody can
+    /// write such an invite, so it changes nothing: we tell the user.
+    fn invited_though_in(&mut self, g: &GroupRow, c: &ContactRow, s: &GroupSnapshot) -> Result<()> {
+        let key = (g.id, c.identity_key);
+        if s.epoch <= g.epoch || self.mem.again.get(&key).is_some_and(|&at| self.now.saturating_sub(at) < DAY_MS) {
+            return Ok(());
+        }
+        self.mem.again.insert(key, self.now);
+        let text = format!(
+            "{} says you are no longer in this group, and invites you again. If nothing new arrives here, \
+             leave the group and ask them for another invite",
+            c.display_name
+        );
+        self.line(g.id, text)?;
+        self.changed(g.id);
         Ok(())
     }
 
@@ -1134,20 +1226,34 @@ impl<'a, 'c> Cx<'a, 'c> {
                 .collect::<Result<Vec<_>>>()?;
             let whole = commits.len() as u64 == g.epoch - s.have_epoch
                 && commits.first().is_none_or(|x| x.epoch == s.have_epoch + 1);
-            let answer = if whole && commits.len() <= MAX_SYNC_COMMITS {
-                if commits.is_empty() {
-                    return Ok(());
+            // With its tag and length.
+            let size = |x: &GroupCommit| x.encoded_len() + 8;
+            let mut answer = GroupSync { group_id: s.group_id, have_epoch: s.have_epoch, ..Default::default() };
+            let all = whole && commits.len() <= MAX_SYNC_COMMITS && commits.iter().map(size).sum::<usize>() < MAX_SYNC_BYTES;
+            // Nobody takes a snapshot from a member who is no admin.
+            if !all && is_admin(&cur, &self.my_ik()) {
+                answer.adders = self.adders(g.id, &cur)?;
+                answer.snapshot = Some(cur);
+            }
+            if whole {
+                // These prove themselves. They may be what makes us an admin
+                // for them, which the snapshot needs.
+                let mut room = MAX_SYNC_BYTES.saturating_sub(answer.encoded_len());
+                for x in commits.into_iter().take(MAX_SYNC_COMMITS) {
+                    let Some(left) = room.checked_sub(size(&x)) else { break };
+                    room = left;
+                    answer.commits.push(x);
                 }
-                GroupSync { group_id: s.group_id, have_epoch: s.have_epoch, commits, ..Default::default() }
-            } else {
-                let adders = self.adders(g.id, &cur)?;
-                GroupSync { group_id: s.group_id, have_epoch: s.have_epoch, commits: Vec::new(), snapshot: Some(cur), adders }
-            };
+            }
+            if answer.commits.is_empty() && answer.snapshot.is_none() {
+                return Ok(());
+            }
             return self.send(c, Some(g.id), Body::GroupSync(answer));
         }
         if !matches!(g.state, GroupState::Joined | GroupState::Joining) {
             return Ok(());
         }
+        let (full, theirs) = (s.commits.len() >= MAX_SYNC_COMMITS, s.snapshot.as_ref().map(|x| x.epoch));
         let mut commits = s.commits;
         commits.sort_by_key(|x| x.epoch);
         for cm in commits {
@@ -1158,18 +1264,32 @@ impl<'a, 'c> Cx<'a, 'c> {
         if let Some(snap) = s.snapshot {
             self.on_snapshot(g.id, c, snap, s.adders)?;
         }
+        // There is more than fitted in. Only if this brought us further, so
+        // that it comes to an end.
+        let now = self.group(g.id)?;
+        if now.epoch > g.epoch && theirs.map_or(full, |epoch| epoch > now.epoch) {
+            self.request_sync(&now, c, now.epoch)?;
+        }
         Ok(())
     }
 
     /// A snapshot in a `GroupSync` answer, when we were too far behind for
-    /// commits. Taken only from someone who is an admin in it.
+    /// all the commits. It proves nothing by itself: anybody can write one
+    /// that makes them an admin. So it is taken only from an admin of the
+    /// group as we know it, who could change all of that anyway, and still is
+    /// one.
     fn on_snapshot(&mut self, g: GroupRef, from: &ContactRow, s: GroupSnapshot, adders: Vec<GroupAdder>) -> Result<()> {
         verify_snapshot(&s)?;
-        let (row, _) = self.current(g)?;
-        if s.group_id != row.group_id || s.epoch <= row.epoch || !is_admin(&s, &from.identity_key) {
+        let (row, prev) = self.current(g)?;
+        if s.group_id != row.group_id || s.epoch <= row.epoch {
+            return Ok(());
+        }
+        if !is_admin(&prev, &from.identity_key) || !is_admin(&s, &from.identity_key) {
+            tracing::info!(group = g, "ignoring a snapshot from somebody who is no admin here");
             return Ok(());
         }
         self.install(g, &s, true)?;
+        self.roster_moved(g, &prev, &s)?;
         self.learn_adders(g, &s, adders)?;
         let me = self.my_ik();
         match (find(&s, &me).is_some(), row.state) {
@@ -1181,6 +1301,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             }
             _ => {}
         }
+        self.lines_between(g, &prev, &s)?;
         self.advance(g)?;
         self.changed(g);
         Ok(())
@@ -2180,5 +2301,252 @@ mod tests {
         s = apply_changes(&s, &a.public(), 1, &adds[..MAX_GROUP_MEMBERS - 1]).unwrap();
         assert_eq!(s.members.len(), MAX_GROUP_MEMBERS);
         verify_snapshot(&s).unwrap();
+    }
+
+    use crate::pass_on::tests::{deliver, group, phone};
+
+    type Key = [u8; 32];
+
+    /// The only group on this phone, as it is there.
+    fn at(p: &MeshCore) -> (GroupRow, GroupSnapshot) {
+        p.group_tx(|cx| cx.current(cx.db.groups()?.remove(0).id)).unwrap()
+    }
+
+    fn state_at(p: &MeshCore, epoch: u64) -> GroupSnapshot {
+        let g = at(p).0.id;
+        let (_, snap) = p.inner.lock().store.db().group_state_at(g, epoch).unwrap().unwrap();
+        GroupSnapshot::decode(snap.as_slice()).unwrap()
+    }
+
+    /// `from` hands `to` a snapshot, whether or not that one asked.
+    fn hand(from: Key, to: &MeshCore, s: GroupSnapshot) {
+        let sync = GroupSync { group_id: s.group_id.clone(), snapshot: Some(s), ..Default::default() };
+        to.group_tx(|cx| {
+            let c = cx.db.contact_by_identity(&from)?.unwrap();
+            cx.on_sync(&c, sync)
+        })
+        .unwrap();
+    }
+
+    /// `s` some epochs on, with `ik` as an admin and without `gone`.
+    fn forged(mut s: GroupSnapshot, ik: Key, gone: &[Key]) -> GroupSnapshot {
+        s.members.retain(|m| !gone.iter().any(|g| m.identity_key == g));
+        s.members.iter_mut().find(|m| m.identity_key == ik).unwrap().role = ADMIN;
+        s.epoch += 5;
+        s.state_hash = state_hash(&s).to_vec();
+        verify_snapshot(&s).unwrap();
+        s
+    }
+
+    fn notes(p: &MeshCore) -> Vec<String> {
+        let all = p.group_messages(at(p).0.id).unwrap().into_iter();
+        all.filter_map(|m| if let crate::MessageBody::System(t) = m.body { Some(t) } else { None }).collect()
+    }
+
+    /// A member with an app of their own making says that they are an admin,
+    /// and that Alice, who is, isn't there any more.
+    #[tokio::test]
+    async fn no_member_makes_themselves_an_admin() {
+        let [a, b, c] = group();
+        let [alice, _, carol] = [&a, &b, &c].map(|p| p.identity_key().unwrap());
+        for (victim, gone) in [(&b, vec![alice]), (&b, vec![]), (&a, vec![]), (&a, vec![alice])] {
+            let before = (at(victim), notes(victim));
+            hand(carol, victim, forged(at(&c).1, carol, &gone));
+            assert_eq!((at(victim), notes(victim)), before);
+        }
+    }
+
+    /// Nor does somebody come back who was removed.
+    #[tokio::test]
+    async fn nobody_brings_themselves_back() {
+        let [a, b, c] = group();
+        let carol = c.identity_key().unwrap();
+        let was = at(&c).1;
+        a.remove_group_member(at(&a).0.id, &carol).unwrap();
+        deliver(&[&a, &b, &c]);
+        assert_eq!(at(&c).0.state, GroupState::Removed);
+        let before = at(&b);
+        assert!(find(&before.1, &carol).is_none());
+        hand(carol, &b, forged(was, carol, &[]));
+        assert_eq!(at(&b), before);
+    }
+
+    /// Bob was away while Alice changed the group, and gets the outcome from
+    /// her in one piece. That means the same for his keys and what he has
+    /// queued as each change would have, and he sees what is new.
+    #[tokio::test]
+    async fn a_snapshot_counts_like_its_commits() {
+        let [a, b, c] = group();
+        let [alice, bob, carol] = [&a, &b, &c].map(|p| p.identity_key().unwrap());
+        let (at_a, at_b) = (at(&a).0.id, at(&b).0.id);
+        for p in [&b, &c] {
+            p.send_group_text(at(p).0.id, "hi", None).unwrap();
+        }
+        deliver(&[&a, &b, &c]);
+        let session = || b.inner.lock().store.db().megolm_outbound(at_b).unwrap().unwrap();
+        let for_carol = || {
+            let id = b.inner.lock().store.db().contact_by_identity(&carol).unwrap().unwrap().id;
+            // Clearing it again says how much there was.
+            b.inner.lock().store.db().outbox_clear_group_member(at_b, id).unwrap()
+        };
+        let old = session();
+        assert!(!old.rotate);
+
+        // Alice removes her, and Bob doesn't hear of it.
+        a.remove_group_member(at_a, &carol).unwrap();
+        a.rename_group(at_a, "h").unwrap();
+        a.set_group_role(at_a, &bob, GroupRole::Admin).unwrap();
+        b.send_group_text(at_b, "to Carol too", None).unwrap();
+        let seen = notes(&b).len();
+        hand(alice, &b, at(&a).1);
+        assert_eq!(at(&b).1, at(&a).1);
+        assert_eq!(for_carol(), 0, "nothing goes to her any more");
+        assert!(session().rotate);
+        // They have the same time, so any order will do.
+        let mut new = notes(&b).split_off(seen);
+        new.sort();
+        assert_eq!(
+            new,
+            ["Carol is no longer in the group", "The group is now called \u{201c}h\u{201d}", "You are now an admin"]
+        );
+        b.send_group_text(at_b, "without Carol", None).unwrap();
+        assert_ne!(session().session_id, old.session_id, "a key that she doesn't have");
+        assert_eq!(for_carol(), 0);
+
+        // And Bob himself, out of the group in one step.
+        a.remove_group_member(at_a, &bob).unwrap();
+        hand(alice, &b, at(&a).1);
+        assert_eq!(at(&b).0.state, GroupState::Removed);
+        assert!(notes(&b).contains(&"You are no longer in the group".into()));
+        assert!(b.inner.lock().store.db().megolm_outbound(at_b).unwrap().is_none());
+    }
+
+    /// Put `p` back to `s`, as from a backup, with nothing from after it.
+    fn put_back(p: &MeshCore, s: &GroupSnapshot) {
+        let g = at(p).0;
+        p.group_tx(|cx| {
+            cx.rollback(&g, s)?;
+            cx.mem.reissue.clear();
+            Ok(cx.db.trim_group_commits(g.id, g.epoch + 1, g.epoch)?)
+        })
+        .unwrap();
+        assert_eq!(at(p).1, *s);
+    }
+
+    /// Alice, the only admin, made Bob one too. Her phone then breaks, and her
+    /// backup is from before that and more than one answer holds. She is still
+    /// an admin, so she gets there: the commits tell her that Bob is one.
+    #[tokio::test]
+    async fn an_old_backup_catches_up() {
+        for before in [0, 40] {
+            let [a, b, c] = group();
+            let (at_a, at_b) = (at(&a).0.id, at(&b).0.id);
+            let old = at(&a).1;
+            for n in 0..before {
+                a.rename_group(at_a, &format!("a{n}")).unwrap();
+            }
+            a.set_group_role(at_a, &b.identity_key().unwrap(), GroupRole::Admin).unwrap();
+            deliver(&[&a, &b, &c]);
+            for n in before..50 {
+                b.rename_group(at_b, &format!("b{n}")).unwrap();
+            }
+            deliver(&[&a, &b, &c]);
+            assert_eq!(at(&b).1.epoch - old.epoch, 51);
+
+            put_back(&a, &old);
+            a.group_tx(|cx| cx.ask_for_missed()).unwrap();
+            deliver(&[&a, &b, &c]);
+            assert_eq!(at(&a).1, at(&b).1, "{before} changes before Bob was an admin");
+        }
+    }
+
+    /// Bob is told of a group he thinks he is in that he isn't any more. That
+    /// may be true, or not: so it changes nothing, but he hears of it, once.
+    /// If he leaves, he can be invited again.
+    #[tokio::test]
+    async fn an_invite_to_a_group_we_are_in() {
+        let [a, b, _c] = group();
+        let (alice, bob) = (a.identity_key().unwrap(), b.identity_key().unwrap());
+        let at_b = at(&b).0.id;
+        let invite = |s: GroupSnapshot| {
+            b.group_tx(|cx| {
+                let from = cx.db.contact_by_identity(&alice)?.unwrap();
+                cx.on_invite(&from, GroupInvite { state: Some(s), ..Default::default() })
+            })
+            .unwrap();
+        };
+        let told = || notes(&b).iter().filter(|t| t.starts_with("Alice says you are no longer in this group")).count();
+        let before = at(&b);
+        a.remove_group_member(at(&a).0.id, &bob).unwrap();
+        for _ in 0..3 {
+            invite(at(&a).1);
+            assert_eq!((at(&b), told()), (before.clone(), 1));
+        }
+        b.leave_group(at_b).unwrap();
+        invite(at(&a).1);
+        assert_eq!((at(&b).0.state, told()), (GroupState::Invited, 1));
+    }
+
+    /// Dave has just been added when Bob, who hadn't heard of it, changes the
+    /// group, and that counts. Alice adds Dave again by herself. What Carol
+    /// wrote to him in between still gets there.
+    #[tokio::test]
+    async fn a_lost_change_loses_no_messages() {
+        let ([a, b, c], d) = (group(), phone("Dave", "d"));
+        let (at_a, at_b) = (at(&a).0.id, at(&b).0.id);
+        a.set_group_role(at_a, &b.identity_key().unwrap(), GroupRole::Admin).unwrap();
+        deliver(&[&a, &b, &c]);
+        let before = at(&b).1;
+
+        d.add_contact(&a.my_contact_card_qr().unwrap()).unwrap();
+        let dave = a.add_contact(&d.my_contact_card_qr().unwrap()).unwrap();
+        a.invite_to_group(at_a, &[dave]).unwrap();
+        deliver(&[&a, &b, &c, &d]);
+        d.accept_group_invite(at(&d).0.id).unwrap();
+        deliver(&[&a, &b, &c, &d]);
+        assert!([&a, &b, &c, &d].iter().all(|p| at(p).1.members.len() == 4));
+        c.send_group_text(at(&c).0.id, "hi Dave", None).unwrap();
+
+        // The change with the smaller hash counts (§5.5.3).
+        let first = |p: &MeshCore| p.inner.lock().store.db().applied_commit_at(at_b, before.epoch + 1).unwrap().unwrap().0;
+        let added = first(&b);
+        for n in 0.. {
+            put_back(&b, &before);
+            b.rename_group(at_b, &format!("g{n}")).unwrap();
+            if first(&b) < added {
+                break;
+            }
+        }
+        // Carol hears of all that before her message leaves.
+        deliver(&[&b, &a, &c, &d]);
+        let now = at(&a).1;
+        assert!(now.members.len() == 4 && now.name.starts_with('g') && now.epoch == before.epoch + 2);
+        assert!([&b, &c, &d].iter().all(|p| at(p).1 == now));
+        let got = d.group_messages(at(&d).0.id).unwrap();
+        assert!(got.iter().any(|m| m.body == crate::MessageBody::Text("hi Dave".into())), "{got:?}");
+    }
+
+    /// Two admins changed the group at once, and the change that added Carol
+    /// lost. She was in it for a moment, and has a key from then.
+    #[tokio::test]
+    async fn who_a_lost_change_added_gets_nothing_new() {
+        let [a, _b, c] = group();
+        let carol = c.identity_key().unwrap();
+        let g = at(&a).0;
+        a.send_group_text(g.id, "hi", None).unwrap();
+        let rotate = || a.inner.lock().store.db().megolm_outbound(g.id).unwrap().unwrap().rotate;
+        assert!(!rotate());
+        let before = state_at(&a, g.epoch - 1);
+        assert!(find(&before, &carol).is_none(), "she came last");
+        a.group_tx(|cx| cx.rollback(&g, &before)).unwrap();
+        assert!(rotate());
+        let for_carol = || {
+            let id = a.inner.lock().store.db().contact_by_identity(&carol).unwrap().unwrap().id;
+            a.inner.lock().store.db().outbox_clear_group_member(g.id, id).unwrap()
+        };
+        assert!(for_carol() > 0, "what was for her stays");
+        a.send_group_text(g.id, "without her", None).unwrap();
+        assert!(!rotate(), "under a new key");
+        assert_eq!(for_carol(), 0);
     }
 }

@@ -52,6 +52,21 @@ pub struct Behaviour {
     pub admin: AdminBehaviour,
 }
 
+/// What [`crate::guest`] needs to ask something of a node, and no more.
+#[derive(NetworkBehaviour)]
+pub struct GuestBehaviour {
+    pub relay_client: relay::client::Behaviour,
+    pub mailbox: MailboxBehaviour,
+    pub keys: KeysBehaviour,
+}
+
+impl GuestBehaviour {
+    pub(crate) fn new(relay_client: relay::client::Behaviour, cfg: &NetConfig) -> Self {
+        use request_response::ProtocolSupport::Outbound;
+        Self { relay_client, mailbox: rr(protocols::MAILBOX, Outbound, cfg), keys: rr(protocols::KEYS, Outbound, cfg) }
+    }
+}
+
 fn rr<C: request_response::Codec<Protocol = StreamProtocol> + Default + Clone + Send + 'static>(
     name: &'static str,
     support: request_response::ProtocolSupport,

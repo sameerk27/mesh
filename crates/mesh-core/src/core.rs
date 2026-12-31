@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::{
     DeviceKey, IdentityKey, MAX_DISPLAY_NAME, MailboxKey, MessageType, OlmAccount, OlmSession, decode_text,
-    encode_qr, new_invite_pass, open_envelope, open_request, pad_payload, pass_id, prekey_info, safety_number, seal_envelope, sign_card, sign_group_card,
+    encode_qr, new_invite_pass, open_envelope, open_request, pad_payload, pass_id, prekey_info, request_in, safety_number, seal_envelope, sign_card, sign_group_card,
     sign_key_update, sign_admin_request, sign_friend_proof, sign_locator, sign_one_time_key, unpad_payload,
     verify_card,
 };
@@ -556,8 +556,19 @@ fn locator_secret_of(card: &ContactCard) -> Result<Option<[u8; 32]>> {
     Ok(Some(card.locator_secret.as_slice().try_into().map_err(|_| CoreError::Rejected("card locator_secret"))?))
 }
 
+/// The route from the card stored with them. Until we accepted them there is
+/// next to nothing on it: whoever asks to be a contact chose the addresses in
+/// their card, and connecting there would show them ours.
 pub(crate) fn route_of(c: &ContactRow) -> Result<Route> {
-    let card = card_of(c)?;
+    let mut card = card_of(c)?;
+    if c.state != ContactState::Accepted {
+        card.locator_secret.clear();
+        card.device_addrs.clear();
+        // A group peer's is a group card (§5.5.7).
+        if c.state != ContactState::GroupPeer {
+            card.mailboxes.clear();
+        }
+    }
     Ok(Route {
         identity_key: c.identity_key,
         device_key: card.device_key.as_slice().try_into().map_err(|_| CoreError::Rejected("card device_key"))?,
@@ -644,9 +655,9 @@ impl Inner {
     }
 
     /// How to send one outbox entry. Group traffic goes to the member's inbox
-    /// for that group (§5.5.7); a group peer no longer in that group (just
-    /// removed, so it still gets the commit) is reached through any group we
-    /// share, or the group card stored with them. `None` for somebody we
+    /// for that group (§5.5.7); who isn't our contact and no longer in that
+    /// group (just removed, so they still get the commit) is reached through
+    /// any group we share, or the last group card we have. `None` for somebody we
     /// blocked: there is only what others ask us to pass on, and that takes
     /// another way ([`crate::pass_on`]).
     pub(crate) fn route(&self, head: &OutboxRow) -> Option<Route> {
@@ -662,13 +673,20 @@ impl Inner {
         {
             return Some(r);
         }
-        if c.state == ContactState::GroupPeer {
+        if c.state != ContactState::Accepted {
             for g in db.groups_with_member(&c.identity_key).ok()? {
                 if let Ok(Some(m)) = db.group_member(g, &c.identity_key)
                     && let Ok(r) = group_route(&c, &m.card)
                 {
                     return Some(r);
                 }
+            }
+            if let Some(g) = head.group
+                && let Ok(Some(g)) = db.group(g)
+                && let Ok(Some(card)) = crate::groups::last_card(&db, &g, &c.identity_key)
+                && let Ok(r) = group_route(&c, &card)
+            {
+                return Some(r);
             }
         }
         let mut route = route_of(&c).ok()?;
@@ -2326,7 +2344,8 @@ impl MeshCore {
 
     // ───────────── network support (P3) ─────────────
 
-    /// How to reach a contact: keys, locator secret and mailboxes from their card.
+    /// How to reach a contact: keys, locator secret and mailboxes from their
+    /// card. For anybody else, no addresses that they chose.
     pub fn contact_route(&self, id: ContactId) -> Result<Route> {
         let c = self.contact(id)?;
         route_of(&c)
@@ -2579,8 +2598,11 @@ impl MeshCore {
             }
             Some(InvitePass { used_by: None }) => {}
         }
-        // It came another way first, such as through a mailbox.
-        if store.db().is_seen(&hash)? {
+        // It came another way first, such as through a mailbox. That we have
+        // seen it isn't enough: we also note what blocked people send, junk
+        // in their name included.
+        let seen = store.db().is_seen(&hash)?;
+        if seen && store.db().is_seen(&request_mark(&hash))? {
             store.db().use_invite_pass(pass, &hash)?;
             return Ok(LetterAnswer::Taken);
         }
@@ -2597,6 +2619,10 @@ impl MeshCore {
                 return Ok(LetterAnswer::No);
             }
         };
+        if seen {
+            store.db().use_invite_pass(pass, &hash)?;
+            return Ok(LetterAnswer::Taken);
+        }
         let auto = self.inner.config.auto_download;
         let received = store.write(|db| {
             db.use_invite_pass(pass, &hash)?;
@@ -2690,6 +2716,22 @@ impl Drop for MeshCore {
     }
 }
 
+/// Next to an envelope's hash in the seen ones: it was a contact request.
+fn request_mark(hash: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("mesh 2026-12-31 seen contact request", hash)
+}
+
+/// Note it if `ct`, which opened a new session, was a contact request. It may
+/// come again through our letterbox (§6.7), when its one-time key is gone and
+/// we can't look any more.
+fn note_request(db: &Db<'_>, hash: &[u8; 32], sender: &[u8; 32], ct: &[u8], plaintext: &[u8], now: u64) -> Result<()> {
+    let from = prekey_info(ct)?.sender_curve25519;
+    if unpad_payload(plaintext).and_then(|p| request_in(p, sender, &from)).is_ok() {
+        db.mark_seen(&request_mark(hash), now)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn receive_in_tx(
     db: &Db<'_>,
@@ -2708,6 +2750,20 @@ fn receive_in_tx(
     }
     let (contact, session, plaintext, account_changed) = match db.contact_by_identity(&sender_ik)? {
         Some(c) if c.state == ContactState::Blocked => {
+            // Opened like anybody's, then dropped. Otherwise a one-time key
+            // they used would still be there for their next letter, and the
+            // letterbox's answer would tell them that we blocked them.
+            match decrypt_known(db, me, &c, kind, ct) {
+                Ok((session, pt, changed)) => {
+                    save_session(db, me, c.id, &session)?;
+                    if changed {
+                        db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
+                        note_request(db, hash, &sender_ik, ct, &pt, now)?;
+                    }
+                }
+                Err(e) if e.is_local() => return Err(e),
+                Err(_) => me.reload_olm(db)?,
+            }
             db.mark_seen(hash, now)?;
             return Ok(Inbound::Dropped);
         }
@@ -2780,6 +2836,7 @@ fn receive_in_tx(
     save_session(db, me, contact.id, &session)?;
     if account_changed {
         db.update_olm_account(&me.olm.pickle(&me.pickle_key))?;
+        note_request(db, hash, &sender_ik, ct, &plaintext, now)?;
         // They started a new session: perhaps they removed us once and lost
         // our photo, so they get it again.
         db.set_photo_sent(contact.id, None)?;
@@ -2864,6 +2921,13 @@ fn handle_payload(
         Some(Body::Intro(ContactIntro { card: Some(signed) })) => {
             let card = verify_card(&signed)?;
             if card.identity_key != c.identity_key {
+                return Ok(());
+            }
+            // Nobody's Olm key ever changes (§4.1). Whom we have blocked would
+            // notice that we don't take such a card from them (§6.7).
+            let ours = card_of(c)?;
+            if (&card.olm_curve25519, &card.olm_ed25519) != (&ours.olm_curve25519, &ours.olm_ed25519) {
+                tracing::info!(contact = c.id, "ignoring a card with another Olm key");
                 return Ok(());
             }
             if c.state == ContactState::GroupPeer {

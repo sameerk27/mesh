@@ -212,7 +212,7 @@ message Inner {
 }
 ```
 
-The result is that a mailbox or relay sees only *an inbox ID, a size bucket, and a time*. It never learns who sent the envelope, and it can't link two envelopes from the same sender to each other through their content.
+The result is that a mailbox or relay sees only *an inbox ID, a size bucket, and a time*. It never learns who sent the envelope, and it can't link two envelopes from the same sender to each other through their content. Nor does the connection tell it: the sender makes that under a throwaway key, not its DK (§7.2). The mailbox does see the IP address the connection comes from, unless that is through Tor.
 
 ### 5.5 Group chats (P9, draft for review)
 
@@ -262,7 +262,9 @@ A receiver applies a commit only if all of these hold:
 
 Changes: `add` (a member with its signed group card), `remove`, `set_role`, `name`, `avatar`, `update_card`.
 
-**Concurrent commits.** There is no server to order them, so two admins (or an admin and a leaving member) may both commit on epoch `e`. Rule: **the commit with the smaller `commit_hash` wins.** A client that applied the loser rolls back to `e` (it keeps the last 16 states), applies the winner, and drops anything built on the loser. If the loser was its own commit, it re-issues whatever changes are still valid as `e+1`. Rollback never un-rotates a Megolm session (§5.5.5): rotating too often is harmless. A client more than 16 epochs off fetches a snapshot with `GroupSync` from an admin.
+**Concurrent commits.** There is no server to order them, so two admins (or an admin and a leaving member) may both commit on epoch `e`. Rule: **the commit with the smaller `commit_hash` wins.** A client that applied the loser rolls back to `e` (it keeps the last 16 states), applies the winner, and drops anything built on the loser. Messages that wait for somebody whom the loser had added stay in the queue, as that change is mostly made again at once. If the loser was its own commit, it re-issues whatever changes are still valid as `e+1`. Rollback never un-rotates a Megolm session (§5.5.5): rotating too often is harmless. A client further off catches up with `GroupSync`: whoever it asks sends the first 32 commits it lacks, as far as they still have all of them (they keep 64) and they fit in one payload. If there are more, an admin adds a snapshot. A client that got further but not all the way asks again.
+
+**Snapshots prove nothing by themselves.** The hash and the card signatures in one hold for any roster that somebody puts together from cards they have. So a snapshot in a `GroupSync` is taken only from someone who is an admin **in the state the receiver has**, and still is one in the snapshot; anybody else's is dropped. An admin could make all of those changes with commits anyway. The receiver then does what the commits would have made it do (§5.5.4 step 7, §5.5.5), and writes a system line for each difference, without saying who made it. So a member can't catch up any more once the commits it lacks are gone and none of the others who were an admin then is one now. Then an admin has to remove them, they have to leave the group on their own phone, and the admin invites them again. An invite to a group that the receiver is in changes nothing by itself, as anybody can write one, but if it is from a later epoch, the app tells the user in the chat what to do.
 
 **Split views.** A malicious admin could send different commits to different members. Every group message carries the sender's `(epoch, state_hash)` (`GroupRef`, §5.5.6). A receiver at the same epoch with a different hash, or at a higher epoch than the sender for more than an hour, sends the sender a `GroupSync`; if the conflict stays after syncing, the app shows "this group is out of sync" with the admin whose commit differs. No silent winner.
 
@@ -280,7 +282,7 @@ Changes: `add` (a member with its signed group card), `remove`, `set_role`, `nam
 #### 5.5.5 Megolm sessions and rotation
 
 - Each member keeps **one outbound Megolm session per group**. Its key goes to every other member in a pairwise **`GroupKey`** (`group_id`, `session_id`, the vodozemac `SessionKey` exported at the current index, and the sender's epoch).
-- A member **rotates** (new outbound session, `GroupKey` to every current member) before its next send after any of these: a member was removed or left; its own group card changed; 100 messages on the session; 7 days since the session started. Adding a member doesn't need a rotation: the newcomer gets the key at the current index.
+- A member **rotates** (new outbound session, `GroupKey` to every current member) before its next send after any of these: a member was removed or left, whether by a commit, in a snapshot, or because the change that added them lost a fork; its own group card changed; 100 messages on the session; 7 days since the session started. Adding a member doesn't need a rotation: the newcomer gets the key at the current index.
 - Rotation is lazy (at the next send), so a quiet member costs nothing.
 - **Receiving keys.** A `GroupKey` is accepted only over an Olm session with an IK that is in the roster, and is stored against `(group_id, sender IK, session_id)`. That binds the Megolm signing key to the sender, which sealed sender alone does not do (§5.4).
 - **Order.** The `GroupKey` and the first message under a new session are queued for each member in that order in the same per-contact outbox FIFO (§6.4), so they normally arrive in order. If a message arrives first, it waits in `group_pending` (at most 7 days and 1,000 envelopes per group), and the receiver may send the sender one `GroupKeyRequest` per session per hour. The sender answers only with the key at the index it originally shared with that member, recorded in `megolm_shares`.
@@ -427,8 +429,8 @@ message GroupKeyRequest {
   bytes session_id = 2;
 }
 
-// Request: have_epoch only. Answer: the commits after have_epoch if the
-// sender still has them, otherwise a snapshot.
+// Request: have_epoch only. Answer: the first commits after have_epoch if the
+// sender still has them, and an admin's snapshot if that isn't all.
 message GroupSync {
   bytes  group_id = 1;
   uint64 have_epoch = 2;
@@ -687,10 +689,10 @@ phone → caller   answer (1 byte): 0 = no, 1 = taken, 2 = try again later
 ```
 
 - **The pass comes first.** The phone reads 17 bytes and looks the pass up before it reads on. An unknown pass and one that has ended get the same `0`, and the stream ends. If the phone can't look it up just then, the answer is `2`, and the pass is still good.
-- **What a letter may be:** the first message of a new Olm session, at most 32 KiB, whose payload is a `ContactIntro` with a card that the sender signed, and no `reply_to`: its IK and Olm key are those the message came from. The phone checks all of that on a copy of its Olm account, before it looks at who the sender is to Alice. Anything else, a group message for example, gets `0` and ends the pass, so its holder gets one try, not many. From somebody unknown the letter makes a contact request, as any first message does (§4.2). From a contact it counts as their new card.
-- **An answer that got lost.** Bob sends the same envelope again. The phone knows its hash and answers `1` again, also if the envelope came another way first, such as through a helper phone. Any other letter with that pass gets `0`.
-- **What the answer gives away.** Once a letter has passed these checks, the answer is `1`, whatever Alice's phone then makes of it. So somebody she has blocked gets the same answer as anyone else, also for a request made to go wrong later, and she sees nothing. A letter that only names them as the sender gets `0`, like all junk, so nobody can ask this way whom she has blocked.
-- **Nothing in a request is used before Alice accepts it.** Its card can name any address, so her phone connects to none of them, nor to the nodes in it (§7.6.7).
+- **What a letter may be:** the first message of a new Olm session, at most 32 KiB, whose payload is a `ContactIntro` with a card that the sender signed, and no `reply_to`: its IK and Olm key are those the message came from. The phone checks all of that on a copy of its Olm account, before it looks at who the sender is to Alice. Anything else, a group message or a length over 32 KiB for example, gets `0` and ends the pass, so its holder gets one try, not many. A call that breaks off, takes too long or is replaced before the letter is there leaves the pass as it was: that happens to honest callers too. From somebody unknown the letter makes a contact request, as any first message does (§4.2). From a contact it counts as their new card.
+- **An answer that got lost.** Bob sends the same envelope again. The phone knows its hash and answers `1` again, also if the envelope came another way first, such as through a helper phone. That it has seen the envelope isn't enough: it also remembers junk in the name of somebody blocked, so it notes separately which ones were contact requests. Any other letter with that pass gets `0`.
+- **What the answer gives away.** Once a letter has passed these checks, the answer is `1`, whatever Alice's phone then makes of it. So somebody she has blocked gets the same answer as anyone else, also for a request made to go wrong later, and she sees nothing. A letter that only names them as the sender gets `0`, like all junk, so nobody can ask this way whom she has blocked. What a blocked person sends is decrypted like anybody's before it is dropped, so it uses up the same one-time keys and leaves the same sessions as from any other contact. A newer card that names another Olm key is taken from nobody (§4.1): one from a blocked person is dropped, and with a second key they could notice that.
+- **Nothing in a request is used before Alice accepts it.** Its card can name any address, so her phone connects to none of them, nor to the nodes in it (§7.6.7). That also holds if the two share a group: until she accepts, only their group card counts (§5.5.7).
 - **What Bob's phone does.** His first envelope for Alice, with his card, is the request. While the pass may work, it goes before anything else he has for her, and into the letterbox once no direct way and no mailbox at a direct address worked. Everything else waits, unless a helper phone has the request already: then the rest may go there too. After a `1` the app says that Alice has to accept. After a `0`, or after 7 days, it says that her code no longer works and offers to send his: then both add each other, as without a pass. The request may still arrive another way, on the same Wi-Fi for example; then the app says so.
 - **When the request can't leave yet.** Without an address of his own Bob has nothing to put in his card. His phone keeps the pass and sends the request once it has an address. It also makes up for a request that is missing because the app was closed too early. If a code didn't work and Bob adds another of Alice's, that one's pass is tried, even if the code is older.
 - **When Alice accepts,** her phone sends Bob her card. It has his address from the request, and his phone lets her in, as he has added her. If he was offline, his phone connects to her when it is back, as it does to other contacts (§6.6). What waits on his side goes out over that connection. Only a card tells his app that she has him: group traffic from her doesn't, as members needn't be contacts. If she had him already, her phone answers the request with her card by itself. If an older card of hers still waits for him, a new one follows it.
@@ -732,7 +734,8 @@ The app ships a default list of bootstrap nodes run by the project and lets user
 - She creates **one inbox ID per contact** (32 random bytes) and puts that ID in the card she gives the contact. Remote cards get a fresh inbox ID each time they are shared.
 - **Blocking** a contact deletes their inbox, so their deposits are refused. As when removing them, we stop using any node of theirs that no other contact offers, and our groups then get our new group card.
 - **Removing** a contact deletes their inbox too, along with the chat, open group invites to them and any node of theirs that no other contact offers (our groups then get our new group card). It is local: nobody tells them. The phone remembers the IK and the IDs of the sessions it had with them, because their app may go on sending: what comes on those sessions, or can't be decrypted, is dropped with an ACK, since a refusal would hold up the sender's queue. Only a session they opened since, starting with their card, is a contact request: they scanned the code again. Someone who shares a group stays as a group peer (§5.5.2) and keeps the sessions, for the group's sake; a card on one of those is no request either. Scanning a newer code of a contact or group peer opens a new session, which carries our current card. While a request of theirs waits, scanning accepts it, and our card goes out on their session.
-- The operator learns how many inboxes Alice has, when they receive mail, and Alice's IP when she polls. It does not learn who the senders are (sealed sender, §5.4) or her identity.
+- The operator learns how many inboxes Alice has, when they receive mail, and Alice's IP and DK when she polls. It does not learn who the senders are (sealed sender, §5.4) or her identity.
+- **Senders come as strangers.** Everything that isn't signed with one's own MOK goes to the node over a connection of its own: `Deposit`, `PutChunk`, `GetChunk` by token, and claiming a one-time key. That connection uses a fresh key pair, made for this one node and thrown away once the connection has been idle for a minute (five while the phone uses Tor). It only dials, and through Tor it has circuits of its own. So the node sees a PeerId it has never seen and never will again, not the sender's DK, which a friend's node could put a name to (§7.6.4). What it can still do is compare IP addresses and times: a sender whose own mailbox is on the same node, and who isn't using Tor, polls from the same address.
 
 ### 7.3 Mailbox operations
 
@@ -818,7 +821,7 @@ Kademlia switches between client and server mode whenever reachability changes (
   }
   ```
   A friend's node therefore learns the registering user's IK, which a stranger's node never does (§7.2). That's acceptable here because the operator is already their contact.
-- **Deposit stays unauthenticated.** Knowing the inbox ID is still the capability, so sealed sender (§5.4) is unchanged and the node still doesn't learn who writes to its users.
+- **Deposit stays unauthenticated.** Knowing the inbox ID is still the capability, so sealed sender (§5.4) is unchanged. The node knows its users' DKs, but no sender shows theirs (§7.2).
 - **Relay reservations** are accepted only from DKs of allowlisted contacts. Anyone may open a circuit *to* a reserved peer, because that's how strangers who hold a friend's card reach them.
 - **Allowlist source.** In helper mode it's the owner's contacts (all of them, or those the owner ticks), read straight from the core. In dedicated mode the paired owner pushes it (§7.6.5).
 
@@ -964,7 +967,7 @@ A random key per file means the same photo sent twice produces different chunk I
   db  = SQLCipher copy of the whole database (sqlcipher_export) keyed with the random backup_key
   ```
 
-  Restore checks the hash before opening anything, refuses KDF parameters above 1 GiB / 16 passes / 8 lanes, then re-keys the copy under the new device's Keystore-wrapped key. It runs only on a fresh install. It drops the old phone's push endpoint and marks every mailbox account for re-registration. Media chunks are left out unless the user asks for them.
+  Restore checks the hash before opening anything, refuses KDF parameters above 256 MiB / 16 passes / 8 lanes, then re-keys the copy under the new device's Keystore-wrapped key. It runs only on a fresh install. It drops the old phone's push endpoint and marks every mailbox account for re-registration. Media chunks are left out unless the user asks for them.
 
   **Restoring rolls the Olm sessions back** to when the backup was made. Sending on them again would reuse message keys, so restore marks every session receive-only and makes every group's sender session (§5.5.5) start anew. When the core first opens it sends our card to every contact, which opens a new session with each, and asks the members of our groups for the commits since the backup (`GroupSync`, §5.5.3). Until that arrives, people go on writing on the old sessions: what they send there can be read only if the old phone hadn't moved the ratchet on after the backup. A message that comes straight to the phone and can't be read is encrypted again by its sender (§6.4); one that waited in a mailbox is lost. The weekly fallback key rotation, which commits to every group, waits a day, since a commit on an old state could undo newer ones.
 
@@ -1021,8 +1024,8 @@ From Android 14, every foreground service must declare a type. None of them fits
 | Adversary | Can learn | Cannot |
 |---|---|---|
 | **Passive network observer** (ISP, Wi-Fi) | That you use Mesh (libp2p traffic to known nodes), timing and volume; that you use Tor, while your phone or helper does (§6.6, §7.6.10) | Content, who you talk to (unless they also watch the peer) |
-| **Community node operator** (relay or mailbox) | Your IP, inbox count, when mail arrives, envelope size buckets, and that two peers are connected through its relay (their PeerIds) | Content, sender identity of mailbox deposits, your IK |
-| **Friend's phone node** (`friends` scope, §7.6.4) | Everything a community node operator learns, **plus your IK** (from `FriendProof`) | Content, who deposits to you |
+| **Community node operator** (relay or mailbox) | Your IP and DK, inbox count, when mail arrives, envelope size buckets, the IP a deposit comes from (not through Tor), and that two peers are connected through its relay (their PeerIds) | Content, your IK, the IK or DK of whoever leaves mail |
+| **Friend's phone node** (`friends` scope, §7.6.4) | Everything a community node operator learns, **plus your IK** (from `FriendProof`) | Content; who deposits to you, except by guessing from an IP address it knows |
 | **Everyone using your phone node** | Your home IP and when your node is online (§7.6.8); with Tor, an address for it that stays the same (§7.6.10) | Your DK or IK (the node has its own key, §7.6.2) |
 | **DHT participants** | Your PeerId and IP (when you query), random record keys | Who you are, who your contacts are, locator contents |
 | **Contact** (including a malicious one) | Your current IP, if a direct connection is made; your locator until LS rotates; when you are online | Your other contacts |
@@ -1030,9 +1033,9 @@ From Android 14, every foreground service must declare a type. None of them fits
 | **Tor relays** | That someone uses an onion service, timing and volume | Which phones, content, your IP and the address together |
 | **Push distributor** | That something arrived, and when | Anything else |
 | **Group member** (including a malicious one, §5.5) | Every member's IK, group display name, DK and mailbox addresses; group messages from when it joined; can deposit to every member's group inbox | Messages from before it joined; other members' IPs, unless they are also its contacts (no locator secret in group cards); forging another member's messages (Megolm signatures); members' other contacts |
-| **Group admin** (malicious) | Everything a member learns; can add, remove and rename. Every change is a system line all members see | Reading history through a member it adds; forging a member's card; showing members different rosters without the app flagging "out of sync" (§5.5.3) |
+| **Group admin** (malicious) | Everything a member learns; can add, remove and rename. Every change is a system line all members see, though one who was far behind isn't told which admin made it | Reading history through a member it adds; forging a member's card; showing members different rosters without the app flagging "out of sync" (§5.5.3) |
 | **Removed group member** | Group messages sent before the senders rotated; can keep depositing junk to group inboxes (dropped unread) | Anything sent after each sender's next rotation |
-| **Mailbox operator hosting several members of one group** | That those inboxes receive deposits within seconds of each other, so probably share a group | Who sent them, the group's name or roster |
+| **Mailbox operator hosting several members of one group** | That those inboxes receive deposits within seconds of each other, so probably share a group | Who sent them, other than their IP address; the group's name or roster |
 | **Stolen phone, locked** | Nothing, if the DB key is gated by Keystore and the device is encrypted | — |
 | **Stolen phone, unlocked, or malware** | Everything. Out of scope. | — |
 | **Sybil / eclipse attack on the DHT** | Can block locator lookups (denial of service) | Forge locators (they're signed), read them (they're encrypted) |

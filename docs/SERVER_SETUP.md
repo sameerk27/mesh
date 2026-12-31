@@ -16,7 +16,7 @@ This is a systemd install built from source. For Docker, see `deploy/Dockerfile`
 
 **Who is affected if it goes wrong:** only this server and the phones you point at it. Nothing on your phones changes until you add the node there (step 14).
 
-**What the node can see:** the IP addresses of phones that connect, how many inboxes each account has, and when mail arrives. Never message content, and never who sent a message (sealed sender). A server node is open to anyone by default, within the abuse limits of PROTOCOL §11.1.
+**What the node can see:** the IP addresses of phones that connect, how many inboxes each account has, and when mail arrives. Never message content, and never who sent a message (sealed sender), only the IP address it came from. A server node is open to anyone by default, within the abuse limits of PROTOCOL §11.1.
 
 ## 1. Connect
 

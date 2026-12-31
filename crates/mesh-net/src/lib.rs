@@ -8,6 +8,7 @@ mod behaviour;
 mod caller;
 pub mod codec;
 mod config;
+mod guest;
 mod letterbox;
 pub mod mailbox;
 mod net;

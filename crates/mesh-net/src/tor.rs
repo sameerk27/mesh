@@ -59,6 +59,11 @@ pub(crate) type Letters = std::sync::Arc<
     dyn Fn(&Multiaddr, Pass, Vec<u8>) -> futures::future::BoxFuture<'static, crate::Result<LetterAnswer>> + Send + Sync,
 >;
 
+/// Makes a transport for a [`crate::guest`] with this key: it dials through
+/// the same Tor client, on circuits that nothing else uses.
+pub(crate) type Guests =
+    Box<dyn Fn(&libp2p::identity::Keypair) -> Result<Optional, BoxError> + Send + Sync>;
+
 /// Tor, as the swarm needs it.
 pub(crate) struct Tor {
     /// None without a [`crate::TorConfig`], or when Tor failed to start.
@@ -69,11 +74,13 @@ pub(crate) struct Tor {
     pub monitor: Option<Monitor>,
     /// Set if Tor started.
     pub letters: Option<Letters>,
+    /// Set if Tor started.
+    pub guests: Option<Guests>,
 }
 
 impl Tor {
     fn none() -> Self {
-        Self { transport: OptionalTransport::none(), onion: None, monitor: None, letters: None }
+        Self { transport: OptionalTransport::none(), onion: None, monitor: None, letters: None, guests: None }
     }
 }
 
@@ -464,6 +471,7 @@ mod imp {
             });
         }
         let letters = letters(&client, &uses);
+        let guests = guests(&client, &uses);
         let letterbox = letterbox.map(letterbox::Host::new);
         let mut tor = OnionTransport { client, uses, hosted: None, listening: None, letterbox, _background: background };
         let onion = cfg.onion_port.and_then(|port| {
@@ -472,6 +480,11 @@ mod imp {
                 .ok()
         });
         let monitor = cfg.onion_port.map(|_| tor.monitor(bytes));
+        Ok(Tor { transport: secured(tor, key)?, onion, monitor, letters: Some(letters), guests: Some(guests) })
+    }
+
+    /// `tor` with the handshake as `key`, and its timeouts.
+    fn secured(tor: OnionTransport, key: &identity::Keypair) -> Result<super::Optional, BoxError> {
         let upgraded = tor
             .upgrade(Version::V1)
             .authenticate(noise::Config::new(key)?)
@@ -479,7 +492,24 @@ mod imp {
             .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
         let timed = TransportTimeout::with_ingoing_timeout(upgraded, ACCEPT_TIMEOUT);
         let timed = TransportTimeout::with_outgoing_timeout(timed, DIAL_TIMEOUT);
-        Ok(Tor { transport: OptionalTransport::some(timed.boxed()), onion, monitor, letters: Some(letters) })
+        Ok(OptionalTransport::some(timed.boxed()))
+    }
+
+    fn guests(client: &Arc<TorClient<Runtime>>, uses: &watch::Sender<Uses>) -> super::Guests {
+        let (client, uses) = (client.clone(), uses.clone());
+        Box::new(move |key| {
+            let tor = OnionTransport {
+                // On a circuit we share with it, the node could tell that
+                // this is the phone that fetches our own mail.
+                client: client.isolated_client(),
+                uses: uses.clone(),
+                hosted: None,
+                listening: None,
+                letterbox: None,
+                _background: JoinSet::new(),
+            };
+            secured(tor, key)
+        })
     }
 
     /// Doesn't keep Tor running: that ends with the transport.

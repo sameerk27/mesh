@@ -79,7 +79,8 @@ pub struct Letterbox {
 impl Letterbox {
     /// `knows`: whether a pass is ours and not over, or `None` if that can't
     /// be told now. It may be used: the answer to its letter can have got
-    /// lost. `take`: the letter that came with such a pass.
+    /// lost. `take`: the letter that came with such a pass, or an empty one
+    /// in place of one that is too long.
     pub fn new(
         knows: impl Fn(&Pass) -> Option<bool> + Send + Sync + 'static,
         take: impl Fn(&Pass, &[u8]) -> LetterAnswer + Send + Sync + 'static,
@@ -232,7 +233,12 @@ mod host {
             reading.insert(pass, here);
         }
         let letter = tokio::select! {
-            letter = timeout(LETTER_TIME, crate::codec::read_frame(io, MAX_LETTER)) => letter??,
+            letter = timeout(LETTER_TIME, crate::codec::read_frame(io, MAX_LETTER)) => match letter? {
+                // Longer than any contact request. An empty letter stands in
+                // for it: that isn't one either, so the pass is over (§6.7).
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Vec::new(),
+                letter => letter?,
+            },
             _ = replaced => return Err(io::Error::other("somebody else came with the same pass")),
         };
         let take = letterbox.take.clone();
@@ -262,7 +268,7 @@ mod tests {
 
     type Letters = Arc<Mutex<Vec<(Pass, Vec<u8>)>>>;
 
-    /// A letterbox that knows two passes, and the letters it took.
+    /// A letterbox that knows two passes, and the letters it got.
     fn letterbox() -> (Host, Letters) {
         let taken = Letters::default();
         let letters = taken.clone();
@@ -270,7 +276,7 @@ mod tests {
             |pass| (*pass != ASLEEP).then(|| [GOOD, ALSO_GOOD].contains(pass)),
             move |pass, letter| {
                 letters.lock().unwrap().push((*pass, letter.to_vec()));
-                LetterAnswer::Taken
+                if letter.is_empty() { LetterAnswer::No } else { LetterAnswer::Taken }
             },
         ));
         (host, taken)
@@ -303,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn takes_a_letter_with_a_good_pass() {
         let (mut host, taken) = letterbox();
-        for letter in [vec![1; 700], vec![2; MAX_LETTER], vec![]] {
+        for letter in [vec![1; 700], vec![2; MAX_LETTER]] {
             assert_eq!(post(&mut call(&mut host), &GOOD, &letter).await.unwrap(), LetterAnswer::Taken);
             assert_eq!(taken.lock().unwrap().pop(), Some((GOOD, letter)));
         }
@@ -349,10 +355,16 @@ mod tests {
         for len in [&[0xff, 0xff, 0xff, 0xff, 0x0f][..], &[0xff; 11]] {
             let mut other = call(&mut host);
             other.write_all(&[&[VERSION][..], &GOOD, len].concat()).await.unwrap();
-            assert_eq!(end(other).await, NOTHING, "hung up at once");
+            assert_eq!(end(other).await, [0], "turned away at once");
+            assert_eq!(taken.lock().unwrap().pop(), Some((GOOD, Vec::new())), "and the phone hears of it, to end the pass");
         }
+        // Whoever is cut off on the way may come again.
+        let mut other = call(&mut host);
+        other.write_all(&[&[VERSION][..], &GOOD, &[9, b'h']].concat()).await.unwrap();
+        other.close().await.unwrap();
+        assert_eq!(end(other).await, NOTHING);
         assert!(taken.lock().unwrap().is_empty());
-        assert_eq!(post(&mut call(&mut host), &GOOD, b"hello").await.unwrap(), LetterAnswer::Taken, "the next one gets in");
+        assert_eq!(post(&mut call(&mut host), &GOOD, b"hello").await.unwrap(), LetterAnswer::Taken);
     }
 
     /// Callers who say nothing neither stay nor keep others out.

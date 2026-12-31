@@ -1,7 +1,7 @@
 //! A contact request in an envelope from somebody unknown (PROTOCOL.md §6.7).
 
 use mesh_proto::payload::Body;
-use mesh_proto::{ContactCard, ContactIntro, Envelope, Message, SignedContactCard};
+use mesh_proto::{ContactCard, ContactIntro, Envelope, Message, Payload, SignedContactCard};
 
 use crate::{CryptoError, MessageType, OlmAccount, Result, open_envelope, prekey_info, unpad_payload, verify_card};
 
@@ -16,7 +16,12 @@ pub fn open_request(copy: &mut OlmAccount, letter: &[u8]) -> Result<(SignedConta
     }
     let from = prekey_info(&ciphertext)?.sender_curve25519;
     let (_, plaintext) = copy.create_inbound(&from, &ciphertext)?;
-    let payload = unpad_payload(&plaintext)?;
+    request_in(unpad_payload(&plaintext)?, &sender, &from)
+}
+
+/// The card in `payload` if that is a contact request: from `sender`, on a
+/// session of the Olm key `from`.
+pub fn request_in(payload: Payload, sender: &[u8; 32], from: &[u8; 32]) -> Result<(SignedContactCard, ContactCard)> {
     let Some(Body::Intro(ContactIntro { card: Some(signed) })) = payload.body else {
         return Err(CryptoError::Malformed("not a contact request"));
     };
@@ -24,7 +29,7 @@ pub fn open_request(copy: &mut OlmAccount, letter: &[u8]) -> Result<(SignedConta
         return Err(CryptoError::Malformed("a contact request answers nothing"));
     }
     let card = verify_card(&signed)?;
-    if card.identity_key != sender || card.olm_curve25519 != from {
+    if card.identity_key != *sender || card.olm_curve25519 != *from {
         return Err(CryptoError::Malformed("the card is not the sender's"));
     }
     Ok((signed, card))
@@ -32,7 +37,7 @@ pub fn open_request(copy: &mut OlmAccount, letter: &[u8]) -> Result<(SignedConta
 
 #[cfg(test)]
 mod tests {
-    use mesh_proto::{PROTOCOL_VERSION, Payload, Text};
+    use mesh_proto::{PROTOCOL_VERSION, Text};
 
     use super::*;
     use crate::{IdentityKey, OlmSession, pad_payload, seal_envelope, sign_card};
