@@ -2923,6 +2923,13 @@ fn handle_payload(
             if card.identity_key != c.identity_key {
                 return Ok(());
             }
+            // Nobody's Olm key ever changes (§4.1). Whom we have blocked would
+            // notice that we don't take such a card from them (§6.7).
+            let ours = card_of(c)?;
+            if (&card.olm_curve25519, &card.olm_ed25519) != (&ours.olm_curve25519, &ours.olm_ed25519) {
+                tracing::info!(contact = c.id, "ignoring a card with another Olm key");
+                return Ok(());
+            }
             if c.state == ContactState::GroupPeer {
                 // Someone we removed still has us as a contact, so their app
                 // sends us its new cards by itself. Only a session they opened

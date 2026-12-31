@@ -550,8 +550,8 @@ message GroupKeyRequest {
   bytes session_id = 2;
 }
 
-// Request: have_epoch only. Answer: the commits after have_epoch if the
-// sender still has them, otherwise a snapshot.
+// Request: have_epoch only. Answer: the first commits after have_epoch if the
+// sender still has them, and an admin's snapshot if that isn't all.
 message GroupSync {
   bytes  group_id = 1;
   uint64 have_epoch = 2;

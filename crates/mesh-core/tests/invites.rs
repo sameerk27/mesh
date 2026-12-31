@@ -530,6 +530,55 @@ async fn nobody_learns_whom_we_blocked_by_mail() {
     alice.stop().await;
 }
 
+/// Nor does a second key of their own help. A newer card that names one isn't
+/// taken from anybody, so all letters from it get the same answers.
+#[tokio::test]
+async fn nobody_learns_whom_we_blocked_with_another_key() {
+    let net = FakeNet::new(78, Faults::default());
+    let alice = Phone::new(&net, "Alice", 'a');
+    for state in ["a request", "accepted", "blocked"] {
+        let who = Stranger::new(state);
+        let me = who.ik.public();
+        let to = card_in(&alice.code());
+        assert_eq!(alice.core.receive_letter(&pass_in(&alice.code()), &who.request(&to)), LetterAnswer::Taken);
+        let id = *alice.requests().last().unwrap();
+        if state != "a request" {
+            alice.core.accept_contact(id).unwrap();
+        }
+        if state == "blocked" {
+            alice.core.block_contact(id).unwrap();
+        }
+        let olm = OlmAccount::new();
+        let card = ContactCard {
+            display_name: "somebody else".into(),
+            olm_curve25519: olm.curve25519().to_vec(),
+            olm_ed25519: olm.ed25519().to_vec(),
+            issued_at: 2,
+            ..who.card.clone()
+        };
+        let signed = sign_card(&who.ik, &card).unwrap();
+        let by_mail = who.seal(&to, &me, Body::Intro(ContactIntro { card: Some(signed) }));
+        let _ = alice.core.receive(&by_mail);
+        assert_eq!(alice.core.contact(id).unwrap().display_name, state);
+
+        let other = Stranger { ik: who.ik, olm, card };
+        let (keys, _) = alice.core.one_time_keys_for_upload(1).unwrap();
+        let key = mesh_crypto::verify_one_time_key(&alice.ik, &keys[0]).unwrap();
+        let on_key = || {
+            let mut session = other.olm.create_outbound(&to.olm_curve25519, &key).unwrap();
+            seal_on(&mut session, &to, &me, Payload { body: Some(other.intro()), ..Default::default() })
+        };
+        let (first, second) = (on_key(), on_key());
+        let _ = alice.core.receive(&first);
+        for letter in [second, first] {
+            let pass = pass_in(&alice.code());
+            let answers = [&letter, &letter, &other.request(&to)].map(|l| alice.core.receive_letter(&pass, l));
+            assert_eq!(answers, [LetterAnswer::Taken, LetterAnswer::Taken, LetterAnswer::No], "{state}");
+        }
+    }
+    alice.stop().await;
+}
+
 /// Bob writes to Alice while he is blocked. Once she unblocks him, his next
 /// message gets through, on the session he opened meanwhile.
 #[tokio::test]
