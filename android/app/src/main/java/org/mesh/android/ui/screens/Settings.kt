@@ -60,6 +60,7 @@ import org.mesh.android.core.Appearance
 import org.mesh.android.core.BatteryExemption
 import org.mesh.android.core.DATA_COST
 import org.mesh.android.core.MediaPrep
+import org.mesh.android.core.NodeRole
 import org.mesh.android.core.ThemeChoice
 import org.mesh.android.core.canSendPush
 import org.mesh.android.core.userMessage
@@ -283,6 +284,16 @@ fun SettingsScreen(repo: MeshRepository, nav: NavHostController) {
             HorizontalDivider(color = Mesh.LineSoft)
             AutoBackupSettings(repo)
         }
+
+        var erasing by remember { mutableStateOf(false) }
+        Heading("START OVER")
+        Card {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Body("Deletes your identity, contacts, chats and settings from this phone. To keep them, make a backup first.")
+                SecondaryButton("Erase everything", { erasing = true }, danger = true)
+            }
+        }
+        if (erasing) EraseDialog(repo, app) { erasing = false }
     }
 }
 
@@ -424,6 +435,36 @@ private fun RotateDeviceKeyDialog(repo: MeshRepository, onDone: () -> Unit) {
             ) { Text(if (working) "Reconnecting…" else "Get new ID") }
         },
         dismissButton = { TextButton(onClick = onDone, enabled = !working) { Text("Cancel") } },
+    )
+}
+
+/** Erase Mesh on this phone, after a warning and a check that it's the owner. */
+@Composable
+private fun EraseDialog(repo: MeshRepository, app: MeshApp, onDone: () -> Unit) {
+    var error by remember { mutableStateOf<String?>(null) }
+    val role by repo.settings.nodeRole.collectAsState()
+    val confirm = LocalConfirmUser.current
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("Erase everything?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Your identity, contacts, chats and settings are deleted from this phone, and Mesh closes. This can't be undone.")
+                Text("Your contacts aren't told, and can't reach you any more. They keep their copies of your chats.")
+                if (role != NodeRole.OFF) Text("This phone also holds messages for other people. Those are deleted too.")
+                Text("Backup files you saved stay where they are. With the passphrase, one of them brings you back.")
+                error?.let { Text(it, fontSize = 13.sp, color = Mesh.Red) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                confirm("Erase everything in Mesh") {
+                    // Ends the process if it works.
+                    if (!app.eraseAllData()) error = "Android didn't allow it. You can also clear Mesh's storage in the phone's settings."
+                }
+            }) { Text("Erase", color = Mesh.Red) }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
     )
 }
 

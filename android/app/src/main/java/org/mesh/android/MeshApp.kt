@@ -185,12 +185,11 @@ class MeshApp : Application() {
 
     /**
      * Erase everything Mesh keeps on this phone and end the process (the
-     * recovery screen's last resort, after confirmation). The next start is
-     * a fresh install: onboarding, where a backup can be restored.
+     * recovery screen's last resort, or from Settings, after confirmation).
+     * The next start is a fresh install: onboarding, where a backup can be
+     * restored. Returns false if Android refused; then nothing is gone.
      */
-    fun eraseAllData() {
-        getSystemService(ActivityManager::class.java).clearApplicationUserData()
-    }
+    fun eraseAllData(): Boolean = getSystemService(ActivityManager::class.java).clearApplicationUserData()
 
     /** Always-connected was switched on screen 13 (called from the UI). */
     fun alwaysOnChanged(on: Boolean) {
