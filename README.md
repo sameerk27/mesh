@@ -37,7 +37,7 @@ The [threat model](docs/PROTOCOL.md#11-threat-model) lists who can learn what, a
 | Two phones on different networks, through Tor | Works between two copies of the core on a PC, over the real Tor network. Not confirmed on phones yet |
 | Adding someone with only one code, and groups without a node | Covered by automated tests. Not tried on several phones yet |
 | Processors | CI builds and tests for 64-bit ARM (`arm64-v8a`) only |
-| Releases | None yet. You have to build the app yourself |
+| Releases | [0.1.0](https://github.com/sameerk27/mesh/releases), an experimental pre-release. Tried on an emulated phone, not on a real one yet |
 
 ## Architecture
 
