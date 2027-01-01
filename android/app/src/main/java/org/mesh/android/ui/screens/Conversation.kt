@@ -98,6 +98,7 @@ import org.mesh.android.ui.attempt
 import org.mesh.android.ui.components.Avatar
 import org.mesh.android.ui.components.BackButton
 import org.mesh.android.ui.components.StatusIcon
+import org.mesh.android.ui.components.clockLabel
 import org.mesh.android.ui.components.dayLabel
 import org.mesh.android.ui.rememberLoad
 import org.mesh.android.ui.LoadOlderNearTop
@@ -572,7 +573,7 @@ internal fun Bubble(
     onEdit: (() -> Unit)? = null,
     onMention: ((MentionItem) -> Unit)? = null,
 ) {
-    val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.sentAtMs.toLong()))
+    val time = clockLabel(m.sentAtMs.toLong())
     val queued = m.outgoing && m.status == MessageStatus.QUEUED
     // Long press (P11-d): react, copy the text, change it, send a failed
     // message again, or delete it. System lines have no menu.

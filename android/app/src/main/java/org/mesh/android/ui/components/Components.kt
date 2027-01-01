@@ -232,29 +232,40 @@ fun QrCode(text: String, modifier: Modifier = Modifier, description: String) {
     }
 }
 
-fun timeLabel(ms: Long): String {
-    val now = java.util.Calendar.getInstance()
-    val then = java.util.Calendar.getInstance().apply { timeInMillis = ms }
-    val sameDay = now.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
-        now.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
-    val yesterday = (now.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, -1) }
-    val wasYesterday = yesterday.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
-        yesterday.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
-    val fmt = when {
-        sameDay -> "HH:mm"
-        wasYesterday -> return "Yesterday"
-        now.timeInMillis - ms < 6L * 24 * 3600 * 1000 -> "EEE"
-        else -> "d MMM"
+/** How long ago a day was, as far as the labels below care. */
+internal enum class Ago { TODAY, YESTERDAY, THIS_WEEK, EARLIER }
+
+internal fun agoOf(ms: Long, now: Long = System.currentTimeMillis()): Ago {
+    fun day(at: Long, back: Int = 0) = java.util.Calendar.getInstance()
+        .apply { timeInMillis = at; add(java.util.Calendar.DAY_OF_YEAR, -back) }
+        .let { it.get(java.util.Calendar.YEAR) to it.get(java.util.Calendar.DAY_OF_YEAR) }
+    return when {
+        day(ms) == day(now) -> Ago.TODAY
+        day(ms) == day(now, back = 1) -> Ago.YESTERDAY
+        now - ms < 6L * 24 * 3600 * 1000 -> Ago.THIS_WEEK
+        else -> Ago.EARLIER
     }
-    return java.text.SimpleDateFormat(fmt, java.util.Locale.getDefault()).format(java.util.Date(ms))
 }
 
-fun dayLabel(ms: Long): String {
-    val t = timeLabel(ms)
-    return if (t.contains(':')) "Today" else when (t) {
-        "Yesterday" -> t
-        else -> java.text.SimpleDateFormat("EEEE d MMM", java.util.Locale.getDefault()).format(java.util.Date(ms))
-    }
+private fun dated(pattern: String, ms: Long) = java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).format(java.util.Date(ms))
+
+/** The time of day as the phone's own clock shows it, with 12 or 24 hours. */
+@Composable
+fun clockLabel(ms: Long): String = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(ms))
+
+/** When something was, in short: the time if it was today, or else the day. */
+@Composable
+fun timeLabel(ms: Long): String = when (agoOf(ms)) {
+    Ago.TODAY -> clockLabel(ms)
+    Ago.YESTERDAY -> "Yesterday"
+    Ago.THIS_WEEK -> dated("EEE", ms)
+    Ago.EARLIER -> dated("d MMM", ms)
+}
+
+fun dayLabel(ms: Long): String = when (agoOf(ms)) {
+    Ago.TODAY -> "Today"
+    Ago.YESTERDAY -> "Yesterday"
+    Ago.THIS_WEEK, Ago.EARLIER -> dated("EEEE d MMM", ms)
 }
 
 /** For the buttons on top of a full-screen picture: below the status bar, and clear of the sides when the phone is turned. */
