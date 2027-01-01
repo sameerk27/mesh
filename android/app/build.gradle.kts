@@ -95,6 +95,7 @@ val cargoNdk by tasks.registering(Exec::class) {
     description = "Builds libmesh_ffi.so for $meshAbis with cargo-ndk"
     workingDir = repoRoot
     inputs.dir(repoRoot.resolve("crates"))
+    inputs.dir(repoRoot.resolve("vendor"))
     inputs.files(repoRoot.resolve("Cargo.toml"), repoRoot.resolve("Cargo.lock"))
     inputs.property("abis", meshAbis)
     inputs.property("features", meshFeatures)

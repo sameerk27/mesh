@@ -12,7 +12,12 @@ members = [
     "crates/mesh-fuzz",
 ]
 # cargo-fuzz crate: nightly + libFuzzer, built on its own (fuzz/README.md).
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor"]
+
+# Asks the kernel before it reads a processor register, or Mesh crashes on
+# older Android phones once Tor starts (vendor/rdrand/Cargo.toml).
+[patch.crates-io]
+rdrand = { path = "vendor/rdrand" }
 
 [workspace.package]
 version = "0.1.0"

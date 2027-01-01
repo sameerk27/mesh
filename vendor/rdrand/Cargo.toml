@@ -1,0 +1,23 @@
+# rdrand 0.9.0 from crates.io with one correction, marked "Mesh:" in src/lib.rs.
+# Without it Mesh crashes on Android kernels before 4.11 as soon as Tor starts.
+# Take it out once a release of rdrand asks the kernel first
+# (Cargo.toml, [patch.crates-io]). Benches and their dependencies are left out.
+[package]
+name = "rdrand"
+version = "0.9.0"
+authors = ["Simonas Kazlauskas <rdrand@kazlauskas.me>"]
+description = "An implementation of random number generator based on rdrand and rdseed instructions"
+license = "ISC"
+repository = "https://github.com/nagisa/rust_rdrand/"
+edition = "2024"
+rust-version = "1.86.0"
+publish = false
+
+[dependencies]
+rand_core = { version = "0.10", default-features = false }
+
+[features]
+std = []
+
+[target.'cfg(target_os = "openbsd")'.dependencies]
+libc = "0.2.185"
