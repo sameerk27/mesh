@@ -313,7 +313,7 @@ private val PENDING_SAVER = listSaver<List<PendingMedia>?, String>(
     save = { picked -> picked.orEmpty().flatMap { listOf(it.uri.toString(), it.kind.name) } },
     restore = { saved ->
         saved.chunked(2) { (uri, kind) -> PendingMedia(Uri.parse(uri), MediaKind.valueOf(kind)) }
-            // Photos taken in Mesh are gone if Android ended the app meanwhile.
+            // What was taken in Mesh is gone if Android ended the app meanwhile.
             .filter { it.uri.scheme != "file" || File(it.uri.path.orEmpty()).exists() }
             .ifEmpty { null }
     },
@@ -332,9 +332,9 @@ fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
     val locked by lock.locked.collectAsState()
     LaunchedEffect(locked) { if (locked) camera = false }
     if (camera) CameraDialog(
-        onTaken = {
+        onTaken = { uri, kind ->
             camera = false
-            onPicked(listOf(PendingMedia(it, MediaKind.IMAGE)))
+            onPicked(listOf(PendingMedia(uri, kind)))
         },
         onDismiss = { camera = false },
     )
@@ -352,7 +352,7 @@ fun AttachButton(enabled: Boolean, onPicked: (List<PendingMedia>) -> Unit) {
             Icon(Icons.Filled.AttachFile, contentDescription = "Attach", tint = if (enabled) Mesh.Muted else Mesh.Outline)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            if (hasCamera) DropdownMenuItem(text = { Text("Take a photo") }, onClick = { menu = false; camera = true })
+            if (hasCamera) DropdownMenuItem(text = { Text("Camera") }, onClick = { menu = false; camera = true })
             DropdownMenuItem(text = { Text("Photo or video") }, onClick = {
                 menu = false
                 lock.leavingOnPurpose()

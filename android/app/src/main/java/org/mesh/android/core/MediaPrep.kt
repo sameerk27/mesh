@@ -335,8 +335,8 @@ object MediaPrep {
         }
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
-    /** Where the camera in Mesh puts a photo until it is prepared; nothing goes to the gallery. */
-    fun cameraFile(context: Context) = File(outDir(context), "camera-${UUID.randomUUID()}.jpg")
+    /** Where the camera in Mesh puts a photo, or a video ("mp4"), until it is prepared; nothing goes to the gallery. */
+    fun cameraFile(context: Context, type: String = "jpg") = File(outDir(context), "camera-${UUID.randomUUID()}.$type")
 
     /** The same for a picture from the keyboard. */
     fun keyboardFile(context: Context) = File(outDir(context), "keyboard-${UUID.randomUUID()}")

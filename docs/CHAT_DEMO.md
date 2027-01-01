@@ -25,7 +25,7 @@ Everything on the branch `chat-basics`: the chat features Mesh lacked next to Wh
 
 ## 3. One phone: writing
 
-1. Photos: pick several at once, write a caption, send. Take one with **Take a photo** in the attachment menu, also with the phone on its side and rotation locked: it arrives upright.
+1. Photos: pick several at once, write a caption, send. Take one with **Camera** in the attachment menu, also with the phone on its side and rotation locked: it arrives upright. Then switch to **Video** there and record one, with the phone upright and on its side: it arrives upright and with sound.
 2. Voice: record, delete one, send one, play it. Leaving Mesh or the chat while recording keeps what there is, waiting to be sent. Turning the phone goes on recording.
 3. Share a photo, a file and a link from another app into Mesh.
 4. Links in a message are underlined and open in the browser; the message's menu shows the address.
