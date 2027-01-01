@@ -1,0 +1,62 @@
+# Runs the release APK that CI built on an emulated phone (scripts/try-release.py),
+# signed with a key that is thrown away. The real release key is never here.
+name: try-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Id of the ci run whose mesh-release-unsigned to try"
+        required: true
+  push:
+    branches: [release-build]
+    paths: [.github/workflows/try-release.yml, scripts/try-release.py]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mesh-release-unsigned
+          path: apk
+          github-token: ${{ github.token }}
+          # Build 198, the one signed for 0.1.0.
+          run-id: ${{ inputs.run || '53043902060' }}
+      - name: Sign with a throwaway key
+        run: |
+          sha256sum apk/app-release-unsigned.apk
+          keytool -genkeypair -keystore throwaway.jks -storepass throwaway -alias t -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Throwaway"
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" sign --ks throwaway.jks --ks-pass pass:throwaway --out try.apk apk/app-release-unsigned.apk
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The APK is for ARM. Google's x86_64 images can run that too.
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          disk-size: 6000M
+          disable-animations: true
+          script: python3 scripts/try-release.py try.apk shots
+      - name: Report
+        if: always()
+        run: cat shots/result.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: try-release
+          path: shots
+          retention-days: 7
