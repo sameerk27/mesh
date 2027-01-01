@@ -113,10 +113,10 @@ pub(crate) fn view(db: &Db<'_>, row: MessageRow) -> Result<MessageView> {
     let mut v = MessageView::try_from(row)?;
     v.mentions = mentions;
     if let Some(c) = author {
-        v.sender_name = db.contact(c)?.map(|c| c.display_name);
+        v.sender_name = db.contact(c)?.map(|c| c.name().to_owned());
     }
     for r in db.reactions(&id)? {
-        let name = if r.contact == mesh_store::US { None } else { db.contact(r.contact)?.map(|c| c.display_name) };
+        let name = if r.contact == mesh_store::US { None } else { db.contact(r.contact)?.map(|c| c.name().to_owned()) };
         v.reactions.push(ReactionView { contact: r.contact, name: name.unwrap_or_default(), emoji: r.emoji });
     }
     if let crate::MessageBody::Media(m) = &v.body

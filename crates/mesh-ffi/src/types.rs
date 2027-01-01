@@ -167,6 +167,7 @@ impl From<Path> for DeliveryPath {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ContactItem {
     pub id: i64,
+    /// The name to show: what the user calls them, or else the one they chose.
     pub display_name: String,
     /// `7KQ2 · M4XD · 9PRA`, from the identity key (screens 4, 7, 8).
     pub short_id: String,
@@ -189,6 +190,9 @@ pub struct ContactItem {
     /// just haven't heard.
     #[uniffi(default = false)]
     pub has_us: bool,
+    /// The name they chose, if the user calls them something else.
+    #[uniffi(default = None)]
+    pub own_name: Option<String>,
 }
 
 fn supports(card: &[u8], feature: u32) -> bool {
@@ -202,7 +206,7 @@ impl From<&ContactRow> for ContactItem {
     fn from(c: &ContactRow) -> Self {
         Self {
             id: c.id,
-            display_name: c.display_name.clone(),
+            display_name: c.name().to_owned(),
             short_id: short_id(&c.identity_key),
             status: c.state.into(),
             verified: c.verified,
@@ -211,6 +215,7 @@ impl From<&ContactRow> for ContactItem {
             supports_changes: supports(&c.card, card_features::CHANGES),
             invite: c.invite.map(Into::into),
             has_us: c.has_us,
+            own_name: c.nickname.is_some().then(|| c.display_name.clone()),
         }
     }
 }
@@ -578,6 +583,10 @@ pub struct GroupMemberItem {
     /// That ends once one of us has the other as a contact.
     #[uniffi(default = false)]
     pub cut_off: bool,
+    /// The name they chose, if the user calls them something else. Only this
+    /// one may go into a message (§5.5.13).
+    #[uniffi(default = None)]
+    pub own_name: Option<String>,
 }
 
 impl From<&GroupMemberView> for GroupMemberItem {
@@ -595,6 +604,7 @@ impl From<&GroupMemberView> for GroupMemberItem {
                 Reach::Direct | Reach::Nobody => None,
             },
             cut_off: m.reach == Reach::Nobody,
+            own_name: m.own_name.clone(),
         }
     }
 }

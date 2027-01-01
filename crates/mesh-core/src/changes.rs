@@ -311,7 +311,7 @@ pub(crate) fn our_timer(db: &Db<'_>, chat: i64, seconds: u32) -> Result<Option<P
 /// before we accepted them, just as their messages.
 pub(crate) fn on_timer(db: &Db<'_>, c: &ContactRow, seconds: u32, at_ms: u64, now: u64, events: &mut Vec<Event>) -> Result<()> {
     if take_timer(db, c.id, seconds, at_ms, now)? && c.state == ContactState::Accepted {
-        line(db, c.id, timer_line(&c.display_name, seconds), now)?;
+        line(db, c.id, timer_line(c.name(), seconds), now)?;
         events.push(chat_changed(c.id, None, None));
     }
     Ok(())

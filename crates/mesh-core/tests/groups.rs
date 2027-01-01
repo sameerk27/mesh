@@ -815,6 +815,42 @@ async fn changes_reach_the_whole_group() {
     }
 }
 
+/// What Alice calls Bob stands wherever she sees his name, and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nickname_shows_in_groups() {
+    let net = FakeNet::new(36, Faults::default());
+    let alice = Peer::new(&net, "Alice");
+    let bob = Peer::new(&net, "Bob");
+    let carol = Peer::new(&net, "Carol");
+    let (gid, refs) = form_group(&alice, &[&bob, &carol], "trip").await;
+    until("settled", 30, || settled(&net, &[&alice, &bob, &carol], &gid, 3)).await;
+    let bob_at_alice = alice.core.contacts().unwrap().into_iter().find(|c| c.identity_key == bob.ik).unwrap().id;
+    alice.core.set_nickname(bob_at_alice, "Bobby").unwrap();
+
+    let id = bob.core.send_group_text(refs[1], "hi", None).unwrap();
+    for (p, name) in [(&alice, "Bobby"), (&carol, "Bob")] {
+        until("it is there", 10, || p.core.message(&id).unwrap().is_some()).await;
+        assert_eq!(p.core.message(&id).unwrap().unwrap().sender_name.as_deref(), Some(name));
+    }
+    let member = |p: &Peer, g: GroupRef| {
+        let m = p.core.group_members(g).unwrap().into_iter().find(|m| m.identity_key == bob.ik).unwrap();
+        (m.display_name, m.own_name)
+    };
+    assert_eq!(member(&alice, refs[0]), ("Bobby".into(), Some("Bob".into())));
+    assert_eq!(member(&carol, refs[2]), ("Bob".into(), None));
+
+    alice.core.set_group_role(refs[0], &bob.ik, GroupRole::Admin).unwrap();
+    for (p, g, line) in [(&alice, refs[0], "You made Bobby an admin"), (&carol, refs[2], "Alice made Bob an admin")] {
+        until(line, 10, || {
+            p.core.group_messages(g).unwrap().iter().any(|m| matches!(&m.body, MessageBody::System(t) if t == line))
+        })
+        .await;
+    }
+    for p in [alice, bob, carol] {
+        p.stop().await;
+    }
+}
+
 /// Whom `text` means at `piece`, as the app would say it.
 fn mention(who: &Peer, text: &str, piece: &str) -> NewMention {
     let start = text.find(piece).expect("in the text");

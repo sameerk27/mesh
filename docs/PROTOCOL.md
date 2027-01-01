@@ -489,6 +489,7 @@ v6 comes after P8's v5, so P9 starts only once P8 is committed.
 | `outbox.hops`, `contacts.missed`, v12 | How many more members may take it on, and whether we couldn't reach this contact lately (§5.5.7) |
 | `outbox.unsure`, v12 | Whether only somebody has taken a copy who may have no way to the member (§5.5.7) |
 | `messages.mentions`, `groups.tell_mentions`, v15 | Whom a message means, as serialized `Mentions`, and whether that is told though the group is muted (§5.5.13) |
+| `contacts.nickname`, v16 | What the user calls a contact, if not by the name in their card (§9) |
 | `messages.group_id`, `messages.sender_ik`, `outbox.group_id` (nullable) | Group conversations; for an outgoing group message `contact_id` is the first other member at send time and `sender_ik` is NULL |
 
 Keeping `messages.contact_id` NOT NULL avoids rebuilding the `messages` table, which SQLite can't change in place without switching foreign keys off (and `chunks`/`media` cascade from it).
@@ -554,6 +555,7 @@ A text, a photo's caption or an edit in a group can mean members: "@" and their 
 - **While writing,** whoever was picked from the list stays meant, whatever is written behind the name: otherwise somebody called "Bob can you" would catch "@Bob can you help?". A name that was typed by hand, or that stands in a draft opened again, goes by the words, and the longest name counts. An "@" in an e-mail or web address means nobody.
 - **An edit** replaces the mentions with its own, also when the words stay the same. Nobody is notified of an edit.
 - **Two members of the same name** have the start of their ID behind it, "@Sam (7KQ2)", so the words alone tell them apart; all of it if the start is the same too. So does a name that already looks like that.
+- **The user's own name for a contact** (§9) never goes into the text. The list offers them under it, and writes the name they chose themselves.
 - **Forwarded and shared texts** mean nobody in the chat they go to.
 - **Muted groups** stay silent, also for whoever is meant. A switch in the group's info lets those messages through. It is local, like muting.
 - In a 1:1 chat the field is ignored.
@@ -958,6 +960,7 @@ A random key per file means the same photo sent twice produces different chunk I
 - **SQLCipher** database through `rusqlite` with the `bundled-sqlcipher` feature. It holds contacts, sessions (vodozemac pickles), messages, the outbox, and chunk state.
 - The DB key is 32 random bytes, **wrapped by an Android Keystore AES-256-GCM key** (StrongBox when available) and stored in app-private storage. The Rust core never sees the Keystore key; Kotlin unwraps the DB key at startup and passes it across UniFFI.
 - Media chunks are stored still encrypted with their `file_key`. Decrypted files are written to app-private cache only when shown, or exported when the user saves them.
+- The user can give a contact **another name**. It is kept in the contact's row and in backups, shown instead of the name in their card, and never sent to anybody.
 - Optional **app lock** (fingerprint, face or the device credential) covers the UI after a chosen time in the background, and sets `FLAG_SECURE` so chats stay out of recents and screenshots. It does **not** gate unwrapping the DB key: background wake-ups (§7.5) must decrypt and store messages while the phone is locked in a pocket, which a user-authentication-bound Keystore key would prevent. The DB key stays bound to this device's Keystore.
 - **Backups:** Android auto-backup is disabled for all of this. Instead the user can export an **encrypted backup** (P7):
 

@@ -433,6 +433,33 @@ mod tests {
         assert_eq!(muted(&db), Some((true, true)));
     }
 
+    /// v16: everybody keeps the name in their card until the user says otherwise.
+    #[test]
+    fn v16_adds_nicknames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.db");
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, &migrate::MIGRATIONS[..15]).unwrap();
+        s.db()
+            .conn()
+            .execute_batch(
+                "INSERT INTO contacts (id, identity_key, display_name, card, card_issued_at, state, added_at)
+                     VALUES (1, zeroblob(32), 'Bob', x'00', 1, 1, 1);",
+            )
+            .unwrap();
+        drop(s);
+        let s = Store::init(Connection::open(&path).unwrap(), &KEY, migrate::MIGRATIONS).unwrap();
+        let db = s.db();
+        let name = |db: &Db<'_>| db.contact(1).unwrap().map(|c| (c.name().to_owned(), c.nickname));
+        assert_eq!(name(&db), Some(("Bob".into(), None)));
+        db.set_contact_nickname(1, Some("Bobby")).unwrap();
+        assert_eq!(name(&db), Some(("Bobby".into(), Some("Bobby".into()))));
+        // Their own new name doesn't replace ours for them.
+        db.update_contact_card(1, b"card", 2, "Robert").unwrap();
+        assert_eq!(name(&db), Some(("Bobby".into(), Some("Bobby".into()))));
+        db.set_contact_nickname(1, None).unwrap();
+        assert_eq!(name(&db), Some(("Robert".into(), None)));
+    }
+
     #[test]
     fn failed_migration_rolls_back_to_previous_version() {
         let dir = tempfile::tempdir().unwrap();

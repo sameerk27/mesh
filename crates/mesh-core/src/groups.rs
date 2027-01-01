@@ -114,7 +114,11 @@ pub struct GroupMemberView {
     /// Their contact or group-peer row; `None` for us, and for members of a
     /// group we are only invited to who aren't our contacts.
     pub contact: Option<ContactId>,
+    /// What we call them, or else the name they chose.
     pub display_name: String,
+    /// The name they chose, if we call them something else. What we write
+    /// about them to others has to say this one.
+    pub own_name: Option<String>,
     pub role: GroupRole,
     /// An accepted contact (the "not a contact" marker is `!is_contact && !is_me`).
     pub is_contact: bool,
@@ -559,9 +563,10 @@ impl<'a, 'c> Cx<'a, 'c> {
         if ik == self.my_ik() {
             return if subject { "You" } else { "you" }.into();
         }
-        find(next, ik)
-            .or_else(|| find(prev, ik))
-            .map(name_of)
+        // The lines stay on this phone, so they can say what we call them.
+        let row = key32(ik, "identity_key").ok().and_then(|ik| self.db.contact_by_identity(&ik).ok().flatten());
+        row.and_then(|c| c.nickname)
+            .or_else(|| find(next, ik).or_else(|| find(prev, ik)).map(name_of))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "Someone".into())
     }
@@ -1086,7 +1091,7 @@ impl<'a, 'c> Cx<'a, 'c> {
         let text = format!(
             "{} says you are no longer in this group, and invites you again. If nothing new arrives here, \
              leave the group and ask them for another invite",
-            c.display_name
+            c.name()
         );
         self.line(g.id, text)?;
         self.changed(g.id);
@@ -1148,7 +1153,7 @@ impl<'a, 'c> Cx<'a, 'c> {
             let text = format!(
                 "{} couldn't join: a group with people who use no node needs an up-to-date Mesh on every phone. \
                  Once everyone has it, invite them again",
-                c.display_name
+                c.name()
             );
             self.line(g.id, text)?;
             self.changed(g.id);
@@ -1465,7 +1470,7 @@ impl<'a, 'c> Cx<'a, 'c> {
         if let Some(Body::Timer(t)) = &p.body {
             if by_admin {
                 if changes::take_timer(self.db, -g.id, t.seconds, p.sent_at_ms, self.now)? {
-                    self.line(g.id, changes::timer_line(&author.display_name, t.seconds))?;
+                    self.line(g.id, changes::timer_line(author.name(), t.seconds))?;
                     self.changed(g.id);
                 }
             } else if r.epoch > g.epoch {
@@ -1892,7 +1897,7 @@ fn reach(db: &Db<'_>, me: &[u8; 32], g: GroupRef, c: &ContactRow) -> Result<Reac
     let Some(hop) = pass_on::next_hop(db, me, g, &c.identity_key, None)? else { return Ok(Reach::Nobody) };
     // As in the roster: a group peer goes by the name in their group card.
     let card = if hop.state == ContactState::GroupPeer { pass_on::group_card(db, g, &hop.identity_key)? } else { None };
-    Ok(Reach::Through(card.map_or(hop.display_name, |card| card.display_name)))
+    Ok(Reach::Through(card.map_or_else(|| hop.name().to_owned(), |card| card.display_name)))
 }
 
 impl MeshCore {
@@ -2091,16 +2096,17 @@ impl MeshCore {
                     Some(id) => db.contact(id)?,
                     None => None,
                 };
-                let display_name = contact
-                    .as_ref()
-                    .filter(|c| c.state != ContactState::GroupPeer)
-                    .map(|c| c.display_name.clone())
+                let known = contact.as_ref().filter(|c| c.state != ContactState::GroupPeer);
+                let own_name = known.filter(|c| c.nickname.is_some()).map(|c| c.display_name.clone());
+                let display_name = known
+                    .map(|c| c.name().to_owned())
                     .or_else(|| card.map(|c| c.display_name))
                     .unwrap_or_default();
                 Ok(GroupMemberView {
                     identity_key: m.identity_key,
                     contact: m.contact_id,
                     display_name,
+                    own_name,
                     role: GroupRole::try_from(m.role).unwrap_or(GroupRole::Member),
                     is_contact: contact.as_ref().is_some_and(|c| c.state == ContactState::Accepted),
                     is_me: m.identity_key == me,

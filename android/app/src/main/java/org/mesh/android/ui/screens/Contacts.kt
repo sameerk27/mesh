@@ -36,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -43,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -292,6 +294,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var confirmUnblock by remember { mutableStateOf(false) }
+    var renaming by rememberSaveable { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
     // Nodes this contact offers (P12-c), and which we use.
@@ -325,8 +328,10 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
                 )
             }
             Text(c.displayName, fontFamily = Mesh.Display, fontWeight = FontWeight.SemiBold, fontSize = 24.sp, modifier = Modifier.padding(top = 4.dp))
+            c.ownName?.let { Text("Calls themselves $it", fontSize = 13.sp, color = Mesh.Muted, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 16.dp)) }
             Text("ID ${c.shortId}", fontFamily = Mesh.Mono, fontSize = 12.sp, color = Mesh.Muted)
             VerifiedLabel(c)
+            TextButton(onClick = { renaming = true }) { Text("Change name", color = Mesh.TealDark) }
         }
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
             if (c.status == ContactStatus.ACCEPTED) {
@@ -398,6 +403,7 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             actionError?.let { Text(it, color = Mesh.Red, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
         }
     }
+    if (renaming) NicknameDialog(repo, c) { renaming = false }
     // Unblocking makes them a contact and sends them our card (D19), even
     // someone who was only a request when blocked: say so first.
     if (confirmUnblock) {
@@ -497,6 +503,48 @@ fun ContactInfoScreen(repo: MeshRepository, nav: NavHostController, id: Long) {
             dismissButton = { TextButton(enabled = !blocking, onClick = { confirm = false; blockError = null }) { Text("Cancel") } },
         )
     }
+}
+
+/** What the user calls [c]. Nobody else gets to know it. */
+@Composable
+private fun NicknameDialog(repo: MeshRepository, c: ContactItem, onDone: () -> Unit) {
+    val own = c.ownName ?: c.displayName
+    var name by rememberSaveable { mutableStateOf(c.displayName) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("Name for this contact") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // The core takes 64 bytes, as for every name.
+                OutlinedTextField(name, { if (it.toByteArray().size <= 64) name = it }, singleLine = true, placeholder = { Text(own) })
+                Text("Only you see it. Leave it empty to use the name they chose: $own.", fontSize = 13.sp, color = Mesh.Ink2)
+                error?.let { Text(it, fontSize = 13.sp, color = Mesh.Red) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && name.trim() != c.displayName,
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        runCatching { repo.io { setNickname(c.id, name) } }
+                            .onSuccess {
+                                repo.refresh()
+                                onDone()
+                            }
+                            .onFailure {
+                                error = it.userMessage()
+                                saving = false
+                            }
+                    }
+                },
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+    )
 }
 
 /**

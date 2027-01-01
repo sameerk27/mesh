@@ -3,6 +3,7 @@ package org.mesh.android.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -128,8 +129,12 @@ internal fun MentionPicker(found: Suggested, modifier: Modifier = Modifier, onPi
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Avatar(m.contact ?: Long.MIN_VALUE, m.name, 32.dp)
-                Text(m.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Avatar(m.contact ?: Long.MIN_VALUE, m.known ?: m.name, 32.dp)
+                Column {
+                    Text(m.known ?: m.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    // The group gets to read this one.
+                    if (m.known != null) Text("Writes @${m.name}", fontSize = 12.sp, color = Mesh.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }

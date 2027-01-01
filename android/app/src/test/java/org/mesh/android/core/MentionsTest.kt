@@ -80,6 +80,22 @@ class MentionsTest {
         assertEquals(listOf("Asha (7KQ2 · B · C)", "Asha (7KQ2 · E · F)"), mentionables(ground).map { it.name })
     }
 
+    /** What we call somebody finds them in the list, and never gets into a message. */
+    @Test
+    fun ourNamesForPeopleStayHere() {
+        val mum = member("mum", "Mum").copy(ownName = "Asha")
+        val who = mentionables(listOf(mum, member("sam", "Sam")))
+        assertEquals(listOf("Asha" to "Mum", "Sam" to null), who.map { it.name to it.known })
+        for (typed in listOf("@Mu", "@Mum", "@as")) {
+            val s = suggestMentions(typed, typed.length, who)!!
+            assertEquals(typed, "@Asha ", pickMention(typed, s, s.members.single()).text)
+        }
+        assertEquals("nobody here is called that", emptyList<Any>(), meant("@Mum", who))
+        // Whose names are alike goes by what everybody sees.
+        val other = member("other", "Asha", "WXYZ · G · H")
+        assertEquals(listOf("Asha (ABCD)", "Asha (WXYZ)"), mentionables(listOf(mum, other)).map { it.name })
+    }
+
     private fun pick(key: String, start: Int, end: Int) = Mention(key, start.toUInt(), end.toUInt())
 
     /** Somebody can call themselves what others are likely to write behind a name. */

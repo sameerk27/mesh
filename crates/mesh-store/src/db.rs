@@ -49,6 +49,7 @@ fn contact_row(r: &Row<'_>) -> rusqlite::Result<(ContactRow, i64)> {
             added_at: r.get(7)?,
             invite: r.get::<_, Option<i64>>(8)?.and_then(InviteState::from_code),
             has_us: r.get(9)?,
+            nickname: r.get(10)?,
         },
         r.get(5)?,
     ))
@@ -61,7 +62,7 @@ fn finish_contact((mut c, state): (ContactRow, i64)) -> Result<ContactRow> {
 
 const CONTACT_COLS: &str =
     "id, identity_key, display_name, card, card_issued_at, state, verified, added_at,
-     (SELECT state FROM invites WHERE contact_id = contacts.id), has_us";
+     (SELECT state FROM invites WHERE contact_id = contacts.id), has_us, nickname";
 
 pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, i64, i64)> {
     Ok((
@@ -319,6 +320,12 @@ impl<'c> Db<'c> {
         Ok(())
     }
 
+    /// What the user calls them on this phone; `None` for the name in their card.
+    pub fn set_contact_nickname(&self, id: ContactId, name: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE contacts SET nickname = ?2 WHERE id = ?1", params![id, name])?;
+        Ok(())
+    }
+
     /// Remove a contact: their 1:1 chat, sessions and inboxes, and whatever
     /// waits for them. Someone a group still needs, because they are in it,
     /// wrote in it or are still to hear about a change in it, stays as a group
@@ -371,6 +378,7 @@ impl<'c> Db<'c> {
             self.conn.execute("UPDATE contacts SET card = ?2 WHERE id = ?1", params![id, m.card])?;
         }
         self.set_contact_verified(id, false)?;
+        self.set_contact_nickname(id, None)?;
         self.forget_invite(id)?;
         self.set_has_us(id, false)?;
         self.set_contact_state(id, ContactState::GroupPeer)

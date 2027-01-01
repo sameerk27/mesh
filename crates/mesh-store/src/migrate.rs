@@ -436,6 +436,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     -- Whether to say so when a message means us, though the group is muted.
     ALTER TABLE groups ADD COLUMN tell_mentions INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v16: what we call a contact (§9).
+    r#"
+    -- Our own name for them; NULL for the one in their card. Never sent.
+    ALTER TABLE contacts ADD COLUMN nickname TEXT;
+    "#,
 ];
 
 /// A step containing this marker runs with foreign keys off (SQLite's

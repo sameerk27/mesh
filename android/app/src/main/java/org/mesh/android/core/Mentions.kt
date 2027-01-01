@@ -9,8 +9,11 @@ import org.mesh.ffi.MessageItem
 /** The core takes no more in one message. */
 private const val MAX_MENTIONS = 50
 
-/** Somebody a group message can mean, and what stands after the "@" for them. */
-data class Mentionable(val identityKey: String, val name: String, val contact: Long?)
+/**
+ * Somebody a group message can mean, and what stands after the "@" for them:
+ * the [name] they chose. What we call them, [known], is for our eyes only.
+ */
+data class Mentionable(val identityKey: String, val name: String, val contact: Long?, val known: String? = null)
 
 /** A name that looks as if [mentionables] had put an ID behind it. */
 private val LIKE_WITH_ID = Regex("""\([0-9A-Z]{4}( · [0-9A-Z]{4})*\)$""")
@@ -22,7 +25,8 @@ private val LIKE_WITH_ID = Regex("""\([0-9A-Z]{4}( · [0-9A-Z]{4})*\)$""")
  * that is being changed, come first: they may be old ones by now.
  */
 fun mentionables(members: List<GroupMemberItem>, before: MessageItem? = null): List<Mentionable> {
-    fun nameOf(m: GroupMemberItem) = m.displayName.trim()
+    // Everyone in the group reads it, so never what we call them.
+    fun nameOf(m: GroupMemberItem) = (m.ownName ?: m.displayName).trim()
     fun alike(names: List<String>) = names.groupingBy { it.lowercase() }.eachCount()
     val named = alike(members.map(::nameOf))
     val short = members.filter { !it.isMe && nameOf(it).isNotEmpty() }.associateWith { m ->
@@ -32,7 +36,7 @@ fun mentionables(members: List<GroupMemberItem>, before: MessageItem? = null): L
     // The start of an ID can be made to match; all of it can't.
     val shown = alike(short.values.toList())
     val now = short.map { (m, name) ->
-        Mentionable(m.identityKey, if (shown.getValue(name.lowercase()) > 1) "${nameOf(m)} (${m.shortId})" else name, m.contact)
+        Mentionable(m.identityKey, if (shown.getValue(name.lowercase()) > 1) "${nameOf(m)} (${m.shortId})" else name, m.contact, m.displayName.takeIf { m.ownName != null })
     }.sortedBy { it.name.lowercase() }
     val used = before?.pieces().orEmpty().map { Mentionable(it.identityKey, before?.words.orEmpty().substring(it.start.toInt() + 1, it.end.toInt()), it.contact) }
     return used.filter { old -> now.any { it.identityKey == old.identityKey } } + now
@@ -127,7 +131,8 @@ fun suggestMentions(text: String, cursor: Int, who: List<Mentionable>, picked: L
     val done = findMentions(text, who, picked).firstOrNull { it.start.toInt() == at }?.end?.toInt() ?: 0
     if (done in 1 until cursor && text.substring(done, cursor).isBlank()) return null
     // Of somebody who has another name by now, the new one.
-    val fits = who.associateBy { it.identityKey }.values.filter { it.name.startsWith(typed, true) || it.name.contains(" $typed", true) }
+    fun begins(name: String) = name.startsWith(typed, true) || name.contains(" $typed", true)
+    val fits = who.associateBy { it.identityKey }.values.filter { begins(it.name) || (it.known != null && begins(it.known)) }
     return if (fits.isEmpty() || fits.singleOrNull()?.name == typed) null else Suggested(at, maxOf(done, cursor), fits)
 }
 

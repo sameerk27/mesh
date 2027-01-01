@@ -2080,6 +2080,24 @@ impl MeshCore {
         Ok(self.inner.lock().store.db().set_contact_verified(id, verified)?)
     }
 
+    /// Call a contact something else than they call themselves, on this phone
+    /// only: nobody is told. An empty name, or their own, ends that.
+    pub fn set_nickname(&self, id: ContactId, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.len() > MAX_DISPLAY_NAME {
+            return Err(CoreError::NameTooLong);
+        }
+        {
+            let st = self.inner.lock();
+            let db = st.store.db();
+            // Group peers go by the name in their group card.
+            let c = db.contact(id)?.filter(|c| c.state != ContactState::GroupPeer).ok_or(CoreError::NoSuchContact)?;
+            db.set_contact_nickname(id, (!name.is_empty() && name != c.display_name).then_some(name))?;
+        }
+        self.emit(Event::ContactChanged { contact: id });
+        Ok(())
+    }
+
     /// The 60-digit safety number with a contact (§4.3).
     pub fn safety_number(&self, id: ContactId) -> Result<String> {
         let st = self.inner.lock();
@@ -3344,6 +3362,48 @@ mod tests {
         let store = Store::open(dir.path().join("Alice.db"), &[1; 32]).unwrap();
         let again = MeshCore::open(store, Arc::new(crate::transport::Offline), Config::default()).unwrap();
         assert_eq!(again.display_name().as_deref(), Some("Alice B."));
+    }
+
+    /// What we call a contact stays on this phone, whatever they call
+    /// themselves meanwhile.
+    #[tokio::test]
+    async fn nicknames_stay_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = offline_core(dir.path(), "Alice", 1);
+        let carol = offline_core(dir.path(), "Carol", 3);
+        let carol_at_alice = alice.add_contact(&carol.my_contact_card_qr().unwrap()).unwrap();
+        let alice_at_carol = carol.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        alice.send_text(carol_at_alice, "hi", None).unwrap();
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        let named = || {
+            let c = carol.contact(alice_at_carol).unwrap();
+            (c.name().to_owned(), c.display_name)
+        };
+
+        take_all(&carol); // what answers Alice's message
+        let mut events = carol.subscribe();
+        carol.set_nickname(alice_at_carol, " Sis ").unwrap();
+        assert_eq!(named(), ("Sis".into(), "Alice".into()));
+        assert!(matches!(events.try_recv(), Ok(Event::ContactChanged { contact }) if contact == alice_at_carol));
+        assert!(take_all(&carol).is_empty(), "nobody is told");
+
+        alice.set_display_name("Alice B.").unwrap();
+        assert!(drain(&alice, &carol).iter().all(Result::is_ok));
+        assert_eq!(named(), ("Sis".into(), "Alice B.".into()));
+
+        assert!(matches!(carol.set_nickname(alice_at_carol, &"x".repeat(MAX_DISPLAY_NAME + 1)), Err(CoreError::NameTooLong)));
+        assert!(matches!(carol.set_nickname(99, "Nobody"), Err(CoreError::NoSuchContact)));
+        for same in ["  ", "Alice B."] {
+            carol.set_nickname(alice_at_carol, "Sis").unwrap();
+            carol.set_nickname(alice_at_carol, same).unwrap();
+            assert_eq!(carol.contact(alice_at_carol).unwrap().nickname, None, "{same:?}");
+        }
+
+        // Whoever is removed and added again is a new contact.
+        carol.set_nickname(alice_at_carol, "Sis").unwrap();
+        carol.remove_contact(alice_at_carol).unwrap();
+        let again = carol.add_contact(&alice.my_contact_card_qr().unwrap()).unwrap();
+        assert_eq!(carol.contact(again).unwrap().name(), "Alice B.");
     }
 
     /// R1: a payload we can't use (here a receipt kind from a newer client)

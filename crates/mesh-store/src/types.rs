@@ -166,6 +166,7 @@ impl std::fmt::Debug for IdentityRow {
 pub struct ContactRow {
     pub id: ContactId,
     pub identity_key: [u8; 32],
+    /// The name in their card. To show it, see [`ContactRow::name`].
     pub display_name: String,
     /// Serialized `SignedContactCard`.
     pub card: Vec<u8>,
@@ -178,6 +179,16 @@ pub struct ContactRow {
     /// We have heard from them that they have us as a contact, or that they
     /// ask to. `false` can also mean that we just don't know.
     pub has_us: bool,
+    /// What the user calls them, if not by `display_name`.
+    pub nickname: Option<String>,
+}
+
+impl ContactRow {
+    /// The name to show on this phone. For nothing that is sent: what the user
+    /// calls somebody is nobody else's business.
+    pub fn name(&self) -> &str {
+        self.nickname.as_deref().unwrap_or(&self.display_name)
+    }
 }
 
 /// An invite pass we gave out (§6.7).

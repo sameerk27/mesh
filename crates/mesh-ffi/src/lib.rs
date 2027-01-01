@@ -1208,6 +1208,12 @@ impl MeshClient {
         self.core(|c| c.contact(id)).map(|c| ContactItem::from(&c))
     }
 
+    /// Call a contact something else than they do, on this phone only; empty
+    /// for the name they chose.
+    pub fn set_nickname(&self, id: i64, name: String) -> Result<()> {
+        self.core(|c| c.set_nickname(id, &name))
+    }
+
     pub fn accept_contact(&self, id: i64) -> Result<()> {
         self.core(|c| c.accept_contact(id))?;
         self.allowlist_changed();
@@ -1714,7 +1720,7 @@ impl MeshClient {
             c.message_receipts(&id)?
                 .into_iter()
                 .map(|(contact, status)| {
-                    let display_name = c.contact(contact).map(|r| r.display_name).unwrap_or_default();
+                    let display_name = c.contact(contact).map(|r| r.name().to_owned()).unwrap_or_default();
                     Ok(MemberReceipt { contact, display_name, status: status.into() })
                 })
                 .collect()
@@ -2109,6 +2115,11 @@ mod tests {
 
         assert!(a.verify_contact_code(bob.id, card_b).unwrap());
         assert!(a.contact(bob.id).unwrap().verified);
+
+        assert_eq!((bob.display_name.as_str(), bob.own_name), ("Bob", None));
+        a.set_nickname(bob.id, "Bobby".into()).unwrap();
+        let named = a.contact(bob.id).unwrap();
+        assert_eq!((named.display_name.as_str(), named.own_name.as_deref()), ("Bobby", Some("Bob")));
     }
 
     /// The group calls work offline: create, list, roster, input checks (§5.5).
