@@ -129,13 +129,14 @@ def run():
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     time.sleep(1)
 
-    jobs = re.findall(rf"JOB #u0a\d+/(\d+): \S+ {re.escape(APP)}/androidx\.work", adb("shell", "dumpsys", "jobscheduler"))
-    for j in jobs:
-        adb("shell", "cmd", "jobscheduler", "run", "-f", APP, j)
-    time.sleep(25)
-    done = re.findall(r"Worker result (\w+) for Work.*?tags=\{\s*([\w.]+)", adb("logcat", "-d", "-s", "WM-WorkerWrapper:*"))
+    done = []
+    until = time.time() + 60
+    while not done and time.time() < until:  # Mesh checks for messages by itself after the start
+        time.sleep(3)
+        done = re.findall(rf"Worker result (\w+) for Work.*?tags=\{{[^}}]*?{re.escape(APP)}\.core\.(\w+)",
+                          adb("logcat", "-d", "-s", "WM-WorkerWrapper:*"))
     check("works in the background", any(r == "SUCCESS" for r, _ in done),
-          f"{len(jobs)} jobs; " + (", ".join(sorted({f'{t.rsplit(".", 1)[-1]} {r}' for r, t in done})) or "no result in the log"))
+          ", ".join(sorted({f"{w} {r}" for r, w in done})) or "no work of Mesh in the log")
 
     adb("shell", "am", "force-stop", APP)
     time.sleep(2)
