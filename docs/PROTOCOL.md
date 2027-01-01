@@ -1041,7 +1041,7 @@ From Android 14, every foreground service must declare a type. None of them fits
 | **Sybil / eclipse attack on the DHT** | Can block locator lookups (denial of service) | Forge locators (they're signed), read them (they're encrypted) |
 
 **Known weaknesses we accept in v1:**
-1. Direct P2P connections expose your IP to your contacts. A setting can force "relay only", at a speed cost.
+1. Direct P2P connections expose your IP to your contacts. The app has no setting to prevent this: it tries a direct connection first, and Tor only when that and the mailboxes fail (§6.4). `mesh-cli --force-relay` dials through relays only, but it is a switch for testing.
 2. Relays see that two PeerIds talked. Rotating DK limits how long this can be linked.
 3. Fallback-key first messages have weaker replay protection (§5.2).
 4. No post-quantum protection.
